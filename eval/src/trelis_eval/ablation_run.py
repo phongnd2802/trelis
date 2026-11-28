@@ -349,7 +349,7 @@ def run_ablation(
     _check_principals(golden)
     _check_evidence(golden, manifest)
 
-    started_at = _utc_now()
+    started_at = utc_now()
     results = _score_questions(
         lambda question: _score_retrieval_question(
             client, question, manifest, config, top_k, clock
@@ -358,7 +358,7 @@ def run_ablation(
         concurrency,
         max_consecutive_errors,
     )
-    finished_at = _utc_now()
+    finished_at = utc_now()
     return AblationRun(
         config=config,
         top_k=top_k,
@@ -401,7 +401,7 @@ def run_answer_ablation(
     names = tuple(grader.name for grader in graders)
     validate_grader_names(names)
 
-    started_at = _utc_now()
+    started_at = utc_now()
     results = _score_questions(
         lambda question: _score_answer_question(
             client, question, manifest, config, top_k, graders, clock
@@ -410,7 +410,7 @@ def run_answer_ablation(
         concurrency,
         max_consecutive_errors,
     )
-    finished_at = _utc_now()
+    finished_at = utc_now()
     return AblationRun(
         config=config,
         top_k=top_k,
@@ -818,7 +818,7 @@ def _elapsed_ms(started: float, finished: float) -> float:
     return round((finished - started) * 1000.0, 3)
 
 
-def _utc_now() -> str:
+def utc_now() -> str:
     """Return the current UTC time as an ISO 8601 string."""
     return datetime.now(UTC).isoformat()
 
@@ -886,6 +886,10 @@ class AblationRunFile:
     base_url: str
     harness_version: str
     run: AblationRun
+    # The file's own digest when loaded; a hand-built or just-written file has
+    # none. A calibration label file names this digest so the report can prove
+    # it labels the same results file.
+    sha256: str = field(default="", compare=False)
 
 
 def write_ablation_run(path: str | Path, run_file: AblationRunFile) -> None:
@@ -1106,6 +1110,7 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             judge_model=header.judge_model,
             graders=header.graders,
         ),
+        sha256=file_sha256(path),
     )
 
 

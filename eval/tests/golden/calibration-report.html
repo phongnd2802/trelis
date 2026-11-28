@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ablation Matrix</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --ink: #1d1d1f;
+  --muted: #5f6368;
+  --line: #d8d8dd;
+  --head: #f4f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #17171b;
+    --ink: #ececf1;
+    --muted: #a0a0aa;
+    --line: #3a3a42;
+    --head: #232329;
+  }
+}
+body {
+  margin: 0;
+  padding: 2rem 1rem;
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 72rem; margin: 0 auto; }
+h1 { margin: 0 0 0.5rem; font-size: 1.75rem; }
+h2 { margin-top: 2rem; font-size: 1.25rem; }
+h3 { margin-top: 1.5rem; font-size: 1.05rem; }
+p { color: var(--muted); }
+code { font-size: 0.9em; }
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.15rem 1rem;
+  margin: 1.5rem 0;
+}
+dt { color: var(--muted); }
+dd { margin: 0; }
+.table-wrap { overflow-x: auto; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0 1.5rem;
+  font-size: 0.95rem;
+}
+caption { text-align: left; color: var(--muted); padding-bottom: 0.4rem; }
+th, td {
+  border-bottom: 1px solid var(--line);
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.note { font-size: 0.9rem; }
+
+</style>
+</head>
+<body>
+<main>
+<h1>Ablation Matrix</h1>
+<p>Built from 1 Ablation Run results file alone: the same files and seed give this report byte for byte.</p>
+<dl>
+<dt>Golden Set</dt><dd><code>eval/data/multihop-rag/strat500-golden.jsonl</code></dd>
+<dt>Golden Set sha256</dt><dd><code>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</code></dd>
+<dt>Golden Set questions</dt><dd>5</dd>
+<dt>top_k</dt><dd>10</dd>
+<dt>Bootstrap</dt><dd>95% confidence, 50 resamples, seed 1</dd>
+</dl>
+<p>Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader&#x27;s interval covers its ok grades and excludes grader_error and not_applicable.</p>
+<div class="table-wrap">
+<table>
+<caption>Point estimate [95% confidence interval]. Latency is in milliseconds.</caption>
+<thead><tr>
+<th>Retrieval Config</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Correctness</th>
+<th class="num">Faithfulness</th>
+<th class="num">Latency p50 (ms)</th>
+<th class="num">Latency p95 (ms)</th>
+<th class="num">Tokens</th>
+<th class="num">Cost per Correct Answer</th>
+<th class="num">Scored</th>
+<th class="num">Skipped</th>
+<th class="num">Error</th>
+<th class="num">Concurrency</th>
+</tr></thead>
+<tbody>
+<tr><td>dense</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">0.625 [0.125, 1.000] · 1 error</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">2.0 [2.0, 2.0]</td><td class="num">—</td><td class="num">5</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">No price table was given, so Cost per Correct Answer is —; pass --prices with a price for each model the generate step names.</p>
+<h2>Runs</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Retrieval Config</th><th>Run ID</th><th>Harness version</th></tr></thead>
+<tbody>
+<tr><td>dense</td><td><code>answer-1</code></td><td>0.1.0</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Slices</h2>
+<h3>inference_query</h3>
+<p class="note">5 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Correctness</th>
+<th class="num">Faithfulness</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>dense</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">0.625 [0.250, 1.000] · 1 error</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">5</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Failure Attribution</h2>
+<h3>dense</h3>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Slice</th>
+<th class="num">Graded</th>
+<th class="num">Correct</th>
+<th class="num">Retrieval miss</th>
+<th class="num">Generation error</th>
+<th class="num">Citation error</th>
+<th class="num">Unattributed</th>
+</tr></thead>
+<tbody>
+<tr><td>All</td><td class="num">5</td><td class="num">0 (0%)</td><td class="num">2 (40%)</td><td class="num">0 (0%)</td><td class="num">0 (0%)</td><td class="num">3 (60%)</td></tr>
+<tr><td>inference_query</td><td class="num">5</td><td class="num">0 (0%)</td><td class="num">2 (40%)</td><td class="num">0 (0%)</td><td class="num">0 (0%)</td><td class="num">3 (60%)</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Judge calibration</h2>
+<h3>answer-1 · dense</h3>
+<p class="note">Judge model: <code>judge-model</code></p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Grader</th>
+<th class="num">Labelled (n)</th>
+<th class="num">Agreement</th>
+<th class="num">Cohen&#x27;s kappa</th>
+<th class="num">Skipped</th>
+<th class="num">Excluded</th>
+</tr></thead>
+<tbody>
+<tr><td>Correctness</td><td class="num">3</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1</td><td class="num">2</td></tr>
+<tr><td>Faithfulness</td><td class="num">5</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">—</td><td class="num">0</td><td class="num">1</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">Cohen&#x27;s kappa is — when both raters gave every compared answer the same label: expected agreement is 1, so kappa is undefined. Agreement is still shown, and a bootstrap resample with undefined kappa is dropped from the interval.</p>
+</main>
+</body>
+</html>

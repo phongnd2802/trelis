@@ -11,7 +11,9 @@ The harness fetches the MultiHop-RAG Benchmark Corpus, ingests a subset as
 Documents, waits for ingest to finish, reads and writes Golden Sets, and
 scores Ablation Runs under Retrieval Configs with Recall@5, Recall@10, MRR and
 nDCG@10. Answer Ablation Runs also grade each answer with a Grader:
-correctness, faithfulness and citation precision. It also runs an
+correctness, faithfulness and citation precision. `calibrate label` collects
+human labels for a sample of answers, and the report measures each judge-based
+Grader's agreement and Cohen's kappa against them. It also runs an
 OpenAI-compatible record/replay proxy so paid model calls are recorded once
 and replayed for free.
 
@@ -254,6 +256,43 @@ still requires a non-empty `TRELIS_EVAL_JUDGE_API_KEY` in replay, because it
 always sends an `Authorization` header; the proxy ignores its value when no
 upstream is called.
 
+## Calibrate the judge
+
+Label a sample of an answer run, then show each judge-based Grader's agreement
+with the person:
+
+```sh
+uv run --project eval trelis-eval calibrate label \
+  --run eval/runs/<run-id>/dense.jsonl \
+  --labels-out eval/labels/<name>.jsonl \
+  --size 60 --seed 1 --labeller <name>
+```
+
+The run must be an answer Ablation Run. The command samples `--size` scored
+questions (stratified by question type) that have at least one `ok`
+judge-based Grade. For each it shows the question, expected answer, answer and
+cited sources, but never the judge's Grades, and asks `y` (pass), `n` (fail),
+`s` (skip) or `q` (save and quit). Cited Chunks are read with
+`GET /chunks/{id}` using `TRELIS_BASE_URL` and `TRELIS_API_KEY` (or
+`--base-url`); a 404 shows `not readable`. The file is saved after every
+question, so the same command resumes at the first unlabelled question; the
+run file, size and seed must match the header. Label files are committed under
+`eval/labels/` and hold question ids and booleans only.
+
+Pass one or more label files to the report to add a **Judge calibration**
+section:
+
+```sh
+uv run --project eval trelis-eval report eval/baselines \
+  --labels eval/labels/<name>.jsonl
+```
+
+The section shows each judge-based Grader's `n`, agreement and Cohen's kappa
+with a seeded bootstrap interval, and the labels skipped or excluded from
+comparison. The sampling, label-file schema, binarization, formulas and
+interval rules are in
+[docs/metrics.md](docs/metrics.md#judge-calibration).
+
 ## Build the Ablation Matrix report
 
 Turn results files into the Ablation Matrix, with a 95% confidence interval on
@@ -269,8 +308,10 @@ writes `eval/reports/ablation-matrix.md` and `ablation-matrix.html`, and prints
 both paths. `--seed` (default 1) and `--resamples` (default 10,000) control the
 bootstrap; `--out-dir` chooses another directory. `--prices PATH` names the
 price table (default `eval/prices.toml` when it exists; a missing file given
-explicitly is an error). It needs no running Trelis. The report also has one
-table per Slice and, for answer runs, a Failure Attribution table. Latency is
+explicitly is an error). `--labels FILE` (repeatable) adds the Judge
+calibration section described above. It needs no running Trelis. The report
+also has one table per Slice and, for answer runs, a Failure Attribution
+table. Latency is
 shown only for `live` and `passthrough` runs: a `record` run mixes recorded
 upstream calls with replayed ones, a `replay` run replays every call, and a
 results file from before model modes shows `unknown`, with a note under the
@@ -396,7 +437,7 @@ or `make eval-test` from the repository root. Tests use hand-written fixtures
 in `tests/fixtures/` and `httpx.MockTransport`; they need no running Trelis and
 never download the real dataset.
 
-`tests/golden/` holds the committed Markdown and HTML report of
-`eval/baselines/`, so any change to the report output shows up in the PR diff.
-When a change is intended, rewrite them with
+`tests/golden/` holds the committed Markdown and HTML reports (the baselines
+and a calibration example), so any change to the report output shows up in the
+PR diff. When a change is intended, rewrite them with
 `TRELIS_EVAL_UPDATE_GOLDEN=1 make eval-test` and commit the result.

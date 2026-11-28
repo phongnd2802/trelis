@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fakes import AnswerServer
 
+from trelis_eval.ablation_run import file_sha256
 from trelis_eval.cli import DEFAULT_PRICES, main
 from trelis_eval.golden import (
     Evidence,
@@ -1538,3 +1539,162 @@ output_per_million = 200.0
     assert "Cost per Correct Answer (USD)" in markdown
     row = next(line for line in markdown.splitlines() if line.startswith("| dense |"))
     assert "0.001400" in row
+
+
+def test_calibrate_label_rejects_a_retrieval_run(tmp_path, monkeypatch, capsys):
+    results = write_varied_results_file(tmp_path, monkeypatch)
+
+    code = main(
+        [
+            "calibrate",
+            "label",
+            "--run",
+            str(results),
+            "--labels-out",
+            str(tmp_path / "labels.jsonl"),
+        ]
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "answer Ablation Run" in error
+    assert not (tmp_path / "labels.jsonl").exists()
+
+
+def test_calibrate_label_rejects_a_changed_golden_set(tmp_path, monkeypatch, capsys):
+    results = write_answer_results_file(tmp_path, monkeypatch)
+    header = json.loads(results.read_text(encoding="utf-8").splitlines()[0])
+    golden_path = Path(header["golden_set"]["path"])
+    expected = header["golden_set"]["sha256"]
+    golden_path.write_text(golden_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    actual = file_sha256(golden_path)
+    labels_out = tmp_path / "labels.jsonl"
+
+    code = main(
+        [
+            "calibrate",
+            "label",
+            "--run",
+            str(results),
+            "--labels-out",
+            str(labels_out),
+        ]
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert actual in error
+    assert expected in error
+    assert not labels_out.exists()
+
+
+def test_calibrate_label_writes_a_header_and_labels_and_rejects_a_new_size(
+    tmp_path, monkeypatch, capsys
+):
+    results = write_answer_results_file(tmp_path, monkeypatch)
+    labels_out = tmp_path / "labels.jsonl"
+    answers = iter(["y", "n"])
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+
+    def no_chunk_requests(request):
+        pytest.fail(f"this run cites nothing, so no chunk request was expected: {request.url}")
+
+    code = main(
+        [
+            "calibrate",
+            "label",
+            "--run",
+            str(results),
+            "--labels-out",
+            str(labels_out),
+            "--size",
+            "2",
+            "--seed",
+            "1",
+            "--labeller",
+            "tester",
+        ],
+        transport=httpx.MockTransport(no_chunk_requests),
+    )
+
+    assert code == 0
+    assert f"2/2 sampled questions labelled -> {labels_out}" in capsys.readouterr().out
+    lines = [json.loads(line) for line in labels_out.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["type"] == "labels"
+    assert lines[0]["run"]["sha256"] == file_sha256(results)
+    assert lines[0]["run"]["run_id"] == "20260101T000000Z"
+    assert lines[0]["run"]["config"] == "dense"
+    assert lines[0]["run"]["judge_model"] == "judge-model"
+    assert lines[0]["sample"] == {"size": 2, "seed": 1}
+    assert lines[0]["graders"] == ["correctness"]
+    assert lines[0]["labeller"] == "tester"
+    assert [line["labels"] for line in lines[1:]] == [
+        {"correctness": True},
+        {"correctness": False},
+    ]
+
+    code = main(
+        [
+            "calibrate",
+            "label",
+            "--run",
+            str(results),
+            "--labels-out",
+            str(labels_out),
+            "--size",
+            "1",
+            "--seed",
+            "1",
+        ]
+    )
+
+    assert code == 1
+    assert "size" in capsys.readouterr().err
+
+
+def test_report_with_labels_writes_the_judge_calibration_section(tmp_path, monkeypatch, capsys):
+    results = write_answer_results_file(tmp_path, monkeypatch)
+    labels_out = tmp_path / "labels.jsonl"
+    answers = iter(["y", "n"])
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+    assert (
+        main(
+            [
+                "calibrate",
+                "label",
+                "--run",
+                str(results),
+                "--labels-out",
+                str(labels_out),
+                "--size",
+                "2",
+                "--seed",
+                "1",
+            ],
+            transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")),
+        )
+        == 0
+    )
+    monkeypatch.delenv("TRELIS_API_KEY")
+    out_dir = tmp_path / "report"
+
+    code = main(
+        [
+            "report",
+            str(results),
+            "--labels",
+            str(labels_out),
+            "--resamples",
+            "50",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+
+    assert code == 0
+    markdown = (out_dir / "ablation-matrix.md").read_text(encoding="utf-8")
+    assert "## Judge calibration" in markdown
+    assert "### 20260101T000000Z · dense" in markdown
+    assert "Judge model: `judge-model`" in markdown
+    assert "Labelled (n)" in markdown
+    assert "Cohen's kappa" in markdown

@@ -2,12 +2,23 @@
 
 These helpers raise ``ValueError`` with an optional ``where`` prefix, so a
 results-file reader can name the path and line while an API payload reader
-leaves it out. ``golden.py`` keeps its own collected-error validation.
+leaves it out. ``collect`` records one helper's message in a problem list
+instead of raising it, so a reader can report every problem at once.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
+
+
+def collect[T](problems: list[str], fn: Callable[..., T], *args: Any, **kwargs: Any) -> T | None:
+    """Run one validator, recording its ``ValueError`` instead of raising it."""
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as exc:
+        problems.append(str(exc))
+        return None
 
 
 def check_fields(
