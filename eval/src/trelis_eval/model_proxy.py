@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 import httpx
@@ -45,7 +45,22 @@ SCHEMA_VERSION = 1
 UPSTREAM_TIMEOUT = 300.0
 """Seconds one paid model call may take; a long answer must not be cut off."""
 
+_CHUNKED_DRAIN_LIMIT = 1024 * 1024
+"""The most bytes the drain reads from a rejected chunked request, framing
+and chunk data together.
+
+The drain exists so the client can finish writing before the proxy closes;
+a body over this limit is answered without being read, which may race the
+client's last write. The limit is checked after a whole size or trailer line
+(up to ``_CHUNK_LINE_LIMIT``) has been read, so that line can take the total
+past the limit before the drain stops.
+"""
+
+_CHUNK_LINE_LIMIT = 8 * 1024
+"""The longest chunk-size or trailer line the drain reads before giving up."""
+
 _ROLE_RE = re.compile(r"[a-z]+")
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]+")
 _FORWARDED_HEADERS = ("Authorization", "Content-Type", "Accept")
 """The request headers the proxy copies upstream. Hop-by-hop ones never go."""
 
@@ -462,7 +477,16 @@ def _error(message: str, kind: str) -> dict[str, Any]:
 
 
 class _BadRequest(Exception):
-    """The request cannot be read as an HTTP body the proxy understands."""
+    """The request cannot be read as an HTTP body the proxy understands.
+
+    ``chunked`` marks a body refused for its transfer framing: it can still be
+    drained to its terminator before the answer, so the client's last write
+    does not race the close.
+    """
+
+    def __init__(self, message: str, *, chunked: bool = False) -> None:
+        super().__init__(message)
+        self.chunked = chunked
 
 
 class _ProxyServer(ThreadingHTTPServer):
@@ -518,9 +542,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
         except _BadRequest as exc:
-            # The unread body cannot be framed again, so this connection must
-            # not be reused for the next request.
-            self.close_connection = True
+            self._reject_unread_body(exc)
             self._send_json(400, _error(str(exc), "bad_request"))
             return
         role, path = _split_role(self.path)
@@ -576,7 +598,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """The request body's length, refusing framing the proxy cannot read."""
         transfer_encoding = self.headers.get("Transfer-Encoding", "").strip().lower()
         if transfer_encoding not in ("", "identity"):
-            raise _BadRequest("chunked request bodies are not supported; send Content-Length")
+            raise _BadRequest(
+                "chunked request bodies are not supported; send Content-Length",
+                chunked=transfer_encoding.split(",")[-1].strip() == "chunked",
+            )
         length_text = self.headers.get("Content-Length", "0").strip() or "0"
         try:
             length = int(length_text)
@@ -594,6 +619,18 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if len(body) != length:
             raise _BadRequest(f"request body ended after {len(body)} of {length} bytes")
         return body
+
+    def _reject_unread_body(self, exc: _BadRequest) -> None:
+        """Drain a rejected chunked body, then close before answering 400 or 405.
+
+        Answering a body the proxy never read can close the socket while the
+        client is still writing it. Only a chunked body is self-delimiting,
+        so only it can be drained to its terminator first; any other rejected
+        body stays unread and the close may race that write.
+        """
+        if exc.chunked:
+            _drain_chunked(self.rfile)
+        self.close_connection = True
 
     def _replay_miss(self, role: str, path: str, key: str, request: Any) -> None:
         model = _request_model(request) or "<none>"
@@ -802,8 +839,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _discard_body(self) -> None:
         try:
             length = self._body_length()
-        except _BadRequest:
-            self.close_connection = True
+        except _BadRequest as exc:
+            self._reject_unread_body(exc)
             return
         if length == 0:
             return
@@ -889,3 +926,62 @@ def _is_stream(request: Any, content_type: str) -> bool:
     if isinstance(request, dict) and request.get("stream") is True:
         return True
     return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _drain_chunked(stream: BinaryIO) -> bool:
+    """Read and discard a chunked body, returning whether it reached its end.
+
+    A chunked request is refused before it is read, so closing the socket can
+    race the client's last write and fail it with ``BrokenPipeError``. Reading
+    the body up to and including the zero-size chunk and its trailer section
+    first lets every byte the client sends arrive before the close.
+
+    Returns True only when the end of the body was reached. That bool is the
+    seam the unit tests exercise; the handlers ignore it and answer 400 or 405
+    either way. A body over ``_CHUNKED_DRAIN_LIMIT``, malformed framing or a
+    failed read stops the drain, and the close may then race the last write.
+
+    Only the chunk framing is parsed: chunk data is read by its size, and a
+    trailer line is discarded without being interpreted.
+    """
+    drained = 0
+
+    def read_line() -> bytes | None:
+        """Read and count one CRLF line, or None at EOF or over a limit."""
+        nonlocal drained
+        line = stream.readline(_CHUNK_LINE_LIMIT)
+        if not line.endswith(b"\r\n"):
+            return None
+        drained += len(line)
+        if drained > _CHUNKED_DRAIN_LIMIT:
+            return None
+        return line
+
+    try:
+        while True:
+            line = read_line()
+            if line is None:
+                return False
+            size_text = line[:-2].split(b";", 1)[0].strip()
+            # More than eight hex digits cannot fit under the limit, and
+            # Python refuses to convert a very long digit string at all.
+            if len(size_text) > 8 or not _CHUNK_SIZE_RE.fullmatch(size_text):
+                return False
+            size = int(size_text, 16)
+            if size == 0:
+                while True:
+                    trailer = read_line()
+                    if trailer is None:
+                        return False
+                    if trailer == b"\r\n":
+                        return True
+            drained += size
+            if drained > _CHUNKED_DRAIN_LIMIT:
+                return False
+            if len(stream.read(size)) != size:
+                return False
+            if stream.read(2) != b"\r\n":
+                return False
+            drained += 2
+    except OSError:
+        return False

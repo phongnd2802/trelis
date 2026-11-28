@@ -4,7 +4,9 @@ import base64
 import errno
 import gzip
 import http.client
+import io
 import json
+import select
 import socket
 import struct
 import threading
@@ -15,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from trelis_eval import model_proxy
 from trelis_eval.model_proxy import (
     Fixture,
     FixtureError,
@@ -185,6 +188,49 @@ def post(base_url, role, path, body, **headers):
         },
         timeout=15,
     )
+
+
+def chunked_request_head(method, path):
+    """The request line and headers of a chunked HTTP/1.1 request."""
+    return (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: proxy\r\n"
+        f"Authorization: {AUTHORIZATION}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Transfer-Encoding: chunked\r\n\r\n"
+    ).encode()
+
+
+def chunked_frames(chunks):
+    """Frame each chunk with its hex size, without the terminating chunk."""
+    return b"".join(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n" for chunk in chunks)
+
+
+def chunked_terminator(trailers=()):
+    """The zero-size chunk and its trailer section."""
+    trailer_section = b"".join(f"{name}: {value}\r\n".encode() for name, value in trailers)
+    return b"0\r\n" + trailer_section + b"\r\n"
+
+
+def send_chunked_request(connection, method, path, chunks, trailers=()):
+    """Send one HTTP/1.1 request whose body is framed by chunk sizes."""
+    connection.sendall(
+        chunked_request_head(method, path) + chunked_frames(chunks) + chunked_terminator(trailers)
+    )
+
+
+def read_raw_response(connection):
+    """Read one raw response until the server closes the connection."""
+    data = b""
+    while piece := connection.recv(65536):
+        data += piece
+    return data
+
+
+def open_raw_connection(proxy):
+    """Open a raw socket to a running proxy for a hand-framed request."""
+    host, port = proxy.server.server_address[:2]
+    return socket.create_connection((host, port), timeout=10)
 
 
 def fixture_files(fixtures_dir: Path):
@@ -520,8 +566,7 @@ def test_record_keeps_draining_and_saves_when_the_client_disconnects(tmp_path, u
     config = ProxyConfig(ProxyMode.RECORD, fixtures, {"chat": upstream.url})
 
     with RunningProxy(config) as proxy:
-        host, port = proxy.server.server_address[:2]
-        sock = socket.create_connection((host, port), timeout=10)
+        sock = open_raw_connection(proxy)
         request = (
             b"POST /chat/chat/completions HTTP/1.1\r\n"
             b"Host: proxy\r\n"
@@ -619,6 +664,155 @@ def test_unknown_role_is_404_and_other_methods_are_405(tmp_path, upstream):
     assert upstream.requests == []
 
 
+def test_drain_chunked_consumes_a_body_with_extensions_and_trailers():
+    stream = io.BytesIO(
+        b"4\r\nWiki\r\n5;name=value\r\npedia\r\n0\r\nX-Checksum: abcdef\r\n\r\nthe next request"
+    )
+
+    assert model_proxy._drain_chunked(stream) is True
+    assert stream.read() == b"the next request"
+
+
+def test_drain_chunked_accepts_whitespace_before_a_chunk_extension():
+    stream = io.BytesIO(b"5 ;ext=1\r\npedia\r\n0\r\n\r\nthe next request")
+
+    assert model_proxy._drain_chunked(stream) is True
+    assert stream.read() == b"the next request"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not-a-size\r\nWiki\r\n0\r\n\r\n",
+        b"4\nWiki\r\n0\r\n\r\n",
+        b"4\r\nWikiXX\r\n0\r\n\r\n",
+        b"0\r\nX-Trailer: never terminated",
+    ],
+)
+def test_drain_chunked_stops_on_malformed_framing(body):
+    assert model_proxy._drain_chunked(io.BytesIO(body)) is False
+
+
+def test_drain_chunked_stops_when_the_body_exceeds_the_limit():
+    size = model_proxy._CHUNKED_DRAIN_LIMIT + 1
+    stream = io.BytesIO(f"{size:X};ext=1\r\n".encode() + b"x" * size + b"\r\n0\r\n\r\n")
+
+    assert model_proxy._drain_chunked(stream) is False
+
+
+@pytest.mark.parametrize("body", [b"5\r\nabc", b"5\r\nabcde"])
+def test_drain_chunked_stops_at_eof_mid_chunk(body):
+    assert model_proxy._drain_chunked(io.BytesIO(body)) is False
+
+
+class FailingReadStream:
+    """A chunked stream whose body read fails as a dropped connection would."""
+
+    def readline(self, limit=-1):
+        return b"4\r\n"
+
+    def read(self, size=-1):
+        raise OSError(errno.ECONNRESET, "connection reset")
+
+
+def test_drain_chunked_stops_when_the_read_fails():
+    assert model_proxy._drain_chunked(FailingReadStream()) is False
+
+
+def test_a_chunked_request_is_drained_before_the_400_and_a_new_connection_works(tmp_path, upstream):
+    config = ProxyConfig(ProxyMode.RECORD, tmp_path / "fixtures", {"embedding": upstream.url})
+    body = b'{"model": "embedding-model", "input": ["alpha"]}'
+
+    with RunningProxy(config) as proxy:
+        connection = open_raw_connection(proxy)
+        send_chunked_request(
+            connection,
+            "POST",
+            "/embedding/embeddings",
+            [body[:20], body[20:]],
+            trailers=[("X-Checksum", "abcdef")],
+        )
+        rejected = read_raw_response(connection)
+        connection.close()
+
+        accepted = post(proxy.base_url, "embedding", "/embeddings", body)
+
+    assert rejected.startswith(b"HTTP/1.1 400")
+    assert b"Connection: close" in rejected
+    assert b"chunked request bodies are not supported; send Content-Length" in rejected
+    assert accepted.status_code == 200
+    assert accepted.content == EMBEDDING_BODY
+
+
+def test_a_malformed_chunked_body_still_gets_the_400(tmp_path, upstream):
+    config = ProxyConfig(ProxyMode.RECORD, tmp_path / "fixtures", {"embedding": upstream.url})
+
+    with RunningProxy(config) as proxy:
+        connection = open_raw_connection(proxy)
+        connection.sendall(
+            chunked_request_head("POST", "/embedding/embeddings") + b"not-a-size\r\n"
+        )
+        rejected = read_raw_response(connection)
+        connection.close()
+
+    assert rejected.startswith(b"HTTP/1.1 400")
+    assert b"chunked request bodies are not supported; send Content-Length" in rejected
+    assert b"Connection: close" in rejected
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "message", "expected_headers"),
+    [
+        ("POST", b"HTTP/1.1 400", b"chunked request bodies are not supported", ()),
+        ("GET", b"HTTP/1.1 405", b"method GET is not allowed", (b"Allow: POST",)),
+    ],
+)
+def test_the_proxy_answers_only_after_the_chunked_body_ends(
+    tmp_path, upstream, method, status, message, expected_headers
+):
+    config = ProxyConfig(ProxyMode.RECORD, tmp_path / "fixtures", {"embedding": upstream.url})
+    body = b'{"model": "embedding-model", "input": ["alpha"]}'
+
+    with RunningProxy(config) as proxy:
+        connection = open_raw_connection(proxy)
+        connection.sendall(
+            chunked_request_head(method, "/embedding/embeddings") + chunked_frames([body])
+        )
+
+        readable, _, _ = select.select([connection], [], [], 0.5)
+        assert readable == [], "the proxy answered before the chunked body ended"
+
+        connection.sendall(chunked_terminator())
+        response = read_raw_response(connection)
+        connection.close()
+
+        accepted = post(proxy.base_url, "embedding", "/embeddings", body)
+
+    assert response.startswith(status)
+    assert message in response
+    assert b"Connection: close" in response
+    for header in expected_headers:
+        assert header in response
+    assert accepted.status_code == 200
+    assert accepted.content == EMBEDDING_BODY
+
+
+def test_an_invalid_content_length_is_rejected_without_reading_a_body(tmp_path, upstream):
+    config = ProxyConfig(ProxyMode.RECORD, tmp_path / "fixtures", {"embedding": upstream.url})
+
+    with RunningProxy(config) as proxy:
+        connection = open_raw_connection(proxy)
+        connection.sendall(
+            b"POST /embedding/embeddings HTTP/1.1\r\nHost: proxy\r\nContent-Length: nope\r\n\r\n"
+        )
+        rejected = read_raw_response(connection)
+        connection.close()
+
+    assert rejected.startswith(b"HTTP/1.1 400")
+    assert b"invalid Content-Length 'nope'" in rejected
+    assert b"Connection: close" in rejected
+
+
 def test_a_rejected_chunked_request_closes_the_connection_cleanly(tmp_path, upstream):
     config = ProxyConfig(ProxyMode.RECORD, tmp_path / "fixtures", {"embedding": upstream.url})
     body = b'{"model": "embedding-model", "input": ["alpha"]}'
@@ -639,7 +833,11 @@ def test_a_rejected_chunked_request_closes_the_connection_cleanly(tmp_path, upst
         )
         rejected = connection.getresponse()
         assert rejected.status == 400
-        assert "chunked request bodies" in rejected.read().decode()
+        assert rejected.getheader("Connection") == "close"
+        assert (
+            "chunked request bodies are not supported; send Content-Length"
+            in rejected.read().decode()
+        )
 
         connection.request(
             "POST",
