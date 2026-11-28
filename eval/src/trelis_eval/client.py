@@ -6,7 +6,7 @@ one Principal with that Principal's API key, exactly as any other client does.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -20,6 +20,7 @@ from ._fields import (
     optional_int_field,
     optional_string_field,
     string_field,
+    string_list_field,
 )
 
 
@@ -105,6 +106,69 @@ class RetrievedChunk:
 
 
 @dataclass(frozen=True)
+class Usage:
+    """The token accounting of one chat call, on an answer or a trace step."""
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+    @classmethod
+    def from_json(cls, value: Any) -> Usage:
+        """Read one usage object, rejecting a malformed one."""
+        if not isinstance(value, dict):
+            raise ValueError("usage must be a JSON object")
+        return cls(
+            prompt_tokens=int_field(value, "prompt_tokens"),
+            completion_tokens=int_field(value, "completion_tokens"),
+            total_tokens=int_field(value, "total_tokens"),
+        )
+
+
+@dataclass(frozen=True)
+class QueryEvidence:
+    """One query a decomposed retrieval searched with and the Chunks it found."""
+
+    query: str
+    chunk_ids: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, value: Any) -> QueryEvidence:
+        """Read one query evidence entry, rejecting a malformed object."""
+        if not isinstance(value, dict):
+            raise ValueError("query evidence must be a JSON object")
+        return cls(
+            query=string_field(value, "query"),
+            chunk_ids=string_list_field(value, "chunk_ids"),
+        )
+
+
+@dataclass(frozen=True)
+class ParentExpansion:
+    """How one parent_child result was built; its Parent Chunk may be absent."""
+
+    chunk_id: str
+    parent_chunk_id: str | None
+    matched_chunk_ids: tuple[str, ...]
+
+    @classmethod
+    def from_json(cls, value: Any) -> ParentExpansion:
+        """Read one expansion entry, rejecting a malformed object."""
+        if not isinstance(value, dict):
+            raise ValueError("parent expansion must be a JSON object")
+        if "parent_chunk_id" not in value:
+            raise ValueError("field 'parent_chunk_id' must be a string or null")
+        parent_chunk_id = value["parent_chunk_id"]
+        if parent_chunk_id is not None and not isinstance(parent_chunk_id, str):
+            raise ValueError("field 'parent_chunk_id' must be a string or null")
+        return cls(
+            chunk_id=string_field(value, "chunk_id"),
+            parent_chunk_id=parent_chunk_id,
+            matched_chunk_ids=string_list_field(value, "matched_chunk_ids"),
+        )
+
+
+@dataclass(frozen=True)
 class TraceStep:
     """One timed step of one POST /retrieve call; optional fields depend on the step."""
 
@@ -113,10 +177,19 @@ class TraceStep:
     duration_ms: int
     model: str | None
     candidates: int | None
+    rewritten_query: str | None = None
+    queries: tuple[QueryEvidence, ...] | None = None
+    query_index: int | None = None
+    usage: Usage | None = None
+    expanded: tuple[ParentExpansion, ...] | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> TraceStep:
-        """Read one trace step, rejecting a malformed object."""
+        """Read one trace step, rejecting a malformed object.
+
+        A field the harness does not know is ignored, so a later Trelis field
+        never breaks a run.
+        """
         if not isinstance(value, dict):
             raise ValueError("trace step must be a JSON object")
         return cls(
@@ -125,6 +198,11 @@ class TraceStep:
             duration_ms=int_field(value, "duration_ms"),
             model=optional_string_field(value, "model"),
             candidates=optional_int_field(value, "candidates"),
+            rewritten_query=optional_string_field(value, "rewritten_query"),
+            queries=_optional_list(value, "queries", QueryEvidence.from_json),
+            query_index=optional_int_field(value, "query_index"),
+            usage=_optional_usage(value, "usage"),
+            expanded=_optional_list(value, "expanded", ParentExpansion.from_json),
         )
 
 
@@ -169,26 +247,6 @@ class Citation:
             marker=int_field(value, "marker"),
             chunk_id=string_field(value, "chunk_id"),
             document_id=string_field(value, "document_id"),
-        )
-
-
-@dataclass(frozen=True)
-class Usage:
-    """The chat call's token accounting from POST /answer."""
-
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-
-    @classmethod
-    def from_json(cls, value: Any) -> Usage:
-        """Read one usage object, rejecting a malformed one."""
-        if not isinstance(value, dict):
-            raise ValueError("usage must be a JSON object")
-        return cls(
-            prompt_tokens=int_field(value, "prompt_tokens"),
-            completion_tokens=int_field(value, "completion_tokens"),
-            total_tokens=int_field(value, "total_tokens"),
         )
 
 
@@ -411,6 +469,25 @@ class TrelisClient:
             elif isinstance(body.get("message"), str):
                 message = body["message"]
         raise TrelisError(response.status_code, code, message)
+
+
+def _optional_list[T](
+    value: dict[str, Any], name: str, from_json: Callable[[Any], T]
+) -> tuple[T, ...] | None:
+    """Return an optional list of JSON entries read by ``from_json``."""
+    if name not in value:
+        return None
+    field = value[name]
+    if not isinstance(field, list):
+        raise ValueError(f"field {name!r} must be a list")
+    return tuple(from_json(item) for item in field)
+
+
+def _optional_usage(value: dict[str, Any], name: str) -> Usage | None:
+    """Return an optional usage object, rejecting a malformed one."""
+    if name not in value:
+        return None
+    return Usage.from_json(value[name])
 
 
 def _json(response: httpx.Response) -> Any:

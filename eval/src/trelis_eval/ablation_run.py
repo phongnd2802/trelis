@@ -34,7 +34,16 @@ from ._fields import (
     string_field,
     string_list_field,
 )
-from .client import Citation, RetrievedChunk, TraceStep, TrelisClient, TrelisError, Usage
+from .client import (
+    Citation,
+    ParentExpansion,
+    QueryEvidence,
+    RetrievedChunk,
+    TraceStep,
+    TrelisClient,
+    TrelisError,
+    Usage,
+)
 from .golden import GoldenQuestion
 from .graders import Grade, Grader, GradeStatus, GradingInput, validate_grader_names
 from .metrics import (
@@ -969,7 +978,7 @@ def _citation_record(citation: Citation) -> dict[str, Any]:
 
 
 def _usage_record(usage: Usage) -> dict[str, int]:
-    """Build the token usage of an answer question line."""
+    """Build the token usage of an answer question line or a trace step."""
     return {
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
@@ -997,6 +1006,26 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
         record["model"] = step.model
     if step.candidates is not None:
         record["candidates"] = step.candidates
+    if step.rewritten_query is not None:
+        record["rewritten_query"] = step.rewritten_query
+    if step.queries is not None:
+        record["queries"] = [
+            {"query": evidence.query, "chunk_ids": list(evidence.chunk_ids)}
+            for evidence in step.queries
+        ]
+    if step.query_index is not None:
+        record["query_index"] = step.query_index
+    if step.usage is not None:
+        record["usage"] = _usage_record(step.usage)
+    if step.expanded is not None:
+        record["expanded"] = [
+            {
+                "chunk_id": expansion.chunk_id,
+                "parent_chunk_id": expansion.parent_chunk_id,
+                "matched_chunk_ids": list(expansion.matched_chunk_ids),
+            }
+            for expansion in step.expanded
+        ]
     return record
 
 
@@ -1383,12 +1412,19 @@ def _parse_citations(value: Any, where: str) -> tuple[Citation, ...]:
     return tuple(citations)
 
 
-def _parse_usage(value: Any, where: str) -> Usage | None:
-    """Validate the usage object of an answer question line."""
+def _parse_usage(value: Any, where: str, *, allow_null: bool = True) -> Usage | None:
+    """Validate a usage object on an answer question line or a trace step.
+
+    An answer question's usage is null on a skipped or error question, while a
+    trace step omits the field instead, so a trace passes ``allow_null=False``.
+    """
     if value is None:
-        return None
+        if allow_null:
+            return None
+        raise ValueError(f"{where}: expected a JSON object")
     if not isinstance(value, dict):
-        raise ValueError(f"{where}: expected a JSON object or null")
+        expected = "a JSON object or null" if allow_null else "a JSON object"
+        raise ValueError(f"{where}: expected {expected}")
     check_fields(value, {"prompt_tokens", "completion_tokens", "total_tokens"}, where)
     return Usage(
         prompt_tokens=int_field(value, "prompt_tokens", where),
@@ -1462,10 +1498,30 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
             raise ValueError(f"{item_where}: expected a JSON object")
         check_fields(
             item,
-            {"step", "technique", "duration_ms", "model", "candidates"},
+            {
+                "step",
+                "technique",
+                "duration_ms",
+                "model",
+                "candidates",
+                "rewritten_query",
+                "queries",
+                "query_index",
+                "usage",
+                "expanded",
+            },
             item_where,
             required={"step", "technique", "duration_ms"},
         )
+        rewritten_query = None
+        if "rewritten_query" in item:
+            rewritten_query = string_field(item, "rewritten_query", item_where)
+        query_index = None
+        if "query_index" in item:
+            query_index = int_field(item, "query_index", item_where)
+        usage = None
+        if "usage" in item:
+            usage = _parse_usage(item["usage"], f"{item_where}: usage", allow_null=False)
         steps.append(
             TraceStep(
                 step=string_field(item, "step", item_where),
@@ -1473,9 +1529,69 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 duration_ms=int_field(item, "duration_ms", item_where),
                 model=optional_string_field(item, "model", item_where),
                 candidates=optional_int_field(item, "candidates", item_where),
+                rewritten_query=rewritten_query,
+                queries=_parse_optional_objects(
+                    item,
+                    "queries",
+                    item_where,
+                    {"query", "chunk_ids"},
+                    _parse_query_evidence,
+                ),
+                query_index=query_index,
+                usage=usage,
+                expanded=_parse_optional_objects(
+                    item,
+                    "expanded",
+                    item_where,
+                    {"chunk_id", "parent_chunk_id", "matched_chunk_ids"},
+                    _parse_parent_expansion,
+                ),
             )
         )
     return tuple(steps)
+
+
+def _parse_optional_objects[T](
+    value: dict[str, Any],
+    name: str,
+    where: str,
+    allowed: set[str],
+    parse: Callable[[dict[str, Any], str], T],
+) -> tuple[T, ...] | None:
+    """Validate an optional list of objects on a trace step."""
+    if name not in value:
+        return None
+    items = value[name]
+    if not isinstance(items, list):
+        raise ValueError(f"{where}: {name!r} must be a list")
+    parsed: list[T] = []
+    for index, item in enumerate(items):
+        item_where = f"{where}: {name}[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{item_where}: expected a JSON object")
+        check_fields(item, allowed, item_where)
+        parsed.append(parse(item, item_where))
+    return tuple(parsed)
+
+
+def _parse_query_evidence(item: dict[str, Any], where: str) -> QueryEvidence:
+    """Validate one queries entry of a trace step."""
+    return QueryEvidence(
+        query=string_field(item, "query", where),
+        chunk_ids=string_list_field(item, "chunk_ids", where),
+    )
+
+
+def _parse_parent_expansion(item: dict[str, Any], where: str) -> ParentExpansion:
+    """Validate one expanded entry of a trace step."""
+    parent_chunk_id = item["parent_chunk_id"]
+    if parent_chunk_id is not None and not isinstance(parent_chunk_id, str):
+        raise ValueError(f"{where}: 'parent_chunk_id' must be a string or null")
+    return ParentExpansion(
+        chunk_id=string_field(item, "chunk_id", where),
+        parent_chunk_id=parent_chunk_id,
+        matched_chunk_ids=string_list_field(item, "matched_chunk_ids", where),
+    )
 
 
 def _parse_question_metrics(value: Any, where: str) -> QuestionMetrics:
