@@ -60,7 +60,10 @@ type traceStep struct {
 	} `json:"queries"`
 	// QueryIndex is the query an embed_query or search step ran for.
 	QueryIndex *int `json:"query_index"`
-	Usage      *struct {
+	// Summary and CompactedTurns are on the compact_history step.
+	Summary        string `json:"summary"`
+	CompactedTurns *int   `json:"compacted_turns"`
+	Usage          *struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`

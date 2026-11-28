@@ -385,6 +385,10 @@ type RetrievedChunk struct {
 
 // The steps a retrieval run records in its trace.
 const (
+	// TraceStepCompactHistory folds the older turns of a Conversation History
+	// that no longer fit its budget into one summary with the chat role,
+	// before the rewrite prompt is built.
+	TraceStepCompactHistory = "compact_history"
 	// TraceStepRewriteQuery rewrites the latest question into a standalone
 	// query with the chat role, using the Conversation History.
 	TraceStepRewriteQuery = "rewrite_query"
@@ -452,8 +456,15 @@ type TraceStep struct {
 	// embed_query, generate_hypothetical or search step ran for; it is set
 	// only when the config names query_decomposition.
 	QueryIndex *int `json:"query_index,omitempty"`
-	// Usage is the chat call's token accounting on the rewrite_query,
-	// decompose_query or generate_hypothetical step.
+	// Summary is the summary of the older Conversation History turns the
+	// rewrite received, on the compact_history step: the model's reply cut to
+	// the history budget, or empty when the reply was blank or missing.
+	Summary string `json:"summary,omitempty"`
+	// CompactedTurns is how many older turns the compact_history step folded
+	// into the summary.
+	CompactedTurns *int `json:"compacted_turns,omitempty"`
+	// Usage is the chat call's token accounting on the compact_history,
+	// rewrite_query, decompose_query or generate_hypothetical step.
 	Usage *TokenUsage `json:"usage,omitempty"`
 }
 
@@ -502,7 +513,8 @@ type RetrievalResult struct {
 	// rewrite_query trace step records it on the wire.
 	RewrittenQuery *string `json:"-"`
 	// ChatUsage is the token usage of every chat call retrieval made, the
-	// rewrite, the decomposition and the hypothetical answers summed, and the
-	// zero value when none did, so a caller can account for every model call.
+	// history compaction, the rewrite, the decomposition and the hypothetical
+	// answers summed, and the zero value when none did, so a caller can
+	// account for every model call.
 	ChatUsage TokenUsage `json:"-"`
 }

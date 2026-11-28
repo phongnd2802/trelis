@@ -1021,6 +1021,10 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
         ]
     if step.query_index is not None:
         record["query_index"] = step.query_index
+    if step.summary is not None:
+        record["summary"] = step.summary
+    if step.compacted_turns is not None:
+        record["compacted_turns"] = step.compacted_turns
     if step.usage is not None:
         record["usage"] = _usage_record(step.usage)
     if step.expanded is not None:
@@ -1517,6 +1521,8 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 "query_index",
                 "usage",
                 "expanded",
+                "summary",
+                "compacted_turns",
             },
             item_where,
             required={"step", "technique", "duration_ms"},
@@ -1533,6 +1539,12 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
         usage = None
         if "usage" in item:
             usage = _parse_usage(item["usage"], f"{item_where}: usage", allow_null=False)
+        summary = None
+        if "summary" in item:
+            summary = string_field(item, "summary", item_where)
+        compacted_turns = None
+        if "compacted_turns" in item:
+            compacted_turns = int_field(item, "compacted_turns", item_where)
         steps.append(
             TraceStep(
                 step=string_field(item, "step", item_where),
@@ -1558,6 +1570,8 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                     {"chunk_id", "parent_chunk_id", "matched_chunk_ids"},
                     _parse_parent_expansion,
                 ),
+                summary=summary,
+                compacted_turns=compacted_turns,
             )
         )
     return tuple(steps)

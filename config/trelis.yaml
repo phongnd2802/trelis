@@ -100,6 +100,20 @@ chunking:
   # at least twice chunk_size.
   parent_chunk_size: 2048
 
+# Conversations. A follow-up question carries the Conversation's earlier turns
+# into retrieval so a query rewrite can resolve what it refers to. A long
+# conversation keeps working: history_budget bounds the turns carried verbatim
+# (the latest is always kept) and, separately, the summary that replaces the
+# older ones, so the rewrite prompt can carry up to about twice the budget.
+conversation:
+  # How many recent turns a follow-up loads before turns whose source
+  # Documents are no longer readable are dropped.
+  history_max_turns: 50
+  # The most runes the turns kept verbatim may total, and separately the most
+  # runes the summary of the older turns may carry; older turns beyond the
+  # kept ones are compacted into that summary.
+  history_budget: 6000
+
 # Reconciler. Every server process runs one pass just after start and then
 # once per interval. A pass restarts the ingest workflow of a Document left
 # pending because starting it failed (starting is not in the upload's

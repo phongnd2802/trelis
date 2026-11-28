@@ -521,14 +521,18 @@ fields when Trelis sends them: `rewritten_query` on `rewrite_query`;
 on `decompose_query`, one `{"query", "chunk_ids"}` entry per query with entry 0
 the original question and the rest its Sub-questions; `query_index` on the
 `embed_query`, `generate_hypothetical` and `search` steps of a decomposed run;
+`summary` on `compact_history`, the summary of the older turns the rewrite
+received (absent when the model's reply was unusable); `compacted_turns` on
+`compact_history`, how many older turns it folded into that summary;
 `usage`
-(`{"prompt_tokens", "completion_tokens", "total_tokens"}`) on `rewrite_query`,
-`decompose_query` and `generate_hypothetical`; and `expanded`
+(`{"prompt_tokens", "completion_tokens", "total_tokens"}`) on
+`compact_history`, `rewrite_query`, `decompose_query` and
+`generate_hypothetical`; and `expanded`
 (`[{"chunk_id", "parent_chunk_id", "matched_chunk_ids"}]`) on `expand_parents`,
 `[]` when nothing expanded. A step Trelis sent without one of these fields
-keeps the shorter line. `queries`, `rewritten_query` and `hypothetical` hold
-question or generated text, never Chunk content, consistent with the
-no-content rule above. The schema is
+keeps the shorter line. `queries`, `rewritten_query`, `hypothetical` and
+`summary` hold question, generated or summary text, never Chunk content,
+consistent with the no-content rule above. The schema is
 additive: `schema_version` stays 2, so a version-2 file written before these
 fields still loads, but a harness older than this change rejects a file whose
 trace carries one of them.
@@ -556,6 +560,13 @@ An answer run adds `judge_model` and `graders`:
 The unmapped Chunk at rank 2 stays in the ranked list as `null` and occupies a
 rank, but it is never relevant. The two evidence Documents at ranks 1 and 3
 give nDCG@10 = `(1/log2(2) + 1/log2(4)) / (1/log2(2) + 1/log2(3))`.
+
+A query rewrite whose turns kept verbatim exceed
+`conversation.history_budget` records the compaction before the rewrite:
+
+```json
+{"step": "compact_history", "technique": "query_rewrite", "duration_ms": 40, "model": "chat-model", "summary": "The user asked which missions launched in 2024.", "compacted_turns": 3, "usage": {"prompt_tokens": 300, "completion_tokens": 45, "total_tokens": 345}}
+```
 
 A decomposed run's trace records the split and tags each embed and search step
 with the query it ran for:

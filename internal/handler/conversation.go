@@ -38,7 +38,7 @@ type ConversationCreated struct {
 // last turns into retrieval and records the new turn.
 //
 //	@Summary		Create a Conversation
-//	@Description	Creates a Conversation owned by the caller for a series of follow-up questions. The body is empty or an empty JSON object. Ask a question in it with POST /answer and its conversation_id; the answer carries the last five turns into retrieval and records the new turn.
+//	@Description	Creates a Conversation owned by the caller for a series of follow-up questions. The body is empty or an empty JSON object. Ask a question in it with POST /answer and its conversation_id; the answer carries the last conversation.history_max_turns turns (default 50) into retrieval, compacts the older ones into one summary when the request names query_rewrite and the turns kept verbatim would exceed conversation.history_budget, and records the new turn.
 //	@Tags			conversations
 //	@Accept			json
 //	@Produce		json

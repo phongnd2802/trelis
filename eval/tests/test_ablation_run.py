@@ -1058,6 +1058,58 @@ def test_a_retrieval_run_keeps_the_hypothetical_answer_in_the_trace(tmp_path):
     ]
 
 
+COMPACT_TRACE = (
+    {
+        "step": "compact_history",
+        "technique": "query_rewrite",
+        "duration_ms": 15,
+        "model": "chat-model",
+        "summary": "The user asked about the Alpha Mission and 2024.",
+        "compacted_turns": 3,
+        "usage": {"prompt_tokens": 30, "completion_tokens": 9, "total_tokens": 39},
+    },
+    *TRACE,
+)
+
+
+def test_a_retrieval_run_keeps_the_compaction_summary_in_the_trace(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    server = RetrievalServer(
+        {"Question q1?": [chunk("doc-a", "chunk-1")]},
+        trace=COMPACT_TRACE,
+    )
+    run_file = build_run_file(tmp_path, golden, server)
+    path = tmp_path / "runs" / "compaction" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    [result] = run_file.run.questions
+    assert result.trace[0].summary == "The user asked about the Alpha Mission and 2024."
+    assert result.trace[0].compacted_turns == 3
+    assert result.trace[0].usage == Usage(prompt_tokens=30, completion_tokens=9, total_tokens=39)
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["trace"][0] == {
+        "step": "compact_history",
+        "technique": "query_rewrite",
+        "duration_ms": 15,
+        "model": "chat-model",
+        "summary": "The user asked about the Alpha Mission and 2024.",
+        "compacted_turns": 3,
+        "usage": {"prompt_tokens": 30, "completion_tokens": 9, "total_tokens": 39},
+    }
+    assert list(lines[1]["trace"][0]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "model",
+        "summary",
+        "compacted_turns",
+        "usage",
+    ]
+
+
 def write_results_with_trace(tmp_path, trace):
     golden = [question("q1", ["https://example.com/a"])]
     server = RetrievalServer({"Question q1?": [chunk("doc-a", "chunk-1")]}, trace=TRACE)
@@ -1093,6 +1145,24 @@ def write_results_with_trace(tmp_path, trace):
                 "hypothetical": 7,
             },
             "hypothetical",
+        ),
+        (
+            {
+                "step": "compact_history",
+                "technique": "query_rewrite",
+                "duration_ms": 6,
+                "summary": 7,
+            },
+            "summary",
+        ),
+        (
+            {
+                "step": "compact_history",
+                "technique": "query_rewrite",
+                "duration_ms": 6,
+                "compacted_turns": "three",
+            },
+            "compacted_turns",
         ),
         (
             {
@@ -1137,6 +1207,24 @@ def write_results_with_trace(tmp_path, trace):
                 "hypothetical": None,
             },
             "hypothetical",
+        ),
+        (
+            {
+                "step": "compact_history",
+                "technique": "query_rewrite",
+                "duration_ms": 6,
+                "summary": None,
+            },
+            "summary",
+        ),
+        (
+            {
+                "step": "compact_history",
+                "technique": "query_rewrite",
+                "duration_ms": 6,
+                "compacted_turns": None,
+            },
+            "compacted_turns",
         ),
         (
             {"step": "search", "technique": "dense", "duration_ms": 6, "query_index": None},
