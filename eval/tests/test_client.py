@@ -10,6 +10,8 @@ from trelis_eval.client import (
     AnswerResult,
     Citation,
     Document,
+    ParentExpansion,
+    QueryEvidence,
     RetrievalAnswer,
     RetrievedChunk,
     TraceStep,
@@ -360,6 +362,133 @@ def test_retrieve_accepts_a_trace_step_without_optional_fields():
     assert answer.trace == (
         TraceStep(step="search", technique=None, duration_ms=1, model=None, candidates=None),
     )
+
+
+def test_a_trace_step_keeps_the_decomposition_queries_and_usage():
+    step = TraceStep.from_json(
+        {
+            "step": "decompose_query",
+            "duration_ms": 30,
+            "model": "chat-model",
+            "queries": [
+                {"query": "Which missions launched?", "chunk_ids": ["chunk-1", "chunk-2"]},
+                {"query": "When did Alpha launch?", "chunk_ids": ["chunk-1"]},
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }
+    )
+
+    assert step == TraceStep(
+        step="decompose_query",
+        technique=None,
+        duration_ms=30,
+        model="chat-model",
+        candidates=None,
+        queries=(
+            QueryEvidence(query="Which missions launched?", chunk_ids=("chunk-1", "chunk-2")),
+            QueryEvidence(query="When did Alpha launch?", chunk_ids=("chunk-1",)),
+        ),
+        usage=Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+    )
+    assert step.rewritten_query is None
+    assert step.query_index is None
+    assert step.expanded is None
+
+
+def test_a_trace_step_keeps_the_rewrite_index_and_expansion_fields():
+    rewrite = TraceStep.from_json(
+        {
+            "step": "rewrite_query",
+            "duration_ms": 5,
+            "model": "chat-model",
+            "rewritten_query": "Who launched the Alpha Mission?",
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+        }
+    )
+    assert rewrite.rewritten_query == "Who launched the Alpha Mission?"
+    assert rewrite.usage == Usage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+
+    search = TraceStep.from_json(
+        {
+            "step": "search",
+            "technique": "dense",
+            "duration_ms": 6,
+            "candidates": 2,
+            "query_index": 1,
+        }
+    )
+    assert search.query_index == 1
+
+    expand = TraceStep.from_json(
+        {
+            "step": "expand_parents",
+            "technique": "parent_child",
+            "duration_ms": 2,
+            "expanded": [
+                {
+                    "chunk_id": "chunk-1",
+                    "parent_chunk_id": "parent-1",
+                    "matched_chunk_ids": ["chunk-1", "chunk-2"],
+                },
+                {
+                    "chunk_id": "chunk-3",
+                    "parent_chunk_id": None,
+                    "matched_chunk_ids": ["chunk-3"],
+                },
+            ],
+        }
+    )
+    assert expand.expanded == (
+        ParentExpansion(
+            chunk_id="chunk-1",
+            parent_chunk_id="parent-1",
+            matched_chunk_ids=("chunk-1", "chunk-2"),
+        ),
+        ParentExpansion(
+            chunk_id="chunk-3",
+            parent_chunk_id=None,
+            matched_chunk_ids=("chunk-3",),
+        ),
+    )
+
+
+def test_a_trace_step_keeps_an_empty_expanded_list_apart_from_an_absent_one():
+    expanded = TraceStep.from_json({"step": "expand_parents", "duration_ms": 1, "expanded": []})
+    absent = TraceStep.from_json({"step": "search", "duration_ms": 1})
+
+    assert expanded.expanded == ()
+    assert absent.expanded is None
+
+
+def test_a_trace_step_ignores_an_unknown_field():
+    step = TraceStep.from_json(
+        {"step": "search", "duration_ms": 1, "candidates": 2, "future_field": {"x": 1}}
+    )
+
+    assert step == TraceStep(step="search", technique=None, duration_ms=1, model=None, candidates=2)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rewritten_query": 7},
+        {"queries": "nope"},
+        {"queries": [{"query": "q", "chunk_ids": "nope"}]},
+        {"queries": [{"query": "q", "chunk_ids": [1]}]},
+        {"queries": [{"query": "q"}]},
+        {"queries": [{"query": "q", "chunk_ids": []}, "nope"]},
+        {"query_index": "first"},
+        {"usage": {"prompt_tokens": 1, "completion_tokens": 2}},
+        {"usage": []},
+        {"expanded": "nope"},
+        {"expanded": [{"chunk_id": "c", "matched_chunk_ids": []}]},
+        {"expanded": [{"chunk_id": "c", "parent_chunk_id": 5, "matched_chunk_ids": []}]},
+        {"expanded": [{"chunk_id": "c", "parent_chunk_id": None, "matched_chunk_ids": "nope"}]},
+    ],
+)
+def test_a_trace_step_rejects_a_malformed_new_field(fields):
+    with pytest.raises(ValueError):
+        TraceStep.from_json({"step": "search", "duration_ms": 1, **fields})
 
 
 def answer_data():

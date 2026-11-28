@@ -512,7 +512,22 @@ line never carries Chunk `content` or `context_header`: results files are
 versioned and shared, while text can be re-read from Trelis. The `evidence`
 list is de-duplicated `source_id` values; `retrieved` follows the API's result
 order. Each scored question keeps the API's `trace`, so latency can be
-attributed per Retrieval Technique and model without a schema change.
+attributed per Retrieval Technique and model without a schema change. A trace
+step always carries `step` and `duration_ms`, and may carry `technique`,
+`model` and `candidates`. The harness also keeps the query-stage and expansion
+fields when Trelis sends them: `rewritten_query` on `rewrite_query`; `queries`
+on `decompose_query`, one `{"query", "chunk_ids"}` entry per query with entry 0
+the original question and the rest its Sub-questions; `query_index` on the
+`embed_query` and `search` steps of a decomposed run; `usage`
+(`{"prompt_tokens", "completion_tokens", "total_tokens"}`) on `rewrite_query`
+and `decompose_query`; and `expanded`
+(`[{"chunk_id", "parent_chunk_id", "matched_chunk_ids"}]`) on `expand_parents`,
+`[]` when nothing expanded. A step Trelis sent without one of these fields
+keeps the shorter line. `queries` and `rewritten_query` hold question text,
+never Chunk content, consistent with the no-content rule above. The schema is
+additive: `schema_version` stays 2, so a version-2 file written before these
+fields still loads, but a harness older than this change rejects a file whose
+trace carries one of them.
 
 ### `run`
 
@@ -537,6 +552,17 @@ An answer run adds `judge_model` and `graders`:
 The unmapped Chunk at rank 2 stays in the ranked list as `null` and occupies a
 rank, but it is never relevant. The two evidence Documents at ranks 1 and 3
 give nDCG@10 = `(1/log2(2) + 1/log2(4)) / (1/log2(2) + 1/log2(3))`.
+
+A decomposed run's trace records the split and tags each embed and search step
+with the query it ran for:
+
+```json
+{"step": "decompose_query", "technique": null, "duration_ms": 40, "model": "chat-model", "queries": [{"query": "Which missions launched in 2024?", "chunk_ids": ["11111111-1111-1111-1111-111111111111"]}, {"query": "When did the Alpha Mission launch?", "chunk_ids": ["11111111-1111-1111-1111-111111111111", "33333333-3333-3333-3333-333333333333"]}], "usage": {"prompt_tokens": 300, "completion_tokens": 45, "total_tokens": 345}}
+```
+
+```json
+{"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 2, "query_index": 1}
+```
 
 ### `question` — answer, scored
 

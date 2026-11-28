@@ -34,7 +34,7 @@ from trelis_eval.ablation_run import (
     run_answer_ablation,
     write_ablation_run,
 )
-from trelis_eval.client import TraceStep, TrelisClient, Usage
+from trelis_eval.client import ParentExpansion, QueryEvidence, TraceStep, TrelisClient, Usage
 from trelis_eval.golden import Evidence, GoldenQuestion, write_golden_set
 from trelis_eval.graders import CorrectnessGrader, FaithfulnessGrader, Grade, GradeStatus
 
@@ -79,6 +79,61 @@ TRACE = (
         "model": "text-embedding-3-small",
     },
     {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 2},
+)
+
+QUERY_TRACE = (
+    {
+        "step": "rewrite_query",
+        "duration_ms": 20,
+        "model": "chat-model",
+        "rewritten_query": "Who launched the Alpha Mission?",
+        "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+    },
+    {
+        "step": "decompose_query",
+        "duration_ms": 30,
+        "model": "chat-model",
+        "queries": [
+            {"query": "Who launched the Alpha Mission?", "chunk_ids": ["chunk-1"]},
+            {
+                "query": "When did the Alpha Mission launch?",
+                "chunk_ids": ["chunk-1", "chunk-2"],
+            },
+        ],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+    },
+    {
+        "step": "embed_query",
+        "technique": "dense",
+        "duration_ms": 4,
+        "model": "text-embedding-3-small",
+        "query_index": 0,
+    },
+    {
+        "step": "search",
+        "technique": "dense",
+        "duration_ms": 6,
+        "candidates": 2,
+        "query_index": 1,
+    },
+    {
+        "step": "expand_parents",
+        "technique": "parent_child",
+        "duration_ms": 2,
+        "candidates": 2,
+        "expanded": [
+            {
+                "chunk_id": "chunk-1",
+                "parent_chunk_id": "parent-1",
+                "matched_chunk_ids": ["chunk-1", "chunk-2"],
+            },
+            {
+                "chunk_id": "chunk-3",
+                "parent_chunk_id": None,
+                "matched_chunk_ids": ["chunk-3"],
+            },
+        ],
+    },
 )
 
 
@@ -798,6 +853,265 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "context_header" not in lines[1]["retrieved"][0]
 
 
+def test_a_retrieval_run_keeps_the_query_stage_and_expansion_trace_fields(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    server = RetrievalServer(
+        {"Question q1?": [chunk("doc-a", "chunk-1")]},
+        trace=QUERY_TRACE,
+    )
+    run_file = build_run_file(tmp_path, golden, server)
+    path = tmp_path / "runs" / "trace-fields" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    [result] = run_file.run.questions
+    assert result.trace[1].queries == (
+        QueryEvidence(query="Who launched the Alpha Mission?", chunk_ids=("chunk-1",)),
+        QueryEvidence(
+            query="When did the Alpha Mission launch?",
+            chunk_ids=("chunk-1", "chunk-2"),
+        ),
+    )
+    assert result.trace[0].usage == Usage(prompt_tokens=30, completion_tokens=5, total_tokens=35)
+    assert result.trace[2].query_index == 0
+    assert result.trace[3].query_index == 1
+    assert result.trace[4].expanded == (
+        ParentExpansion(
+            chunk_id="chunk-1",
+            parent_chunk_id="parent-1",
+            matched_chunk_ids=("chunk-1", "chunk-2"),
+        ),
+        ParentExpansion(
+            chunk_id="chunk-3",
+            parent_chunk_id=None,
+            matched_chunk_ids=("chunk-3",),
+        ),
+    )
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["trace"] == [
+        {
+            "step": "rewrite_query",
+            "technique": None,
+            "duration_ms": 20,
+            "model": "chat-model",
+            "rewritten_query": "Who launched the Alpha Mission?",
+            "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+        },
+        {
+            "step": "decompose_query",
+            "technique": None,
+            "duration_ms": 30,
+            "model": "chat-model",
+            "queries": [
+                {"query": "Who launched the Alpha Mission?", "chunk_ids": ["chunk-1"]},
+                {
+                    "query": "When did the Alpha Mission launch?",
+                    "chunk_ids": ["chunk-1", "chunk-2"],
+                },
+            ],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48},
+        },
+        {
+            "step": "embed_query",
+            "technique": "dense",
+            "duration_ms": 4,
+            "model": "text-embedding-3-small",
+            "query_index": 0,
+        },
+        {
+            "step": "search",
+            "technique": "dense",
+            "duration_ms": 6,
+            "candidates": 2,
+            "query_index": 1,
+        },
+        {
+            "step": "expand_parents",
+            "technique": "parent_child",
+            "duration_ms": 2,
+            "candidates": 2,
+            "expanded": [
+                {
+                    "chunk_id": "chunk-1",
+                    "parent_chunk_id": "parent-1",
+                    "matched_chunk_ids": ["chunk-1", "chunk-2"],
+                },
+                {
+                    "chunk_id": "chunk-3",
+                    "parent_chunk_id": None,
+                    "matched_chunk_ids": ["chunk-3"],
+                },
+            ],
+        },
+    ]
+    assert list(lines[1]["trace"][0]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "model",
+        "rewritten_query",
+        "usage",
+    ]
+    assert list(lines[1]["trace"][1]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "model",
+        "queries",
+        "usage",
+    ]
+    assert list(lines[1]["trace"][2]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "model",
+        "query_index",
+    ]
+    assert list(lines[1]["trace"][3]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "candidates",
+        "query_index",
+    ]
+    assert list(lines[1]["trace"][4]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "candidates",
+        "expanded",
+    ]
+
+
+def test_an_empty_expanded_list_round_trips_as_an_empty_list(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    server = RetrievalServer(
+        {"Question q1?": []},
+        trace=(
+            {
+                "step": "expand_parents",
+                "technique": "parent_child",
+                "duration_ms": 1,
+                "expanded": [],
+            },
+        ),
+    )
+    run_file = build_run_file(tmp_path, golden, server)
+    path = tmp_path / "runs" / "empty-expanded" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    [result] = run_file.run.questions
+    assert result.trace[0].expanded == ()
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["trace"][0]["expanded"] == []
+
+
+def write_results_with_trace(tmp_path, trace):
+    golden = [question("q1", ["https://example.com/a"])]
+    server = RetrievalServer({"Question q1?": [chunk("doc-a", "chunk-1")]}, trace=TRACE)
+    run_file = build_run_file(tmp_path, golden, server)
+    path = tmp_path / "runs" / "patched-trace" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    question_line = json.loads(lines[1])
+    question_line["trace"] = trace
+    path.write_text(
+        "\n".join([lines[0], json.dumps(question_line), lines[2]]) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("step", "match"),
+    [
+        (
+            {"step": "search", "technique": "dense", "duration_ms": 6, "mystery": True},
+            "unknown field",
+        ),
+        (
+            {"step": "search", "technique": "dense", "duration_ms": 6, "rewritten_query": 7},
+            "rewritten_query",
+        ),
+        (
+            {
+                "step": "decompose_query",
+                "technique": None,
+                "duration_ms": 3,
+                "queries": [{"query": "q", "chunk_ids": "nope"}],
+            },
+            "chunk_ids",
+        ),
+        (
+            {"step": "search", "technique": "dense", "duration_ms": 6, "query_index": "first"},
+            "query_index",
+        ),
+        (
+            {
+                "step": "rewrite_query",
+                "technique": None,
+                "duration_ms": 3,
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+            },
+            "total_tokens",
+        ),
+        (
+            {
+                "step": "expand_parents",
+                "technique": "parent_child",
+                "duration_ms": 3,
+                "expanded": [{"chunk_id": 7, "parent_chunk_id": None, "matched_chunk_ids": []}],
+            },
+            "chunk_id",
+        ),
+        (
+            {"step": "search", "technique": "dense", "duration_ms": 6, "rewritten_query": None},
+            "rewritten_query",
+        ),
+        (
+            {"step": "search", "technique": "dense", "duration_ms": 6, "query_index": None},
+            "query_index",
+        ),
+        (
+            {
+                "step": "rewrite_query",
+                "technique": None,
+                "duration_ms": 3,
+                "usage": None,
+            },
+            "usage",
+        ),
+        (
+            {
+                "step": "decompose_query",
+                "technique": None,
+                "duration_ms": 3,
+                "queries": None,
+            },
+            "queries",
+        ),
+        (
+            {
+                "step": "expand_parents",
+                "technique": "parent_child",
+                "duration_ms": 3,
+                "expanded": None,
+            },
+            "expanded",
+        ),
+    ],
+)
+def test_jsonl_reader_rejects_an_unknown_or_malformed_trace_field(tmp_path, step, match):
+    path = write_results_with_trace(tmp_path, [step])
+
+    with pytest.raises(ValueError, match=match):
+        load_ablation_run(path)
+
+
 def test_jsonl_reader_rejects_a_bad_schema_or_record_order(tmp_path):
     good_header = {
         "schema_version": 1,
@@ -1362,6 +1676,50 @@ def test_an_answer_jsonl_round_trips_losslessly(tmp_path):
             "not_applicable": 0,
         }
     }
+
+
+def test_an_answer_run_keeps_usage_on_the_rewrite_step(tmp_path):
+    golden = [answer_question("q1")]
+    rewrite_trace = [
+        {
+            "step": "rewrite_query",
+            "duration_ms": 25,
+            "model": "chat-model",
+            "rewritten_query": "What is the capital of France?",
+            "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+        }
+    ]
+    server = AnswerServer(
+        {
+            "Question q1?": {
+                "answer": "Paris [1]",
+                "results": [chunk("doc-a", "chunk-1")],
+                "trace": rewrite_trace,
+                "citations": [{"marker": 1, "chunk_id": "chunk-1", "document_id": "doc-a"}],
+            }
+        }
+    )
+    run_file = build_answer_run_file(
+        tmp_path, golden, server, ScriptedJudge('{"correct": true, "rationale": "same"}')
+    )
+    path = tmp_path / "runs" / "answer-trace" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    [result] = run_file.run.questions
+    assert result.trace[0].usage == Usage(prompt_tokens=9, completion_tokens=3, total_tokens=12)
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["trace"] == [
+        {
+            "step": "rewrite_query",
+            "technique": None,
+            "duration_ms": 25,
+            "model": "chat-model",
+            "rewritten_query": "What is the capital of France?",
+            "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+        }
+    ]
 
 
 def test_an_answer_error_question_round_trips(tmp_path):
