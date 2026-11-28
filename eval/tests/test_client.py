@@ -460,6 +460,32 @@ def test_a_trace_step_keeps_an_empty_expanded_list_apart_from_an_absent_one():
     assert absent.expanded is None
 
 
+def test_a_trace_step_keeps_the_hypothetical_answer():
+    step = TraceStep.from_json(
+        {
+            "step": "generate_hypothetical",
+            "technique": "hyde",
+            "duration_ms": 12,
+            "model": "chat-model",
+            "hypothetical": "The Alpha Mission launched in 2024.",
+            "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+        }
+    )
+
+    assert step == TraceStep(
+        step="generate_hypothetical",
+        technique="hyde",
+        duration_ms=12,
+        model="chat-model",
+        candidates=None,
+        hypothetical="The Alpha Mission launched in 2024.",
+        usage=Usage(prompt_tokens=20, completion_tokens=8, total_tokens=28),
+    )
+    assert step.rewritten_query is None
+    assert step.queries is None
+    assert step.expanded is None
+
+
 def test_a_trace_step_ignores_an_unknown_field():
     step = TraceStep.from_json(
         {"step": "search", "duration_ms": 1, "candidates": 2, "future_field": {"x": 1}}
@@ -472,6 +498,7 @@ def test_a_trace_step_ignores_an_unknown_field():
     "fields",
     [
         {"rewritten_query": 7},
+        {"hypothetical": 7},
         {"queries": "nope"},
         {"queries": [{"query": "q", "chunk_ids": "nope"}]},
         {"queries": [{"query": "q", "chunk_ids": [1]}]},

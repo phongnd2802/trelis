@@ -515,16 +515,20 @@ order. Each scored question keeps the API's `trace`, so latency can be
 attributed per Retrieval Technique and model without a schema change. A trace
 step always carries `step` and `duration_ms`, and may carry `technique`,
 `model` and `candidates`. The harness also keeps the query-stage and expansion
-fields when Trelis sends them: `rewritten_query` on `rewrite_query`; `queries`
+fields when Trelis sends them: `rewritten_query` on `rewrite_query`;
+`hypothetical` on `generate_hypothetical`, the text dense retrieval embedded
+(the query itself when the model's reply was unusable); `queries`
 on `decompose_query`, one `{"query", "chunk_ids"}` entry per query with entry 0
 the original question and the rest its Sub-questions; `query_index` on the
-`embed_query` and `search` steps of a decomposed run; `usage`
-(`{"prompt_tokens", "completion_tokens", "total_tokens"}`) on `rewrite_query`
-and `decompose_query`; and `expanded`
+`embed_query`, `generate_hypothetical` and `search` steps of a decomposed run;
+`usage`
+(`{"prompt_tokens", "completion_tokens", "total_tokens"}`) on `rewrite_query`,
+`decompose_query` and `generate_hypothetical`; and `expanded`
 (`[{"chunk_id", "parent_chunk_id", "matched_chunk_ids"}]`) on `expand_parents`,
 `[]` when nothing expanded. A step Trelis sent without one of these fields
-keeps the shorter line. `queries` and `rewritten_query` hold question text,
-never Chunk content, consistent with the no-content rule above. The schema is
+keeps the shorter line. `queries`, `rewritten_query` and `hypothetical` hold
+question or generated text, never Chunk content, consistent with the
+no-content rule above. The schema is
 additive: `schema_version` stays 2, so a version-2 file written before these
 fields still loads, but a harness older than this change rejects a file whose
 trace carries one of them.
@@ -562,6 +566,13 @@ with the query it ran for:
 
 ```json
 {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 2, "query_index": 1}
+```
+
+A HyDE run's trace records the passage that was embedded instead of the
+question:
+
+```json
+{"step": "generate_hypothetical", "technique": "hyde", "duration_ms": 40, "model": "chat-model", "hypothetical": "The Alpha Mission launched in 2024.", "usage": {"prompt_tokens": 300, "completion_tokens": 45, "total_tokens": 345}}
 ```
 
 ### `question` — answer, scored

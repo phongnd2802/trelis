@@ -51,8 +51,9 @@ type traceStep struct {
 	Model      string                `json:"model"`
 	Candidates int                   `json:"candidates"`
 	Expanded   []parentExpansionView `json:"expanded"`
-	// RewrittenQuery, Queries and Usage are on the query stages.
+	// RewrittenQuery, Queries, Hypothetical and Usage are on the query stages.
 	RewrittenQuery string `json:"rewritten_query"`
+	Hypothetical   string `json:"hypothetical"`
 	Queries        []struct {
 		Query    string   `json:"query"`
 		ChunkIDs []string `json:"chunk_ids"`
@@ -948,4 +949,95 @@ func TestRetrieveDecompositionSplitsTheQuestionAndShowsEachQuerysEvidence(t *tes
 	if after := tr.provider.CallCount(modeltest.ChatCompletions); after != before {
 		t.Errorf("bm25 alone made %d chat calls, want none", after-before)
 	}
+}
+
+// TestRetrieveHyDEEmbedsAHypotheticalAnswerAndShowsIt is the acceptance case
+// for hyde through POST /retrieve: the chat role writes a passage, dense
+// retrieval embeds that passage instead of the query, and the trace shows the
+// text that was embedded. Without the technique the chat role is never
+// called.
+func TestRetrieveHyDEEmbedsAHypotheticalAnswerAndShowsIt(t *testing.T) {
+	tr := start(t)
+	alice := tr.principalKey(t, "alice")
+
+	const (
+		query        = "who won the 2024 election?"
+		hypothetical = "The 2024 election was won by Alice."
+	)
+	docID := tr.upload(t, alice, "election.md",
+		"# Election\n\nThe 2024 election was won by Alice.\n")
+	if got := tr.waitForIngest(t, alice, docID); got.ParseStatus != "completed" {
+		t.Fatalf("Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+
+	vectors := tr.chunkVectors(t, docID)
+	if len(vectors) == 0 {
+		t.Fatal("the Document has no embedded Chunk")
+	}
+	tr.provider.EmbedAs(hypothetical, vectors[0])
+	tr.provider.Reply(modeltest.Contains("one short passage"), modeltest.Text(hypothetical))
+
+	answer := tr.retrieveConfig(t, alice, query, 5, map[string]any{
+		"techniques": []string{"dense", "hyde"},
+	})
+	if calls := tr.provider.CallCount(modeltest.ChatCompletions); calls != 1 {
+		t.Fatalf("chat provider received %d calls, want one hypothetical", calls)
+	}
+	trace := answer.Data.Trace
+	if len(trace) != 3 {
+		t.Fatalf("trace = %+v, want generate_hypothetical, embed_query and search", trace)
+	}
+	generate := trace[0]
+	if generate.Step != "generate_hypothetical" || generate.Technique != "hyde" ||
+		generate.Model != chatModel || generate.Hypothetical != hypothetical ||
+		generate.Usage == nil || generate.Usage.TotalTokens <= 0 {
+		t.Fatalf("trace[0] = %+v, want the generate_hypothetical step with the text, model and usage", generate)
+	}
+	if step := trace[1]; step.Step != "embed_query" || step.Technique != "dense" || step.Model != embeddingModel {
+		t.Errorf("trace[1] = %+v, want the dense embed step after the hypothetical", step)
+	}
+	if step := trace[2]; step.Step != "search" || step.Technique != "dense" {
+		t.Errorf("trace[2] = %+v, want the dense search step", step)
+	}
+	if len(answer.Data.Results) == 0 || answer.Data.Results[0].DocumentID != docID {
+		t.Fatalf("results = %+v, want the Document its pinned hypothetical vector matches", answer.Data.Results)
+	}
+	if score := answer.Data.Results[0].Score; math.Abs(score-1) > 1e-4 {
+		t.Errorf("first result score = %v, want cosine similarity 1", score)
+	}
+
+	// The embedding provider saw the hypothetical passage on /embeddings and
+	// never the query, which only generation answers.
+	sawHypothetical, sawQuery := false, false
+	for _, req := range tr.provider.Requests(modeltest.Embeddings) {
+		var body struct {
+			Input []string `json:"input"`
+		}
+		if json.Unmarshal(req.Body, &body) != nil {
+			continue
+		}
+		for _, text := range body.Input {
+			if text == hypothetical {
+				sawHypothetical = true
+			}
+			if text == query {
+				sawQuery = true
+			}
+		}
+	}
+	if !sawHypothetical {
+		t.Error("the embedding provider never saw the hypothetical passage on /embeddings")
+	}
+	if sawQuery {
+		t.Error("the embedding provider saw the raw query with hyde on")
+	}
+
+	// Without hyde the same question makes no chat call and embeds the query.
+	before := tr.provider.CallCount(modeltest.ChatCompletions)
+	tr.provider.EmbedAs(query, vectors[0])
+	without := tr.retrieve(t, alice, query, "dense", 5)
+	if after := tr.provider.CallCount(modeltest.ChatCompletions); after != before {
+		t.Errorf("dense alone made %d chat calls, want none", after-before)
+	}
+	checkTrace(t, without.Data.Trace, len(without.Data.Results))
 }

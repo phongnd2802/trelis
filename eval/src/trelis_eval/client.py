@@ -178,6 +178,7 @@ class TraceStep:
     model: str | None
     candidates: int | None
     rewritten_query: str | None = None
+    hypothetical: str | None = None
     queries: tuple[QueryEvidence, ...] | None = None
     query_index: int | None = None
     usage: Usage | None = None
@@ -199,6 +200,7 @@ class TraceStep:
             model=optional_string_field(value, "model"),
             candidates=optional_int_field(value, "candidates"),
             rewritten_query=optional_string_field(value, "rewritten_query"),
+            hypothetical=optional_string_field(value, "hypothetical"),
             queries=_optional_list(value, "queries", QueryEvidence.from_json),
             query_index=optional_int_field(value, "query_index"),
             usage=_optional_usage(value, "usage"),

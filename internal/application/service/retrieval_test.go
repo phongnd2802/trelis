@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -2338,5 +2339,391 @@ func TestRetrieveDecomposesTheRewrittenQueryAndSumsTheChatUsage(t *testing.T) {
 	wantUsage := types.TokenUsage{PromptTokens: 30, CompletionTokens: 9, TotalTokens: 39}
 	if got.ChatUsage != wantUsage {
 		t.Errorf("chat usage = %+v, want the rewrite and decompose calls summed to %+v", got.ChatUsage, wantUsage)
+	}
+}
+
+// hydeRequest runs the named candidate techniques with hyde switched on.
+func hydeRequest(query string, techniques ...types.RetrievalTechnique) *types.RetrievalRequest {
+	return &types.RetrievalRequest{
+		Query: query,
+		TopK:  intPointer(5),
+		RetrievalConfig: &types.RetrievalConfig{
+			Techniques: append(slices.Clone(techniques), types.RetrievalTechniqueHyDE),
+		},
+	}
+}
+
+// fakeHyDEChat answers a query decomposition from its script and every other
+// call with a hypothetical answer naming the query, so the concurrent
+// per-query HyDE calls are distinguishable.
+type fakeHyDEChat struct {
+	mu                sync.Mutex
+	model             string
+	decomposeReply    *types.ChatResponse
+	hypotheticalUsage types.TokenUsage
+	calls             int
+}
+
+func (f *fakeHyDEChat) Generate(_ context.Context, turns []types.ChatTurn) (*types.ChatResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if len(turns) > 0 && strings.Contains(turns[0].Content, "self-contained sub-questions") {
+		return f.decomposeReply, nil
+	}
+	query := turns[len(turns)-1].Content
+	hypothetical := "Hypothetical: " + query
+	return &types.ChatResponse{Content: hypothetical, Usage: f.hypotheticalUsage}, nil
+}
+
+func (f *fakeHyDEChat) GetModelName() string { return f.model }
+
+func (f *fakeHyDEChat) GenerateStream(context.Context, []types.ChatTurn) (<-chan types.StreamResponse, error) {
+	return nil, errors.New("retrieval never streams")
+}
+
+func TestRetrieveHyDEEmbedsAHypotheticalAnswer(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	const (
+		query        = "Thuế TNCN là gì?"
+		hypothetical = "Thuế TNCN là thuế thu nhập cá nhân."
+	)
+	usage := types.TokenUsage{PromptTokens: 17, CompletionTokens: 9, TotalTokens: 26}
+	docs := &fakeReadableDocuments{readable: []uuid.UUID{docID}}
+	chunks := &fakeChunkSearch{denseMatches: []*types.ChunkMatch{
+		{Chunk: &types.Chunk{ID: chunkID, DocumentID: docID, Seq: 0, Content: hypothetical}, Score: 0.9},
+	}}
+	embedder := &fakeEmbedder{vectors: [][]float32{{0.4, 0.5}}, model: "test-embedding"}
+	chat := &fakeGenerator{model: "test-chat",
+		reply: &types.ChatResponse{Content: "  " + hypothetical + "  ", Usage: usage}}
+	retrieval := NewRetrievalService(docs, chunks, embedder, nil, chat)
+
+	got, err := retrieval.Retrieve(callerContext(principalID),
+		hydeRequest(query, types.RetrievalTechniqueDense))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	if chat.calls != 1 {
+		t.Fatalf("chat called %d times, want one hypothetical", chat.calls)
+	}
+	if len(chat.gotTurns) != 2 || chat.gotTurns[0].Role != types.ChatRoleSystem ||
+		chat.gotTurns[1].Content != query {
+		t.Errorf("hyde turns = %+v, want the system prompt and the query", chat.gotTurns)
+	}
+	if !slices.Equal(embedder.got, []string{hypothetical}) {
+		t.Errorf("dense embedded %q, want the trimmed hypothetical answer", embedder.got)
+	}
+	if chunks.denseCalls != 1 {
+		t.Fatalf("dense search called %d times, want once", chunks.denseCalls)
+	}
+
+	if len(got.Trace) != 3 {
+		t.Fatalf("trace = %+v, want generate_hypothetical, embed_query and search", got.Trace)
+	}
+	generate := got.Trace[0]
+	if generate.Step != types.TraceStepGenerateHypothetical ||
+		generate.Technique != types.RetrievalTechniqueHyDE || generate.Model != "test-chat" ||
+		generate.Hypothetical != hypothetical || generate.Usage == nil || *generate.Usage != usage ||
+		generate.DurationMS < 0 || generate.Candidates != nil {
+		t.Errorf("trace[0] = %+v, want the generate_hypothetical step with the model, text and usage", generate)
+	}
+	if step := got.Trace[1]; step.Step != types.TraceStepEmbedQuery ||
+		step.Technique != types.RetrievalTechniqueDense || step.Model != "test-embedding" {
+		t.Errorf("trace[1] = %+v, want the embed step after the hypothetical", step)
+	}
+	if step := got.Trace[2]; step.Step != types.TraceStepSearch ||
+		step.Technique != types.RetrievalTechniqueDense || step.Candidates == nil || *step.Candidates != 1 {
+		t.Errorf("trace[2] = %+v, want the dense search step", step)
+	}
+
+	if got.ChatUsage != usage {
+		t.Errorf("chat usage = %+v, want the hypothetical call's %+v", got.ChatUsage, usage)
+	}
+	if got.Query != query {
+		t.Errorf("result query = %q, want the raw question generation answers", got.Query)
+	}
+	if len(got.Results) != 1 {
+		t.Fatalf("results = %+v, want the dense match", got.Results)
+	}
+	if got.Results[0].Scores[types.RetrievalTechniqueDense] != 0.9 ||
+		got.Results[0].Ranks[types.RetrievalTechniqueDense] != 1 {
+		t.Errorf("result = %+v, want the dense score and rank", got.Results[0])
+	}
+	if _, ok := got.Results[0].Scores[types.RetrievalTechniqueHyDE]; ok {
+		t.Errorf("result scores = %v, want no hyde key", got.Results[0].Scores)
+	}
+	if _, ok := got.Results[0].Ranks[types.RetrievalTechniqueHyDE]; ok {
+		t.Errorf("result ranks = %v, want no hyde key", got.Results[0].Ranks)
+	}
+}
+
+func TestRetrieveHyDEFallsBackToTheQueryForAnUnusableReply(t *testing.T) {
+	const query = "Thuế TNCN là gì?"
+	usage := types.TokenUsage{PromptTokens: 4, CompletionTokens: 0, TotalTokens: 4}
+	for name, reply := range map[string]*types.ChatResponse{
+		"nil reply":   nil,
+		"blank reply": {Content: "  \n\t", Usage: usage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			docs := &fakeReadableDocuments{}
+			chunks := &fakeChunkSearch{}
+			embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+			chat := &fakeGenerator{reply: reply}
+			retrieval := NewRetrievalService(docs, chunks, embedder, nil, chat)
+
+			got, err := retrieval.Retrieve(callerContext(uuid.New()),
+				hydeRequest(query, types.RetrievalTechniqueDense))
+			if err != nil {
+				t.Fatalf("Retrieve: %v", err)
+			}
+			if !slices.Equal(embedder.got, []string{query}) {
+				t.Errorf("dense embedded %q, want the query after an unusable reply", embedder.got)
+			}
+			generate := got.Trace[0]
+			if generate.Hypothetical != query {
+				t.Errorf("hypothetical = %q, want the query actually embedded", generate.Hypothetical)
+			}
+			if reply != nil && (generate.Usage == nil || *generate.Usage != usage) {
+				t.Errorf("usage = %v, want the call's usage even when it fell back", generate.Usage)
+			}
+			if got.ChatUsage != replyUsage(reply) {
+				t.Errorf("chat usage = %+v, want the call's usage", got.ChatUsage)
+			}
+		})
+	}
+}
+
+// replyUsage is the token usage a fake reply carries; a nil reply has none.
+func replyUsage(reply *types.ChatResponse) types.TokenUsage {
+	if reply == nil {
+		return types.TokenUsage{}
+	}
+	return reply.Usage
+}
+
+func TestRetrieveHyDECutsAnOverlongHypothetical(t *testing.T) {
+	const query = "Thuế TNCN là gì?"
+	reply := strings.Repeat("ế", types.RetrievalQueryMaxRunes+1)
+	want := strings.Repeat("ế", types.RetrievalQueryMaxRunes)
+	chunks := &fakeChunkSearch{}
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	chat := &fakeGenerator{reply: &types.ChatResponse{Content: reply}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, chunks, embedder, nil, chat)
+
+	got, err := retrieval.Retrieve(callerContext(uuid.New()),
+		hydeRequest(query, types.RetrievalTechniqueDense))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if len(embedder.got) != 1 || embedder.got[0] != want {
+		t.Fatalf("dense embedded %d runes, want the reply cut to %d runes",
+			utf8.RuneCountInString(strings.Join(embedder.got, "")), types.RetrievalQueryMaxRunes)
+	}
+	if got.Trace[0].Hypothetical != want {
+		t.Errorf("hypothetical has %d runes, want the reply cut to %d",
+			utf8.RuneCountInString(got.Trace[0].Hypothetical), types.RetrievalQueryMaxRunes)
+	}
+}
+
+func TestRetrieveHyDEKeepsBM25OnTheRawQuery(t *testing.T) {
+	const (
+		query        = "Thuế TNCN là gì?"
+		hypothetical = "Thuế TNCN là thuế thu nhập cá nhân."
+	)
+	chunks := &fakeChunkSearch{}
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	chat := &fakeGenerator{reply: &types.ChatResponse{Content: hypothetical}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, chunks, embedder, nil, chat)
+
+	if _, err := retrieval.Retrieve(callerContext(uuid.New()),
+		hydeRequest(query, types.RetrievalTechniqueDense, types.RetrievalTechniqueBM25)); err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if !slices.Equal(chunks.bm25Queries, []string{query}) {
+		t.Errorf("bm25 searched %q, want the raw query", chunks.bm25Queries)
+	}
+	if !slices.Equal(embedder.got, []string{hypothetical}) {
+		t.Errorf("dense embedded %q, want the hypothetical alone", embedder.got)
+	}
+}
+
+func TestRetrieveHyDEReranksAgainstTheOriginalQuery(t *testing.T) {
+	const (
+		query        = "Thuế TNCN là gì?"
+		hypothetical = "Thuế TNCN là thuế thu nhập cá nhân."
+	)
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	chunks := &fakeChunkSearch{denseMatches: []*types.ChunkMatch{
+		chunkMatch(chunkID, docID, hypothetical, 0.9),
+	}}
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	reranker := &fakeReranker{scores: []float64{0.5}, model: "test-rerank"}
+	chat := &fakeGenerator{reply: &types.ChatResponse{Content: hypothetical}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, chunks, embedder, reranker, chat)
+
+	if _, err := retrieval.Retrieve(callerContext(uuid.New()),
+		hydeRequest(query, types.RetrievalTechniqueDense, types.RetrievalTechniqueRerank)); err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if reranker.calls != 1 {
+		t.Fatalf("reranker called %d times, want once", reranker.calls)
+	}
+	if reranker.gotQuery != query {
+		t.Errorf("rerank scored against %q, want the original query", reranker.gotQuery)
+	}
+}
+
+func TestRetrieveHyDEWithDecompositionWritesOneHypotheticalPerQuery(t *testing.T) {
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	const (
+		query  = "Who wrote the plan and when was it approved?"
+		first  = "Who wrote the plan?"
+		second = "When was it approved?"
+	)
+	decomposeUsage := types.TokenUsage{PromptTokens: 20, CompletionTokens: 5, TotalTokens: 25}
+	hypotheticalUsage := types.TokenUsage{PromptTokens: 8, CompletionTokens: 3, TotalTokens: 11}
+	chat := &fakeHyDEChat{
+		model:             "test-chat",
+		decomposeReply:    decompositionReply(t, first, second),
+		hypotheticalUsage: hypotheticalUsage,
+	}
+	chat.decomposeReply.Usage = decomposeUsage
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	chunks := &fakeChunkSearch{denseMatches: []*types.ChunkMatch{
+		chunkMatch(chunkID, docID, "plan", 0.9),
+	}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, chunks, embedder, nil, chat)
+
+	req := hydeRequest(query, types.RetrievalTechniqueDense, types.RetrievalTechniqueQueryDecomposition)
+	got, err := retrieval.Retrieve(callerContext(uuid.New()), req)
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	if chat.calls != 4 {
+		t.Fatalf("chat called %d times, want one decomposition and one hypothetical per query", chat.calls)
+	}
+	embedded := embedder.embeddedTexts()
+	slices.Sort(embedded)
+	want := []string{
+		"Hypothetical: " + query,
+		"Hypothetical: " + first,
+		"Hypothetical: " + second,
+	}
+	slices.Sort(want)
+	if !slices.Equal(embedded, want) {
+		t.Errorf("dense embedded %q, want one hypothetical per query %q", embedded, want)
+	}
+
+	if len(got.Trace) != 11 {
+		t.Fatalf("trace = %+v, want the decompose step, three dense runs and the fuse", got.Trace)
+	}
+	if got.Trace[0].Step != types.TraceStepDecomposeQuery {
+		t.Fatalf("trace[0] = %+v, want the decompose step first", got.Trace[0])
+	}
+	queries := []string{query, first, second}
+	for i, queryText := range queries {
+		base := 1 + i*3
+		generate := got.Trace[base]
+		if generate.Step != types.TraceStepGenerateHypothetical ||
+			generate.QueryIndex == nil || *generate.QueryIndex != i ||
+			generate.Hypothetical != "Hypothetical: "+queryText {
+			t.Errorf("trace[%d] = %+v, want query %d's generate_hypothetical step", base, generate, i)
+		}
+		if step := got.Trace[base+1]; step.Step != types.TraceStepEmbedQuery ||
+			step.QueryIndex == nil || *step.QueryIndex != i {
+			t.Errorf("trace[%d] = %+v, want query %d's embed step", base+1, step, i)
+		}
+		if step := got.Trace[base+2]; step.Step != types.TraceStepSearch ||
+			step.QueryIndex == nil || *step.QueryIndex != i {
+			t.Errorf("trace[%d] = %+v, want query %d's search step", base+2, step, i)
+		}
+	}
+	wantUsage := types.TokenUsage{PromptTokens: 44, CompletionTokens: 14, TotalTokens: 58}
+	if got.ChatUsage != wantUsage {
+		t.Errorf("chat usage = %+v, want the decomposition and every hypothetical summed to %+v",
+			got.ChatUsage, wantUsage)
+	}
+	if got.Query != query {
+		t.Errorf("result query = %q, want the original question", got.Query)
+	}
+}
+
+func TestRetrieveWithoutHyDEMakesNoChatCall(t *testing.T) {
+	chunks := &fakeChunkSearch{}
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	chat := &fakeGenerator{reply: &types.ChatResponse{Content: "must not be used"}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, chunks, embedder, nil, chat)
+
+	got, err := retrieval.Retrieve(callerContext(uuid.New()),
+		&types.RetrievalRequest{Query: "who won?", RetrievalConfig: &types.RetrievalConfig{
+			Techniques: []types.RetrievalTechnique{types.RetrievalTechniqueDense},
+		}})
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if chat.calls != 0 {
+		t.Errorf("chat called %d times without hyde, want none", chat.calls)
+	}
+	if !slices.Equal(embedder.got, []string{"who won?"}) {
+		t.Errorf("dense embedded %q, want the query unchanged", embedder.got)
+	}
+	if len(got.Trace) != 2 || got.Trace[0].Step != types.TraceStepEmbedQuery ||
+		got.Trace[1].Step != types.TraceStepSearch {
+		t.Errorf("trace = %+v, want today's embed and search steps", got.Trace)
+	}
+	if got.ChatUsage != (types.TokenUsage{}) {
+		t.Errorf("chat usage = %+v, want none without hyde", got.ChatUsage)
+	}
+	body, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "hypothetical") || strings.Contains(string(body), "generate_hypothetical") {
+		t.Errorf("JSON = %s, want today's trace unchanged", body)
+	}
+}
+
+func TestRetrieveWithoutAChatModelCannotHyDE(t *testing.T) {
+	docs := &fakeReadableDocuments{err: errors.New("must not be reached")}
+	retrieval := NewRetrievalService(docs, &fakeChunkSearch{},
+		&fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}, nil, nil)
+
+	_, err := retrieval.Retrieve(callerContext(uuid.New()),
+		hydeRequest("who won?", types.RetrievalTechniqueDense))
+	appErr, ok := apperrors.IsAppError(err)
+	if !ok {
+		t.Fatalf("Retrieve = %v, want an AppError", err)
+	}
+	if appErr.Code != apperrors.ErrServiceUnavailable || appErr.HTTPCode != http.StatusServiceUnavailable {
+		t.Errorf("error code/status = %d/%d, want %d/503",
+			appErr.Code, appErr.HTTPCode, apperrors.ErrServiceUnavailable)
+	}
+	if !strings.Contains(appErr.Message, "HyDE") || !strings.Contains(appErr.Message, "models.chat") {
+		t.Errorf("message %q does not name HyDE and models.chat", appErr.Message)
+	}
+	if docs.calls != 0 {
+		t.Errorf("readable Documents asked %d times without a chat model, want none", docs.calls)
+	}
+}
+
+func TestRetrieveWrapsAHypotheticalFailure(t *testing.T) {
+	cause := errors.New("provider down")
+	chat := &fakeGenerator{err: cause}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{},
+		&fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}, nil, chat)
+
+	_, err := retrieval.Retrieve(callerContext(uuid.New()),
+		hydeRequest("who won?", types.RetrievalTechniqueDense))
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "generate hypothetical") {
+		t.Errorf("Retrieve = %v, want the chat error wrapped with what it was doing", err)
+	}
+	if _, ok := apperrors.IsAppError(err); ok {
+		t.Errorf("Retrieve = %v, want a plain error so the handler answers 500", err)
 	}
 }

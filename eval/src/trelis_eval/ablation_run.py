@@ -1008,6 +1008,8 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
         record["candidates"] = step.candidates
     if step.rewritten_query is not None:
         record["rewritten_query"] = step.rewritten_query
+    if step.hypothetical is not None:
+        record["hypothetical"] = step.hypothetical
     if step.queries is not None:
         record["queries"] = [
             {"query": evidence.query, "chunk_ids": list(evidence.chunk_ids)}
@@ -1505,6 +1507,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 "model",
                 "candidates",
                 "rewritten_query",
+                "hypothetical",
                 "queries",
                 "query_index",
                 "usage",
@@ -1516,6 +1519,9 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
         rewritten_query = None
         if "rewritten_query" in item:
             rewritten_query = string_field(item, "rewritten_query", item_where)
+        hypothetical = None
+        if "hypothetical" in item:
+            hypothetical = string_field(item, "hypothetical", item_where)
         query_index = None
         if "query_index" in item:
             query_index = int_field(item, "query_index", item_where)
@@ -1530,6 +1536,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 model=optional_string_field(item, "model", item_where),
                 candidates=optional_int_field(item, "candidates", item_where),
                 rewritten_query=rewritten_query,
+                hypothetical=hypothetical,
                 queries=_parse_optional_objects(
                     item,
                     "queries",

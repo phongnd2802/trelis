@@ -64,12 +64,22 @@ func TestQueryDecompositionIsAKnownStageTechnique(t *testing.T) {
 	}
 }
 
+func TestHyDEIsAKnownStageTechnique(t *testing.T) {
+	if !RetrievalTechniqueHyDE.Known() {
+		t.Errorf("%q is not known, want hyde registered as a technique", RetrievalTechniqueHyDE)
+	}
+	if !RetrievalTechniqueHyDE.IsStage() {
+		t.Errorf("%q IsStage() = false, want it treated as a stage", RetrievalTechniqueHyDE)
+	}
+}
+
 func TestOnlyTheStageTechniquesAreStages(t *testing.T) {
 	for technique, want := range map[RetrievalTechnique]bool{
 		RetrievalTechniqueDense:              false,
 		RetrievalTechniqueBM25:               false,
 		RetrievalTechniqueQueryRewrite:       true,
 		RetrievalTechniqueQueryDecomposition: true,
+		RetrievalTechniqueHyDE:               true,
 		RetrievalTechniqueRerank:             true,
 		RetrievalTechniqueParentChild:        true,
 	} {
@@ -206,6 +216,7 @@ func TestRetrievalConfigValidateRejectsOnlyStageTechniques(t *testing.T) {
 		{RetrievalTechniqueRerank, RetrievalTechniqueParentChild},
 		{RetrievalTechniqueParentChild, RetrievalTechniqueRerank},
 		{RetrievalTechniqueQueryDecomposition, RetrievalTechniqueRerank},
+		{RetrievalTechniqueHyDE},
 	} {
 		config := RetrievalConfig{Techniques: techniques}
 		err := config.Validate()
@@ -222,6 +233,9 @@ func TestRetrievalConfigValidateRejectsOnlyStageTechniques(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), `"query_decomposition", "dense"`) {
 			t.Errorf("Validate(%v) error %q offers query_decomposition as a candidate", techniques, err)
+		}
+		if strings.Contains(err.Error(), `"hyde", "dense"`) {
+			t.Errorf("Validate(%v) error %q offers hyde as a candidate", techniques, err)
 		}
 	}
 }
@@ -284,6 +298,55 @@ func TestRetrievalConfigValidateAcceptsQueryDecompositionNextToACandidateTechniq
 	}
 }
 
+func TestRetrievalConfigValidateAcceptsHyDENextToDense(t *testing.T) {
+	for _, techniques := range [][]RetrievalTechnique{
+		{RetrievalTechniqueDense, RetrievalTechniqueHyDE},
+		{RetrievalTechniqueHyDE, RetrievalTechniqueDense},
+		{RetrievalTechniqueHyDE, RetrievalTechniqueDense, RetrievalTechniqueBM25},
+		{RetrievalTechniqueDense, RetrievalTechniqueHyDE, RetrievalTechniqueRerank},
+	} {
+		config := RetrievalConfig{Techniques: techniques}
+		if err := config.Validate(); err != nil {
+			t.Errorf("Validate(%v) = %v, want hyde accepted as a stage next to dense", techniques, err)
+		}
+	}
+}
+
+func TestRetrievalConfigValidateRejectsHyDEWithoutDense(t *testing.T) {
+	for _, techniques := range [][]RetrievalTechnique{
+		{RetrievalTechniqueHyDE, RetrievalTechniqueBM25},
+		{RetrievalTechniqueBM25, RetrievalTechniqueHyDE, RetrievalTechniqueRerank},
+	} {
+		config := RetrievalConfig{Techniques: techniques}
+		err := config.Validate()
+		if err == nil {
+			t.Fatalf("Validate(%v) = nil, want hyde without dense rejected", techniques)
+		}
+		for _, want := range []string{
+			"hyde",
+			"embeds a hypothetical answer for dense retrieval",
+			`"dense"`,
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Validate(%v) error %q does not name %q", techniques, err, want)
+			}
+		}
+	}
+}
+
+func TestRetrievalConfigValidateRejectsHyDEAloneByTheStageOnlyRule(t *testing.T) {
+	config := RetrievalConfig{Techniques: []RetrievalTechnique{RetrievalTechniqueHyDE}}
+	err := config.Validate()
+	if err == nil {
+		t.Fatalf("Validate(%v) = nil, want hyde alone rejected", config.Techniques)
+	}
+	for _, want := range []string{"hyde", "writes a hypothetical answer", "at least one", `"dense"`, `"bm25"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
 func TestRetrievalConfigDecomposesQuery(t *testing.T) {
 	for _, tc := range []struct {
 		techniques []RetrievalTechnique
@@ -299,6 +362,21 @@ func TestRetrievalConfigDecomposesQuery(t *testing.T) {
 	}
 }
 
+func TestRetrievalConfigUsesHyDE(t *testing.T) {
+	for _, tc := range []struct {
+		techniques []RetrievalTechnique
+		want       bool
+	}{
+		{[]RetrievalTechnique{RetrievalTechniqueDense}, false},
+		{[]RetrievalTechnique{RetrievalTechniqueDense, RetrievalTechniqueHyDE}, true},
+	} {
+		config := RetrievalConfig{Techniques: tc.techniques}
+		if got := config.UsesHyDE(); got != tc.want {
+			t.Errorf("UsesHyDE() with %v = %t, want %t", tc.techniques, got, tc.want)
+		}
+	}
+}
+
 func TestCandidateTechniquesLeavesOutStageTechniques(t *testing.T) {
 	config := RetrievalConfig{Techniques: []RetrievalTechnique{
 		RetrievalTechniqueDense,
@@ -306,6 +384,7 @@ func TestCandidateTechniquesLeavesOutStageTechniques(t *testing.T) {
 		RetrievalTechniqueParentChild,
 		RetrievalTechniqueQueryRewrite,
 		RetrievalTechniqueQueryDecomposition,
+		RetrievalTechniqueHyDE,
 		RetrievalTechniqueBM25,
 	}}
 	got := config.CandidateTechniques()

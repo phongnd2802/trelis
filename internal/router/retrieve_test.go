@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -211,6 +212,23 @@ func TestAnInvalidRequestIsValidation(t *testing.T) {
 				"query_decomposition",
 				"splits the question into sub-questions another technique searches for",
 				"at least one",
+				"dense",
+			},
+		},
+		"hyde alone": {
+			body: `{"query":"who won?","retrieval_config":{"techniques":["hyde"]}}`,
+			wantMsg: []string{
+				"hyde",
+				"writes a hypothetical answer",
+				"at least one",
+				"dense",
+			},
+		},
+		"hyde without dense": {
+			body: `{"query":"who won?","retrieval_config":{"techniques":["hyde","bm25"]}}`,
+			wantMsg: []string{
+				"hyde",
+				"embeds a hypothetical answer for dense retrieval",
 				"dense",
 			},
 		},
@@ -757,6 +775,26 @@ func TestRetrieveWithoutAChatModelCannotDecompose(t *testing.T) {
 	}
 }
 
+func TestRetrieveWithoutAChatModelCannotHyDE(t *testing.T) {
+	// Dense is available, so the request reaches the HyDE check; the chat
+	// role is not configured.
+	h := newRetrieveRouter(service.NewRetrievalService(nil, nil,
+		&fixedEmbedder{model: "test-embedding"}, nil, nil))
+
+	rec := postJSON(t, h, "/retrieve",
+		`{"query":"who won?","retrieval_config":{"techniques":["dense","hyde"]}}`,
+		"Bearer trelis_alice")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /retrieve = %d %s, want 503", rec.Code, rec.Body)
+	}
+	e := decode(t, rec)
+	if e.Success || e.Error == nil || e.Error.Code != 1008 ||
+		!strings.Contains(e.Error.Message, "models.chat") ||
+		!strings.Contains(e.Error.Message, "HyDE") {
+		t.Errorf("body = %s, want a 1008 error naming HyDE and models.chat", rec.Body)
+	}
+}
+
 // providerChat returns the models.chat role wired to p, so a retrieval test
 // exercises query decomposition through the fake provider.
 func providerChat(t *testing.T, p *modeltest.FakeProvider) interfaces.Generator {
@@ -771,10 +809,13 @@ func providerChat(t *testing.T, p *modeltest.FakeProvider) interfaces.Generator 
 	return chat.Generator(c)
 }
 
-// newProviderDecompositionRouter wires the real chat client to p beside a
-// fake readable Chunk search, so a test can see how query decomposition
-// reaches the provider through POST /retrieve.
-func newProviderDecompositionRouter(t *testing.T, p *modeltest.FakeProvider) http.Handler {
+// newProviderQueryStageRouter wires the real chat client to p beside a fake
+// readable Chunk search and the given embedder, so a test can see a query
+// stage reach the provider through POST /retrieve. A nil embedder keeps a
+// request that needs no embedding, as query decomposition does.
+func newProviderQueryStageRouter(t *testing.T, p *modeltest.FakeProvider,
+	embedder interfaces.Embedder,
+) http.Handler {
 	t.Helper()
 	documentID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
 	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
@@ -784,9 +825,17 @@ func newProviderDecompositionRouter(t *testing.T, p *modeltest.FakeProvider) htt
 			Chunk: &types.Chunk{ID: chunkID, DocumentID: documentID, Content: "Alice's readable Chunk"},
 			Score: 1,
 		}}},
-		nil, nil, providerChat(t, p))
+		embedder, nil, providerChat(t, p))
 
 	return newRetrieveRouter(svc)
+}
+
+// newProviderDecompositionRouter wires the real chat client to p beside a
+// fake readable Chunk search, so a test can see how query decomposition
+// reaches the provider through POST /retrieve.
+func newProviderDecompositionRouter(t *testing.T, p *modeltest.FakeProvider) http.Handler {
+	t.Helper()
+	return newProviderQueryStageRouter(t, p, nil)
 }
 
 func TestRetrieveDecomposesThroughTheChatProvider(t *testing.T) {
@@ -860,4 +909,104 @@ func TestRetrieveWithoutDecompositionMakesNoChatCall(t *testing.T) {
 	if calls := p.CallCount(modeltest.ChatCompletions); calls != 0 {
 		t.Errorf("provider received %d chat calls without query_decomposition, want none", calls)
 	}
+}
+
+// newProviderHyDERouter wires the real chat client to p beside a fixed
+// embedder and readable Chunk search, so a test can see HyDE reach the
+// provider through POST /retrieve.
+func newProviderHyDERouter(t *testing.T, p *modeltest.FakeProvider) http.Handler {
+	t.Helper()
+	return newProviderQueryStageRouter(t, p, &fixedEmbedder{model: "test-embedding"})
+}
+
+func TestRetrieveAnswersTheHypotheticalStep(t *testing.T) {
+	usage := types.TokenUsage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}
+	svc := &stubRetrieval{result: &types.RetrievalResult{
+		Results: []types.RetrievedChunk{},
+		Trace: []types.TraceStep{{
+			Step:         types.TraceStepGenerateHypothetical,
+			Technique:    types.RetrievalTechniqueHyDE,
+			DurationMS:   20,
+			Model:        "test-chat",
+			Hypothetical: "a document-style answer",
+			Usage:        &usage,
+		}},
+	}}
+	h := newRetrieveRouter(svc)
+
+	rec := postJSON(t, h, "/retrieve",
+		`{"query":"who won?","retrieval_config":{"techniques":["dense","hyde"]}}`, "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /retrieve = %d %s, want 200", rec.Code, rec.Body)
+	}
+	var got types.RetrievalResult
+	if err := json.Unmarshal(decode(t, rec).Data, &got); err != nil {
+		t.Fatalf("data in %s is not a RetrievalResult: %v", rec.Body, err)
+	}
+	if len(got.Trace) != 1 {
+		t.Fatalf("trace = %+v, want the hypothetical step", got.Trace)
+	}
+	step := got.Trace[0]
+	if step.Step != types.TraceStepGenerateHypothetical ||
+		step.Technique != types.RetrievalTechniqueHyDE ||
+		step.Hypothetical != "a document-style answer" ||
+		step.Model != "test-chat" || step.Usage == nil || *step.Usage != usage {
+		t.Errorf("trace[0] = %+v, want the hypothetical text, model and usage", step)
+	}
+	for _, want := range []string{
+		`"step":"generate_hypothetical"`,
+		`"technique":"hyde"`,
+		`"hypothetical":"a document-style answer"`,
+		`"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}`,
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("body = %s, want %s", rec.Body, want)
+		}
+	}
+	if svc.got == nil || svc.got.RetrievalConfig == nil ||
+		!slices.Contains(svc.got.RetrievalConfig.Techniques, types.RetrievalTechniqueHyDE) {
+		t.Errorf("service got %+v, want the hyde request", svc.got)
+	}
+}
+
+func TestRetrieveHyDEWritesThroughTheChatProvider(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.Reply(modeltest.Contains("one short passage"),
+		modeltest.Text("The 2024 election was won by Alice."))
+	h := newProviderHyDERouter(t, p)
+
+	rec := postJSON(t, h, "/retrieve",
+		`{"query":"who won the 2024 election?","retrieval_config":{"techniques":["dense","hyde"]}}`,
+		"Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /retrieve = %d %s, want 200", rec.Code, rec.Body)
+	}
+	var got types.RetrievalResult
+	if err := json.Unmarshal(decode(t, rec).Data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Trace) < 1 || got.Trace[0].Step != types.TraceStepGenerateHypothetical {
+		t.Fatalf("trace = %+v, want the generate_hypothetical step first", got.Trace)
+	}
+	step := got.Trace[0]
+	if step.Technique != types.RetrievalTechniqueHyDE || step.Model != "test-chat" ||
+		step.Hypothetical != "The 2024 election was won by Alice." ||
+		step.Usage == nil || step.Usage.TotalTokens == 0 {
+		t.Errorf("trace[0] = %+v, want the hypothetical text, model and usage", step)
+	}
+	if calls := p.CallCount(modeltest.ChatCompletions); calls != 1 {
+		t.Errorf("provider received %d chat calls, want one hypothetical", calls)
+	}
+}
+
+func TestAHyDEProviderRejectionIs502WithoutTheVendorBody(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.FailNext(modeltest.ChatCompletions, http.StatusUnauthorized, 1)
+	h := newProviderHyDERouter(t, p)
+
+	rec := postJSON(t, h, "/retrieve",
+		`{"query":"who won?","retrieval_config":{"techniques":["dense","hyde"]}}`,
+		"Bearer trelis_alice")
+
+	assertModelProviderRejection(t, rec, "the chat model provider rejected the call (HTTP 401)")
 }
