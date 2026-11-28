@@ -1,15 +1,16 @@
 """The Ablation Matrix report: bootstrap confidence intervals over results files.
 
-The report is built from Ablation Run results files alone. Every Retrieval
-Config gets a row with the four metric means, one column per Grader in the
-report, the two latency percentiles (shown only when the run measured the
-provider), Tokens and Cost per Correct Answer from a configured price table,
-each with a seeded percentile-bootstrap confidence interval, plus the counts
-and the run's concurrency. Each Slice then gets a table of the same metric and
-Grader estimates, and each answer run gets a Failure Attribution table that
-labels its scored questions by the stage that failed. The same files, seed and
-price table render byte-identical Markdown and HTML: no wall-clock time, no
-machine paths and no randomness outside the seeded RNG.
+The report is built from Ablation Run results files and optional calibration
+label files alone. Every Retrieval Config gets a row with the four metric
+means, one column per Grader in the report, the two latency percentiles (shown
+only when the run measured the provider), Tokens and Cost per Correct Answer
+from a configured price table, each with a seeded percentile-bootstrap
+confidence interval, plus the counts and the run's concurrency. Each Slice
+then gets a table of the same metric and Grader estimates, each answer run gets
+a Failure Attribution table that labels its scored questions by the stage that
+failed, and each label file gets a Judge calibration table. The same files,
+seed and price table render byte-identical Markdown and HTML: no wall-clock
+time, no machine paths and no randomness outside the seeded RNG.
 ``eval/docs/metrics.md`` holds the definitions.
 """
 
@@ -19,7 +20,6 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from html import escape
 from typing import Any, cast
 
@@ -40,9 +40,16 @@ from .ablation_run import (
     grade_outcomes,
 )
 from .attribution import FailureLabel, attribute_failure
+from .calibration import CalibrationStats, LabelFile, calibration_statistics
 from .golden import hop_count
 from .graders import CORRECTNESS, GradeStatus, default_grader_names, grader_label
-from .metrics import mean, nearest_rank_percentile
+from .metrics import (
+    _check_confidence,
+    _check_resamples,
+    bootstrap_ci,
+    mean,
+    nearest_rank_percentile,
+)
 from .prices import PriceTable, generate_model, question_cost
 
 LATENCY_P50 = "latency_p50"
@@ -145,6 +152,16 @@ class AttributionTable:
 
 
 @dataclass(frozen=True)
+class CalibrationTable:
+    """One label file's agreement and kappa per judge-based Grader."""
+
+    run_id: str
+    config: str
+    judge_model: str | None
+    rows: tuple[CalibrationStats, ...]
+
+
+@dataclass(frozen=True)
 class AblationMatrix:
     """One row per Retrieval Config, with the metadata the rows share."""
 
@@ -157,40 +174,8 @@ class AblationMatrix:
     rows: tuple[MatrixRow, ...]
     slice_tables: tuple[SliceTable, ...]
     attribution_tables: tuple[AttributionTable, ...]
+    calibration_tables: tuple[CalibrationTable, ...] = ()
     currency: str | None = None
-
-
-def bootstrap_ci[T](
-    values: Sequence[T],
-    statistic: Callable[[Sequence[T]], float],
-    *,
-    rng: random.Random,
-    resamples: int,
-    confidence: float = 0.95,
-) -> tuple[float, float] | None:
-    """Return the percentile-bootstrap interval of ``statistic`` over ``values``.
-
-    ``resamples`` resamples of ``values``' length are drawn with replacement
-    from ``rng``, the statistic is computed on each, and the bounds are the
-    sorted values at rank ``ceil(q * resamples)`` (1-based, at least 1) for
-    ``q = (1 - confidence) / 2`` and its complement. No values gives ``None``;
-    constant values give their statistic at both bounds.
-    """
-    _check_resamples(resamples)
-    _check_confidence(confidence)
-    if not values:
-        return None
-    if len(set(values)) == 1:
-        fixed = statistic(values)
-        return fixed, fixed
-
-    lower_rank, upper_rank = _bound_ranks(resamples, confidence)
-    estimates = []
-    for _ in range(resamples):
-        sample = rng.choices(values, k=len(values))
-        estimates.append(statistic(sample))
-    estimates.sort()
-    return estimates[lower_rank - 1], estimates[upper_rank - 1]
 
 
 def build_matrix(
@@ -200,6 +185,7 @@ def build_matrix(
     resamples: int,
     confidence: float = 0.95,
     prices: PriceTable | None = None,
+    labels: Sequence[LabelFile] = (),
 ) -> AblationMatrix:
     """Build the Ablation Matrix from loaded Ablation Run results files.
 
@@ -208,7 +194,9 @@ def build_matrix(
     latency percentile uses the same nearest-rank rule. Each interval draws
     from its own RNG keyed by the seed, config name and metric, so reordering
     rows cannot change another row's interval. ``prices`` prices Cost per
-    Correct Answer; without it the column is unavailable.
+    Correct Answer; without it the column is unavailable. ``labels`` adds one
+    Judge calibration table per label file, each matched to the results file
+    it names by run id, config name and file digest.
     """
     _check_resamples(resamples)
     _check_confidence(confidence)
@@ -290,6 +278,17 @@ def build_matrix(
         if run.kind is RunKind.ANSWER:
             attribution_tables.append(_attribution_table(config, run.questions, slice_names))
 
+    calibration_tables = tuple(
+        _calibration_table(
+            label_file,
+            run_files,
+            seed=seed,
+            resamples=resamples,
+            confidence=confidence,
+        )
+        for label_file in labels
+    )
+
     first = run_files[0]
     return AblationMatrix(
         golden_set=first.golden_set,
@@ -308,6 +307,7 @@ def build_matrix(
             for name in slice_names
         ),
         attribution_tables=tuple(attribution_tables),
+        calibration_tables=calibration_tables,
         currency=prices.currency if prices is not None else None,
     )
 
@@ -476,6 +476,65 @@ def _attribution_row(name: str, results: Sequence[QuestionResult]) -> Attributio
     return AttributionRow(name=name, graded=len(results), counts=counts)
 
 
+def _calibration_table(
+    label_file: LabelFile,
+    run_files: Sequence[AblationRunFile],
+    *,
+    seed: int,
+    resamples: int,
+    confidence: float,
+) -> CalibrationTable:
+    """Match one label file to its results file and measure every labelled Grader."""
+    run_file = _match_label_run(label_file, run_files)
+    return CalibrationTable(
+        run_id=label_file.run.run_id,
+        config=label_file.run.config,
+        judge_model=label_file.run.judge_model,
+        rows=calibration_statistics(
+            label_file,
+            run_file,
+            seed=seed,
+            resamples=resamples,
+            confidence=confidence,
+        ),
+    )
+
+
+def _match_label_run(
+    label_file: LabelFile,
+    run_files: Sequence[AblationRunFile],
+) -> AblationRunFile:
+    """Return the results file a label file names, refusing a missing or changed one."""
+    matches = [
+        run_file
+        for run_file in run_files
+        if run_file.run_id == label_file.run.run_id
+        and run_file.run.config.name == label_file.run.config
+    ]
+    if not matches:
+        raise ValueError(
+            f"label file for run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r}, results file sha256 "
+            f"{label_file.run.sha256} does not match any results file in the report"
+        )
+    run_file = matches[0]
+    if not run_file.sha256 or run_file.sha256 != label_file.run.sha256:
+        actual = run_file.sha256 or "no digest"
+        raise ValueError(
+            f"label file for run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r} names results file sha256 "
+            f"{label_file.run.sha256}, but the report's file has {actual}; the label "
+            "file was made from a different results file"
+        )
+    if run_file.run.kind is not RunKind.ANSWER:
+        raise ValueError(
+            f"label file for run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r} needs an answer Ablation Run, but the report's "
+            f"file is a {run_file.run.kind.value} run"
+        )
+    return run_file
+
+
 def _report_grader_names(run_files: Sequence[AblationRunFile]) -> tuple[str, ...]:
     """Return the Grader columns: registry order first, then unknown names sorted."""
     present: set[str] = set()
@@ -522,6 +581,8 @@ def render_markdown(matrix: AblationMatrix) -> str:
     lines += _markdown_slice_tables(matrix)
     lines += ["", "## Failure Attribution", ""]
     lines += _markdown_attribution_tables(matrix)
+    if matrix.calibration_tables:
+        lines += [""] + _markdown_calibration_tables(matrix)
     return "\n".join(lines) + "\n"
 
 
@@ -579,6 +640,13 @@ def render_html(matrix: AblationMatrix) -> str:
         *_html_slice_tables(matrix),
         "<h2>Failure Attribution</h2>",
         *_html_attribution_tables(matrix),
+    ]
+    if matrix.calibration_tables:
+        lines += [
+            "<h2>Judge calibration</h2>",
+            *_html_calibration_tables(matrix),
+        ]
+    lines += [
         "</main>",
         "</body>",
         "</html>",
@@ -631,30 +699,6 @@ def _resample_percentile(percentile: int) -> Callable[[Sequence[float]], float]:
         return cast(float, nearest_rank_percentile(values, percentile))
 
     return statistic
-
-
-def _bound_ranks(resamples: int, confidence: float) -> tuple[int, int]:
-    """Return the 1-based sorted-sample ranks of the two confidence bounds.
-
-    The tail is rounded once to basis points, so ``confidence=0.95`` gives
-    exactly 2.5%, and the ranks are then computed with integer arithmetic.
-    """
-    tail = Fraction(round((1.0 - confidence) * 10_000), 20_000)
-    lower = max(1, math.ceil(tail * resamples))
-    upper = max(1, math.ceil((1 - tail) * resamples))
-    return lower, upper
-
-
-def _check_resamples(resamples: int) -> None:
-    """Reject a bootstrap that would draw no resample."""
-    if not isinstance(resamples, int) or isinstance(resamples, bool) or resamples < 1:
-        raise ValueError(f"resamples must be a positive integer, got {resamples!r}")
-
-
-def _check_confidence(confidence: float) -> None:
-    """Reject a confidence level that has no two-sided interval."""
-    if not 0.0 < confidence < 1.0:
-        raise ValueError(f"confidence must be between 0 and 1, got {confidence!r}")
 
 
 def _check_comparable(run_files: Sequence[AblationRunFile]) -> None:
@@ -1031,6 +1075,92 @@ def _html_attribution_tables(matrix: AblationMatrix) -> list[str]:
             *_html_table(columns, table.rows),
         ]
     return lines
+
+
+def _calibration_columns() -> tuple[tuple[str, Callable[[CalibrationStats], str]], ...]:
+    """Return the Judge calibration columns, shared by both renderers."""
+    return (
+        ("Grader", lambda row: grader_label(row.grader)),
+        ("Labelled (n)", lambda row: str(row.n)),
+        ("Agreement", lambda row: _format_calibration_estimate(row.agreement, row.agreement_ci)),
+        (
+            "Cohen's kappa",
+            lambda row: _format_calibration_estimate(row.kappa, row.kappa_ci),
+        ),
+        ("Skipped", lambda row: str(row.skipped)),
+        ("Excluded", lambda row: str(row.excluded)),
+    )
+
+
+def _format_calibration_estimate(
+    point: float | None,
+    interval: tuple[float, float] | None,
+) -> str:
+    """Format an agreement or kappa cell with its interval, or a dash."""
+    if point is None:
+        return "—"
+    if interval is None:
+        return f"{point:.3f}"
+    return f"{point:.3f} [{interval[0]:.3f}, {interval[1]:.3f}]"
+
+
+def _markdown_calibration_tables(matrix: AblationMatrix) -> list[str]:
+    """Render one Markdown Judge calibration table per label file."""
+    columns = _calibration_columns()
+    lines = ["## Judge calibration", ""]
+    for index, table in enumerate(matrix.calibration_tables):
+        if index:
+            lines.append("")
+        lines += [
+            f"### {_markdown_text(table.run_id)} · {_markdown_text(table.config)}",
+            "",
+            f"Judge model: {_markdown_judge_model(table.judge_model)}",
+            "",
+        ]
+        lines += _markdown_table(columns, table.rows)
+    for note in _calibration_notes(matrix):
+        lines += ["", note]
+    return lines
+
+
+def _html_calibration_tables(matrix: AblationMatrix) -> list[str]:
+    """Render one HTML Judge calibration table per label file."""
+    columns = _calibration_columns()
+    lines: list[str] = []
+    for table in matrix.calibration_tables:
+        lines += [
+            f"<h3>{escape(table.run_id)} · {escape(table.config)}</h3>",
+            f'<p class="note">Judge model: {_html_judge_model(table.judge_model)}</p>',
+            *_html_table(columns, table.rows),
+        ]
+    lines += [f'<p class="note">{escape(note)}</p>' for note in _calibration_notes(matrix)]
+    return lines
+
+
+def _markdown_judge_model(judge_model: str | None) -> str:
+    """Render the judge model as a code span, or ``none``."""
+    return "none" if judge_model is None else f"`{judge_model}`"
+
+
+def _html_judge_model(judge_model: str | None) -> str:
+    """Render the judge model as a code span, or ``none``."""
+    return "none" if judge_model is None else f"<code>{escape(judge_model)}</code>"
+
+
+_KAPPA_UNDEFINED_NOTE = (
+    "Cohen's kappa is — when both raters gave every compared answer the same label: "
+    "expected agreement is 1, so kappa is undefined. Agreement is still shown, and a "
+    "bootstrap resample with undefined kappa is dropped from the interval."
+)
+
+
+def _calibration_notes(matrix: AblationMatrix) -> list[str]:
+    """Explain the only undefined calibration estimate the tables can show."""
+    if any(
+        row.n > 0 and row.kappa is None for table in matrix.calibration_tables for row in table.rows
+    ):
+        return [_KAPPA_UNDEFINED_NOTE]
+    return []
 
 
 def _markdown_notes(matrix: AblationMatrix) -> list[str]:

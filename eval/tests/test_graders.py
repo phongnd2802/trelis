@@ -16,6 +16,8 @@ from trelis_eval.graders import (
     GradingInput,
     build_graders,
     default_grader_names,
+    grader_label_question,
+    judge_grader_names,
     normalize_answer,
 )
 from trelis_eval.judge import JudgeClient, JudgeError
@@ -255,6 +257,15 @@ def test_build_graders_rejects_a_name_listed_twice():
 
 def test_the_registry_lists_correctness_then_the_judge_graders():
     assert default_grader_names() == ("correctness", "faithfulness", "citation_precision")
+
+
+def test_every_judge_based_grader_has_a_one_line_label_question():
+    assert judge_grader_names() == ("correctness", "faithfulness", "citation_precision")
+    assert [grader_label_question(name) for name in judge_grader_names()] == [
+        "Does the answer say the same as the expected answer?",
+        "Is every factual claim supported by the cited sources?",
+        "Does every cited source support what it is cited for?",
+    ]
 
 
 @pytest.mark.parametrize("status", [GradeStatus.GRADER_ERROR, GradeStatus.NOT_APPLICABLE])

@@ -35,17 +35,25 @@ from trelis_eval.ablation_run import (
     load_ablation_run,
 )
 from trelis_eval.attribution import FailureLabel
+from trelis_eval.calibration import (
+    LabelEntry,
+    LabelFile,
+    LabelGoldenSetRef,
+    LabelRunRef,
+    LabelSample,
+    load_label_file,
+    write_label_file,
+)
 from trelis_eval.cli import DEFAULT_PRICES
 from trelis_eval.client import TraceStep, Usage
 from trelis_eval.graders import CITATION_PRECISION, CORRECTNESS, Grade, GradeStatus
-from trelis_eval.metrics import mean, nearest_rank_percentile
+from trelis_eval.metrics import bootstrap_ci, mean, nearest_rank_percentile
 from trelis_eval.prices import ModelPrice, PriceTable, load_prices
 from trelis_eval.report import (
     COST_PER_CORRECT,
     LATENCY_P50,
     LATENCY_P95,
     TOKENS,
-    bootstrap_ci,
     build_matrix,
     render_html,
     render_markdown,
@@ -941,6 +949,168 @@ def test_the_committed_version_1_baselines_still_render():
     assert "<table>" in render_html(matrix)
 
 
+def calibration_label_file(run, labels):
+    """Build a label file for a hand-built answer run."""
+    return LabelFile(
+        run=LabelRunRef(
+            path="eval/runs/answer-1/dense.jsonl",
+            sha256=run.sha256,
+            run_id=run.run_id,
+            config=run.run.config.name,
+            judge_model=run.run.judge_model,
+        ),
+        golden_set=LabelGoldenSetRef(path=GOLDEN_PATH, sha256=SHA256),
+        sample=LabelSample(size=6, seed=1),
+        graders=("correctness", "faithfulness"),
+        labeller="tester",
+        created_at="2026-01-01T00:00:00+00:00",
+        labels={
+            question_id: LabelEntry(
+                id=question_id,
+                labels=values,
+                labelled_at="2026-01-01T00:00:00+00:00",
+            )
+            for question_id, values in labels.items()
+        },
+    )
+
+
+def written_calibration_label_file(tmp_path, run, labels, name="labels.jsonl"):
+    """Write a label file and load it, so the report can seed from its digest."""
+    path = tmp_path / name
+    write_label_file(path, calibration_label_file(run, labels))
+    return load_label_file(path)
+
+
+def calibration_answer_run():
+    """Build the answer run whose mixed Grades the calibration golden covers."""
+    return replace(
+        multi_grader_answer_run_file(
+            "dense",
+            {
+                "correctness": [1.0, 0.0, 1.0, None, 0.5],
+                "faithfulness": [1.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            run_id="answer-1",
+        ),
+        sha256=SHA256,
+    )
+
+
+def test_report_with_labels_adds_a_judge_calibration_section(tmp_path):
+    run = calibration_answer_run()
+    label_file = written_calibration_label_file(
+        tmp_path,
+        run,
+        {
+            "a0": {"correctness": True, "faithfulness": True},
+            "a1": {"correctness": False, "faithfulness": True},
+            "a2": {"correctness": True, "faithfulness": True},
+            "a3": {"correctness": True, "faithfulness": True},
+            "a4": {"faithfulness": True},
+            "missing": {"correctness": True, "faithfulness": True},
+        },
+    )
+
+    matrix = build_matrix([run], seed=1, resamples=50, labels=[label_file])
+
+    assert_golden("calibration-report.md", render_markdown(matrix))
+    assert_golden("calibration-report.html", render_html(matrix))
+    [table] = matrix.calibration_tables
+    assert table.run_id == "answer-1"
+    assert table.config == "dense"
+    assert table.judge_model == "judge-model"
+    rows = {row.grader: row for row in table.rows}
+    assert rows["correctness"].n == 3
+    assert rows["correctness"].agreement == 1.0
+    assert rows["correctness"].kappa == 1.0
+    assert rows["correctness"].skipped == 1
+    assert rows["correctness"].excluded == 2
+    assert rows["faithfulness"].n == 5
+    assert rows["faithfulness"].agreement == 1.0
+    assert rows["faithfulness"].kappa is None
+    assert rows["faithfulness"].skipped == 0
+    assert rows["faithfulness"].excluded == 1
+    markdown = render_markdown(matrix)
+    assert "## Judge calibration" in markdown
+    assert "### answer-1 · dense" in markdown
+    assert "Judge model: `judge-model`" in markdown
+    assert "| Skipped |" in markdown
+    assert "Cohen's kappa is —" in markdown
+
+
+def test_report_with_two_label_files_has_one_calibration_table_each(tmp_path):
+    first_run = calibration_answer_run()
+    second_run = replace(
+        multi_grader_answer_run_file(
+            "bm25",
+            {
+                "correctness": [1.0, 0.0, 1.0, None, 0.5],
+                "faithfulness": [1.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            run_id="answer-2",
+        ),
+        sha256="f" * 64,
+    )
+    labels = {
+        "a0": {"correctness": True, "faithfulness": True},
+        "a1": {"correctness": False, "faithfulness": True},
+    }
+
+    matrix = build_matrix(
+        [first_run, second_run],
+        seed=1,
+        resamples=10,
+        labels=[
+            written_calibration_label_file(tmp_path, first_run, labels, "labels-1.jsonl"),
+            written_calibration_label_file(tmp_path, second_run, labels, "labels-2.jsonl"),
+        ],
+    )
+
+    assert [table.config for table in matrix.calibration_tables] == ["dense", "bm25"]
+    markdown = render_markdown(matrix)
+    assert markdown.count("## Judge calibration") == 1
+    assert "### answer-1 · dense" in markdown
+    assert "### answer-2 · bm25" in markdown
+
+
+def test_a_label_file_without_its_results_file_is_an_error():
+    run = calibration_answer_run()
+    label_file = calibration_label_file(run, {})
+    other = replace(label_file, run=replace(label_file.run, run_id="other-run"))
+
+    with pytest.raises(ValueError, match="does not match any results file"):
+        build_matrix([run], seed=1, resamples=10, labels=[other])
+
+
+def test_a_label_file_for_a_changed_results_file_is_an_error():
+    run = calibration_answer_run()
+    label_file = calibration_label_file(run, {})
+    other = replace(label_file, run=replace(label_file.run, sha256="e" * 64))
+
+    with pytest.raises(ValueError, match="different results file") as caught:
+        build_matrix([run], seed=1, resamples=10, labels=[other])
+
+    assert "e" * 64 in str(caught.value)
+    assert SHA256 in str(caught.value)
+
+
+def test_a_label_file_needs_an_answer_run():
+    run = replace(run_file("dense"), sha256=SHA256)
+    label_file = calibration_label_file(run, {})
+
+    with pytest.raises(ValueError, match="needs an answer Ablation Run"):
+        build_matrix([run], seed=1, resamples=10, labels=[label_file])
+
+
+def test_without_labels_the_report_has_no_judge_calibration_section():
+    matrix = build_matrix([calibration_answer_run()], seed=1, resamples=10)
+
+    assert matrix.calibration_tables == ()
+    assert "Judge calibration" not in render_markdown(matrix)
+    assert "Judge calibration" not in render_html(matrix)
+
+
 class FixedSampler(random.Random):
     """A Random that returns prepared resamples instead of drawing them."""
 
@@ -998,6 +1168,39 @@ def test_bootstrap_ci_takes_the_nearest_rank_bounds():
     assert bootstrap_ci([0.0, 1.0], lambda values: values[0], rng=rng, resamples=40) == (
         1.0,
         39.0,
+    )
+
+
+def test_bootstrap_ci_drops_invalid_resamples_before_taking_bounds():
+    rng = FixedSampler(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [2.0, 2.0, 2.0],
+        ]
+    )
+
+    interval = bootstrap_ci(
+        [0.0, 1.0, 2.0],
+        lambda sample: sample[0],
+        rng=rng,
+        resamples=4,
+        drop=lambda value: value == 0.0,
+    )
+
+    assert interval == (1.0, 2.0)
+
+    rng = FixedSampler([[0.0, 0.0, 0.0]] * 4)
+    assert (
+        bootstrap_ci(
+            [0.0, 1.0, 2.0],
+            lambda sample: sample[0],
+            rng=rng,
+            resamples=4,
+            drop=lambda value: value == 0.0,
+        )
+        is None
     )
 
 

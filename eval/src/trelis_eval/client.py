@@ -70,6 +70,30 @@ class Document:
 
 
 @dataclass(frozen=True)
+class Chunk:
+    """The Chunk fields the harness needs from GET /chunks/{id}."""
+
+    id: str
+    document_id: str
+    seq: int
+    content: str
+    context_header: str
+
+    @classmethod
+    def from_json(cls, value: Any) -> Chunk:
+        """Read one Chunk JSON object, rejecting a malformed one."""
+        if not isinstance(value, dict):
+            raise ValueError("Chunk payload must be a JSON object")
+        return cls(
+            id=string_field(value, "id"),
+            document_id=string_field(value, "document_id"),
+            seq=int_field(value, "seq"),
+            content=string_field(value, "content"),
+            context_header=string_field(value, "context_header"),
+        )
+
+
+@dataclass(frozen=True)
 class UploadResult:
     """The Document an upload produced or found, and whether it was a duplicate."""
 
@@ -379,6 +403,11 @@ class TrelisClient:
         response = self._request("GET", f"/documents/{quote(document_id, safe='')}")
         return self._document(self._data(response), response.status_code)
 
+    def get_chunk(self, chunk_id: str) -> Chunk:
+        """Read one Chunk, and its source text, from GET /chunks/{id}."""
+        response = self._request("GET", f"/chunks/{quote(chunk_id, safe='')}")
+        return self._chunk(self._data(response), response.status_code)
+
     def retrieve(self, query: str, top_k: int, techniques: Sequence[str]) -> RetrievalAnswer:
         """Run the named Retrieval Techniques over POST /retrieve."""
         response = self._request(
@@ -452,6 +481,12 @@ class TrelisClient:
             return Document.from_json(value)
         except ValueError as exc:
             raise TrelisError(status, None, f"malformed Document: {exc}") from exc
+
+    def _chunk(self, value: Any, status: int) -> Chunk:
+        try:
+            return Chunk.from_json(value)
+        except ValueError as exc:
+            raise TrelisError(status, None, f"malformed Chunk: {exc}") from exc
 
     @staticmethod
     def _raise_for_response(response: httpx.Response) -> None:

@@ -618,3 +618,149 @@ Version 2 was released together with the Grader fields, so no published version
 2 file should lack `not_applicable`; a file the #48 harness wrote still loads,
 with a count of 0. A harness older than this change rejects the
 `not_applicable` status, so a file written now does not load there.
+## Judge calibration
+
+A judge-based Grader's score is a model's opinion, so the harness measures it
+against a person's labels. `trelis-eval calibrate label` samples about 60
+answers from an answer Ablation Run, asks the person for one pass/fail label
+per judge-based Grade, and writes a versioned label file; `trelis-eval report
+... --labels FILE` adds the judge's agreement and Cohen's kappa to the
+Ablation Matrix. The registry in `eval/src/trelis_eval/graders.py` decides
+which Graders are judge-based (`requires_judge`), so a new judge-based Grader
+joins the sample and the table without a hard-coded list.
+
+### Sampling
+
+The command samples from the run's `scored` questions that have at least one
+`ok` judge-based Grade. A question whose judge-based Grades are all
+`grader_error` or `not_applicable` is not eligible: there is no judge score to
+compare.
+
+The sample is stratified by the question's question-type Slice, the single
+name ending in `_query` in its `slices` list. Allocation across the types is
+proportional to each type's share of the eligible questions, using the largest
+remainder method; a remainder tie goes to the Slice name that sorts first.
+Within each Slice the questions are sorted by id and sampled with one
+`random.Random(seed)` stream. The result is sorted by id, so the same run file,
+`--size` and `--seed` always select the same questions in the same order. Fewer
+eligible questions than `--size` takes them all. The default size is 60 and the
+default seed is 1.
+
+### The labelling command
+
+```sh
+uv run --project eval trelis-eval calibrate label \
+  --run eval/runs/<run-id>/<config>.jsonl \
+  --labels-out eval/labels/<name>.jsonl \
+  --size 60 --seed 1 --labeller <name>
+```
+
+The run file must have `kind: answer`. The command reads the Golden Set from
+the run header's path and checks its SHA-256 against the header, failing with
+both hashes when they differ; that is how it gets each sampled question's text
+and expected answer.
+
+For each sampled question it prints the progress (`12/60`), the question, the
+expected answer, the answer, and each cited source as `[marker]` followed by
+the Chunk's `context_header` and `content`. The Chunk is read with
+`GET /chunks/{id}` as the configured Principal, from `TRELIS_BASE_URL` and
+`TRELIS_API_KEY` (or `--base-url`). A Chunk that answers 404 is shown as
+`not readable` and does not stop the run. The command never shows a Grade's
+score, status or rationale, so the person labels blind.
+
+Each judge-based Grader whose Grade on that question is `ok` gets a one-line
+question, and the person answers `y` (pass), `n` (fail), `s` (skip this
+label) or `q` (save and quit); any other answer re-asks. A skipped label is
+absent from the file. `q` does not record the question in progress, so a rerun
+asks it again. The file is rewritten atomically (a temporary file, then a
+rename) after every completed question, and a rerun with the same
+`--labels-out` continues at the first unlabelled question. A rerun whose run
+file SHA-256, `--size` or `--seed` differs from the file header fails before
+asking anything.
+
+### The label file
+
+A label file is JSONL with `schema_version: 1` on its header line:
+
+```json
+{"schema_version": 1, "type": "labels", "run": {"path": "eval/runs/20260101T000000Z/dense.jsonl", "sha256": "<results file sha256>", "run_id": "20260101T000000Z", "config": "dense", "judge_model": "judge-model"}, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "<Golden Set sha256>"}, "sample": {"size": 60, "seed": 1}, "graders": ["correctness", "faithfulness", "citation_precision"], "labeller": "alice", "created_at": "2026-01-01T00:00:00+00:00"}
+```
+
+Then one line per labelled question, in the order they were labelled:
+
+```json
+{"type": "label", "id": "mhr-0000", "labels": {"correctness": true, "faithfulness": false}, "labelled_at": "2026-01-01T00:01:00+00:00"}
+```
+
+`graders` is the run's judge-based Graders in registry order, and a label
+mapping may name only those Graders. A label line holds question ids and
+booleans only: never question text, answer text, Chunk content, a Grade or its
+rationale. Label files are committed under `eval/labels/`; see
+[eval/labels/README.md](../labels/README.md).
+
+### Binarization, skipped labels and exclusions
+
+A Grade is a pass when its score is exactly `1.0` and a fail otherwise. The
+person's label is a pass or a fail the same way. A pair is compared only when
+the person's label exists and the run's Grade for that Grader is `ok`.
+
+For each Grader, every question in the label file (an entry, whether or not
+that Grader's label is present) falls into one of three counts:
+
+- compared (`Labelled (n)`): the Grade is `ok` and the label exists;
+- `Skipped`: the Grade is `ok` and the person skipped that Grader's label
+  with `s`;
+- `Excluded`: the Grade is `grader_error`, `not_applicable` or missing, or the
+  question is not in the run.
+
+So `n + Skipped + Excluded` is the number of questions in the label file for
+every Grader. The person is only asked about an `ok` Grade, so an exclusion
+normally means the results file changed after the labels were made, which the
+header's SHA-256 check catches, or that a label file was edited or a Grader
+added.
+
+### Agreement and Cohen's kappa
+
+For one Grader, let `n` be the compared pairs, `p_h` the share of pairs the
+person passed, `p_j` the share the judge passed, and
+`po` the share of pairs that match. Agreement is `po`.
+
+```
+pe    = p_h * p_j + (1 - p_h) * (1 - p_j)
+kappa = (po - pe) / (1 - pe)
+```
+
+`kappa` is `1` for perfect agreement above chance, `0` for agreement at
+chance, and negative for worse than chance. When `pe == 1` — both raters gave
+every compared answer the same label — kappa is `0/0` and undefined, so the
+table shows `—` and a note; agreement is still shown.
+
+### Confidence intervals
+
+Agreement and kappa get a percentile-bootstrap 95% confidence interval by
+resampling the compared pairs with replacement, using the report's `--seed`
+(default 1) and `--resamples` (default 10,000). Each interval draws from its
+own RNG keyed by the seed, the label file's SHA-256, the Grader and the
+statistic, so adding or reordering label files and Graders cannot move
+another interval.
+
+A resample whose kappa is undefined (`pe == 1`) is dropped, and the interval's
+bounds are taken over the resamples that remain; a kappa with no defined
+resample shows the point estimate alone. A point kappa that is undefined is
+`—`. The interval describes the labelled sample, not a new sample of answers.
+
+### In the report
+
+`trelis-eval report RESULTS... --labels FILE` accepts `--labels` more than once
+and adds a **Judge calibration** section after the Failure Attribution
+section, with one table per label file. The table is headed by the label
+file's run id, config and judge model, and its columns are `Grader`,
+`Labelled (n)`, `Agreement`, `Cohen's kappa`, `Skipped` and `Excluded`; the two
+estimates each show `point [low, high]`, or `—` when there is no comparable
+pair.
+
+The label file's `run.sha256` must equal the SHA-256 of a results file in the
+report whose `run_id` and config name match the header, and that results file
+must be an answer run. A label file without such a results file is an error
+that names the run, config and expected digest. Without `--labels` the report
+is byte-identical to the report of the same files before this section existed.

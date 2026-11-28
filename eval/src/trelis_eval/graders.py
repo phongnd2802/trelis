@@ -116,11 +116,12 @@ class Grader(Protocol):
 
 @dataclass(frozen=True)
 class GraderSpec:
-    """How the registry builds one Grader, and the label the report shows."""
+    """How the registry builds one Grader, and the labels a person reads."""
 
     label: str
     factory: Callable[[Judge | None], Grader]
     requires_judge: bool
+    label_question: str | None = None
 
 
 class CorrectnessGrader:
@@ -255,10 +256,28 @@ def default_grader_names() -> tuple[str, ...]:
     return tuple(_REGISTRY)
 
 
+def judge_grader_names() -> tuple[str, ...]:
+    """Return every registered Grader that calls a judge model, in registry order."""
+    return tuple(name for name, spec in _REGISTRY.items() if spec.requires_judge)
+
+
 def grader_label(name: str) -> str:
     """Return the report label for a Grader, or its name when it is unknown."""
     spec = _REGISTRY.get(name)
     return spec.label if spec is not None else name
+
+
+def grader_label_question(name: str) -> str:
+    """Return the one-line question a person answers when labelling a Grader."""
+    spec = _REGISTRY.get(name)
+    if spec is not None and spec.label_question is not None:
+        return spec.label_question
+    return f"Does the {grader_label(name)} check pass?"
+
+
+def grade_is_ok(grade: Grade | None) -> bool:
+    """Say whether a Grade is present and scored."""
+    return grade is not None and grade.status is GradeStatus.OK
 
 
 def build_graders(names: Sequence[str], judge: Judge | None) -> tuple[Grader, ...]:
@@ -446,15 +465,18 @@ _REGISTRY: dict[str, GraderSpec] = {
         label="Correctness",
         factory=CorrectnessGrader,
         requires_judge=True,
+        label_question="Does the answer say the same as the expected answer?",
     ),
     FAITHFULNESS: GraderSpec(
         label="Faithfulness",
         factory=FaithfulnessGrader,
         requires_judge=True,
+        label_question="Is every factual claim supported by the cited sources?",
     ),
     CITATION_PRECISION: GraderSpec(
         label="Citation precision",
         factory=CitationPrecisionGrader,
         requires_judge=True,
+        label_question="Does every cited source support what it is cited for?",
     ),
 }

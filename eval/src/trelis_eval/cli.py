@@ -25,6 +25,7 @@ from .ablation_run import (
     ModelMode,
     QuestionStatus,
     RetrievalConfig,
+    RunKind,
     default_run_id,
     file_sha256,
     load_ablation_run,
@@ -35,11 +36,21 @@ from .ablation_run import (
     step_latencies,
     write_ablation_run,
 )
+from .calibration import (
+    DEFAULT_SAMPLE_SEED,
+    DEFAULT_SAMPLE_SIZE,
+    LabelSample,
+    check_resume,
+    load_label_file,
+    new_label_file,
+    sample_questions,
+)
 from .client import TrelisClient, TrelisError
 from .golden import GoldenQuestion, GoldenSetError, load_golden_set, write_golden_set
 from .graders import build_graders, default_grader_names, graders_need_judge
 from .ingest import IngestRecord, IngestStatus, ingest, write_manifest
 from .judge import Judge, JudgeClient
+from .labelling import label_questions
 from .model_proxy import (
     FixtureError,
     FixtureStore,
@@ -221,12 +232,56 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     answer_run.set_defaults(handler=_run_answer)
 
+    calibrate = commands.add_parser(
+        "calibrate",
+        help="measure judge-based Graders against human labels",
+    )
+    calibrate_commands = calibrate.add_subparsers(dest="calibrate_command", required=True)
+    label_command = calibrate_commands.add_parser(
+        "label",
+        help="label a seeded, stratified sample of an answer Ablation Run",
+        epilog=(
+            "For each sampled answer the command shows the question, the expected "
+            "answer, the answer and its cited sources, but never a Grade or its "
+            "rationale. Answer y (pass), n (fail), s (skip this label) or q (save and "
+            "quit). The label file is rewritten atomically after every question, so "
+            "the same command resumes at the first unlabelled question."
+        ),
+    )
+    label_command.add_argument(
+        "--run", type=Path, required=True, help="answer Ablation Run results file"
+    )
+    label_command.add_argument(
+        "--labels-out", type=Path, required=True, help="label file to write or resume"
+    )
+    label_command.add_argument(
+        "--size",
+        type=_positive_int,
+        default=DEFAULT_SAMPLE_SIZE,
+        help=f"sampled questions (default: {DEFAULT_SAMPLE_SIZE})",
+    )
+    label_command.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SAMPLE_SEED,
+        help=f"sampling seed (default: {DEFAULT_SAMPLE_SEED})",
+    )
+    label_command.add_argument(
+        "--labeller", default="", help="free text recorded in the label file header"
+    )
+    label_command.add_argument(
+        "--base-url",
+        default=None,
+        help="Trelis base URL for reading cited Chunks (default: $TRELIS_BASE_URL)",
+    )
+    label_command.set_defaults(handler=_run_calibrate_label)
+
     report_command = commands.add_parser(
         "report",
         help="build the Ablation Matrix report from Ablation Run results files",
         epilog=(
-            "Reads results files only: no HTTP request and no API key. The same "
-            "files and seed write byte-identical ablation-matrix.md and "
+            "Reads results and label files only: no HTTP request and no API key. "
+            "The same files and seed write byte-identical ablation-matrix.md and "
             "ablation-matrix.html."
         ),
     )
@@ -251,6 +306,14 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="price table TOML (default: eval/prices.toml when it exists)",
+    )
+    report_command.add_argument(
+        "--labels",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="label file to add a Judge calibration table for (repeatable)",
     )
     report_command.add_argument(
         "--out-dir",
@@ -526,6 +589,59 @@ def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None)
     )
 
 
+def _run_calibrate_label(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Sample an answer run, label its answers interactively and save as it goes."""
+    run_file = load_ablation_run(args.run)
+    if run_file.run.kind is not RunKind.ANSWER:
+        raise CliError(
+            f"{args.run}: label files need an answer Ablation Run, got a "
+            f"{run_file.run.kind.value} run"
+        )
+    golden_path = Path(run_file.golden_set.path)
+    golden_sha256 = file_sha256(golden_path)
+    if golden_sha256 != run_file.golden_set.sha256:
+        raise CliError(
+            f"{golden_path}: sha256 {golden_sha256} does not match the Golden Set "
+            f"sha256 {run_file.golden_set.sha256} recorded in {args.run}"
+        )
+    golden_by_id = {question.id: question for question in load_golden_set(golden_path)}
+
+    requested = LabelSample(args.size, args.seed)
+    if args.labels_out.exists():
+        label_file = load_label_file(args.labels_out)
+        check_resume(label_file, run_file, requested)
+    else:
+        label_file = new_label_file(run_file, args.run, requested, args.labeller)
+
+    if not label_file.graders:
+        raise CliError(
+            f"{args.run}: no judge-based Grader is present in this answer run; "
+            "there is nothing to label"
+        )
+    sampled = sample_questions(run_file.run, label_file.sample)
+    if not sampled:
+        raise CliError(
+            f"{args.run}: no scored question has an ok judge-based Grade; there is nothing to label"
+        )
+    missing = sorted({question.id for question in sampled if question.id not in golden_by_id})
+    if missing:
+        raise CliError(f"{golden_path}: missing Golden question(s): " + ", ".join(missing))
+
+    base_url, api_key = _connection(args.base_url)
+    with TrelisClient(base_url, api_key, transport=transport) as client:
+        final = label_questions(
+            run_file,
+            golden_by_id,
+            label_file,
+            sampled,
+            args.labels_out,
+            client.get_chunk,
+        )
+    labelled = sum(1 for question in sampled if question.id in final.labels)
+    print(f"{labelled}/{len(sampled)} sampled questions labelled -> {args.labels_out}")
+    return 0
+
+
 def _execute_run(
     args: argparse.Namespace,
     transport: httpx.BaseTransport | None,
@@ -658,6 +774,7 @@ def _run_report(args: argparse.Namespace, transport: httpx.BaseTransport | None)
         seed=args.seed,
         resamples=args.resamples,
         prices=_prices(args.prices),
+        labels=[load_label_file(path) for path in args.labels],
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path = args.out_dir / "ablation-matrix.md"

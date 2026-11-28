@@ -8,6 +8,7 @@ import pytest
 from trelis_eval.client import (
     AnswerDebug,
     AnswerResult,
+    Chunk,
     Citation,
     Document,
     ParentExpansion,
@@ -142,6 +143,67 @@ def test_get_document_reads_parse_state():
 
     assert fetched.parse_status == "failed"
     assert fetched.parse_error == "parse: unsupported file"
+
+
+def test_get_chunk_reads_its_source_text():
+    def handler(request):
+        assert request.method == "GET"
+        assert str(request.url) == f"{BASE_URL}/chunks/chunk-1"
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "id": "chunk-1",
+                    "document_id": "doc-1",
+                    "seq": 2,
+                    "content": "The Alpha Mission launched in 2024.",
+                    "context_header": "# Alpha Mission Launches",
+                    "start_offset": 0,
+                    "end_offset": 38,
+                    "created_at": "2026-01-01T00:00:00Z",
+                },
+            },
+        )
+
+    chunk = make_client(handler).get_chunk("chunk-1")
+
+    assert chunk == Chunk(
+        id="chunk-1",
+        document_id="doc-1",
+        seq=2,
+        content="The Alpha Mission launched in 2024.",
+        context_header="# Alpha Mission Launches",
+    )
+
+
+def test_get_chunk_rejects_a_malformed_chunk():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"id": "chunk-1", "document_id": "doc-1"}},
+        )
+
+    with pytest.raises(TrelisError, match="malformed Chunk"):
+        make_client(handler).get_chunk("chunk-1")
+
+
+def test_get_chunk_404_is_a_trelis_error():
+    def handler(request):
+        return httpx.Response(
+            404,
+            json={
+                "success": False,
+                "error": {"code": 1004, "message": "No readable Chunk", "details": None},
+            },
+        )
+
+    with pytest.raises(TrelisError) as caught:
+        make_client(handler).get_chunk("missing")
+
+    assert caught.value.status == 404
+    assert caught.value.code == 1004
+    assert "No readable Chunk" in caught.value.message
 
 
 def test_application_error_envelope_becomes_trelis_error():
