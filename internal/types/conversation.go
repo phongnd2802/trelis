@@ -6,6 +6,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// ConversationHistoryMaxTurnsDefault is how many recent turns of a
+// Conversation a follow-up loads when conversation.history_max_turns leaves
+// it out.
+const ConversationHistoryMaxTurnsDefault = 50
+
+// ConversationHistoryBudgetDefault is the most runes the Conversation History
+// turns kept verbatim may total, newest first and with the latest always
+// kept, and, separately, the most runes of the summary that replaces the
+// older turns, when conversation.history_budget leaves it out. The rewrite
+// prompt can therefore carry up to about twice the budget.
+const ConversationHistoryBudgetDefault = 6000
+
 // Conversation is a sequence of question and answer turns one Principal owns.
 // A follow-up question carries its Conversation History into retrieval, so a
 // reference such as "and what about 2024?" can be rewritten into a standalone

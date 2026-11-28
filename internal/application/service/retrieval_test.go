@@ -1853,6 +1853,219 @@ func TestRetrieveKeepsAProviderRejectionOfARewrite(t *testing.T) {
 	}
 }
 
+// compactionHistory is three earlier turns whose long answers put the history
+// over the 1000-rune budget compaction tests use, leaving the latest turn
+// kept and the older two to compact.
+func compactionHistory() []types.ConversationTurn {
+	return []types.ConversationTurn{
+		{Seq: 1, Question: "first question", Answer: strings.Repeat("a", 600)},
+		{Seq: 2, Question: "second question", Answer: strings.Repeat("b", 600)},
+		{Seq: 3, Question: "third question", Answer: strings.Repeat("c", 600)},
+	}
+}
+
+func TestRetrieveCompactsOlderTurnsWhenTheHistoryExceedsTheBudget(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+
+	docs := &fakeReadableDocuments{readable: []uuid.UUID{docID}}
+	chunks := &fakeChunkSearch{bm25Matches: []*types.ChunkMatch{
+		{Chunk: &types.Chunk{ID: chunkID, DocumentID: docID, Seq: 0, Content: "Thuế TNCN năm 2024 giảm."}, Score: 2},
+	}}
+	summaryUsage := types.TokenUsage{PromptTokens: 30, CompletionTokens: 9, TotalTokens: 39}
+	rewriteUsage := types.TokenUsage{PromptTokens: 21, CompletionTokens: 5, TotalTokens: 26}
+	chat := &fakeGenerator{
+		model: "test-chat",
+		replies: []*types.ChatResponse{
+			{Content: "  the summary  ", Usage: summaryUsage},
+			{Content: "rewritten query", Usage: rewriteUsage},
+		},
+	}
+	retrieval := NewRetrievalService(docs, chunks, nil, nil, chat, WithHistoryBudget(1000))
+
+	got, err := retrieval.Retrieve(callerContext(principalID), rewriteRequest("và năm 2024 thì sao?", compactionHistory()))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	if chat.calls != 2 {
+		t.Fatalf("chat called %d times, want the compaction then the rewrite", chat.calls)
+	}
+	compactionPrompt := chat.allTurns[0][1].Content
+	if !strings.Contains(compactionPrompt, "Q: first question") ||
+		!strings.Contains(compactionPrompt, "Q: second question") {
+		t.Errorf("compaction prompt %q does not carry the older turns", compactionPrompt)
+	}
+	if strings.Contains(compactionPrompt, "Q: third question") {
+		t.Errorf("compaction prompt %q carries the latest turn, want only the older ones", compactionPrompt)
+	}
+	rewritePrompt := chat.allTurns[1][1].Content
+	if !strings.HasPrefix(rewritePrompt, "Earlier conversation (summary): the summary\n\n") {
+		t.Errorf("rewrite prompt %q does not start with the trimmed summary", rewritePrompt)
+	}
+	if strings.Contains(rewritePrompt, "Q: first question") ||
+		!strings.Contains(rewritePrompt, "Q: third question") {
+		t.Errorf("rewrite prompt %q does not carry only the kept turn", rewritePrompt)
+	}
+
+	if chat.allTurns[0][0].Content != compactSystemPrompt {
+		t.Errorf("compaction system prompt = %q, want the compaction prompt", chat.allTurns[0][0].Content)
+	}
+	if chunks.bm25Query != "rewritten query" {
+		t.Errorf("bm25 searched %q, want the rewritten query", chunks.bm25Query)
+	}
+
+	if len(got.Trace) != 3 {
+		t.Fatalf("trace = %+v, want compact_history, rewrite_query and the search", got.Trace)
+	}
+	compact := got.Trace[0]
+	if compact.Step != types.TraceStepCompactHistory ||
+		compact.Technique != types.RetrievalTechniqueQueryRewrite ||
+		compact.Model != "test-chat" || compact.Summary != "the summary" ||
+		compact.CompactedTurns == nil || *compact.CompactedTurns != 2 ||
+		compact.Usage == nil || *compact.Usage != summaryUsage || compact.DurationMS < 0 {
+		t.Errorf("trace[0] = %+v, want the compact_history step with the summary, two turns and the call's usage", compact)
+	}
+	if compact.RewrittenQuery != "" || compact.Candidates != nil {
+		t.Errorf("compact_history step = %+v, want only its own fields", compact)
+	}
+	rewrite := got.Trace[1]
+	if rewrite.Step != types.TraceStepRewriteQuery ||
+		rewrite.Technique != types.RetrievalTechniqueQueryRewrite ||
+		rewrite.RewrittenQuery != "rewritten query" ||
+		rewrite.Usage == nil || *rewrite.Usage != rewriteUsage {
+		t.Errorf("trace[1] = %+v, want the rewrite_query step after the compaction", rewrite)
+	}
+	if got.Trace[2].Step != types.TraceStepSearch || got.Trace[2].Technique != types.RetrievalTechniqueBM25 {
+		t.Errorf("trace[2] = %+v, want the bm25 search step", got.Trace[2])
+	}
+	if want := addUsage(summaryUsage, rewriteUsage); got.ChatUsage != want {
+		t.Errorf("chat usage = %+v, want the compaction and rewrite summed to %+v", got.ChatUsage, want)
+	}
+}
+
+func TestRetrieveWithoutAUsableSummaryKeepsOnlyTheKeptTurns(t *testing.T) {
+	chat := &fakeGenerator{
+		model: "test-chat",
+		replies: []*types.ChatResponse{
+			{Content: "   "},
+			{Content: "rewritten"},
+		},
+	}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, chat,
+		WithHistoryBudget(1000))
+
+	got, err := retrieval.Retrieve(callerContext(uuid.New()), rewriteRequest("follow-up", compactionHistory()))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	step := got.Trace[0]
+	if step.Step != types.TraceStepCompactHistory || step.Summary != "" ||
+		step.CompactedTurns == nil || *step.CompactedTurns != 2 {
+		t.Errorf("trace[0] = %+v, want compact_history with two compacted turns and no summary", step)
+	}
+	rewritePrompt := chat.allTurns[1][1].Content
+	if strings.Contains(rewritePrompt, "Earlier conversation (summary)") {
+		t.Errorf("rewrite prompt %q carries a summary after a blank reply", rewritePrompt)
+	}
+	if !strings.HasPrefix(rewritePrompt, "Q: third question") {
+		t.Errorf("rewrite prompt %q does not start with the kept turn", rewritePrompt)
+	}
+}
+
+func TestRetrieveCutsAnOverlongSummaryToTheHistoryBudget(t *testing.T) {
+	const budget = 1000
+	chat := &fakeGenerator{
+		model: "test-chat",
+		replies: []*types.ChatResponse{
+			{Content: strings.Repeat("x", budget+300)},
+			{Content: "rewritten"},
+		},
+	}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, chat,
+		WithHistoryBudget(budget))
+
+	got, err := retrieval.Retrieve(callerContext(uuid.New()), rewriteRequest("follow-up", compactionHistory()))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	step := got.Trace[0]
+	if want := strings.Repeat("x", budget); step.Summary != want {
+		t.Errorf("summary = %q, want the reply cut to %d runes", step.Summary, budget)
+	}
+	if !strings.Contains(chat.allTurns[1][1].Content, "Earlier conversation (summary): "+strings.Repeat("x", budget)+"\n\n") {
+		t.Errorf("rewrite prompt does not carry the summary cut to %d runes", budget)
+	}
+}
+
+func TestRetrieveWithinTheHistoryBudgetSkipsCompaction(t *testing.T) {
+	chat := &fakeGenerator{model: "test-chat", reply: &types.ChatResponse{Content: "rewritten"}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, chat)
+
+	got, err := retrieval.Retrieve(callerContext(uuid.New()), rewriteRequest("follow-up", oneRewriteHistory()))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	if chat.calls != 1 {
+		t.Fatalf("chat called %d times, want only the rewrite within the budget", chat.calls)
+	}
+	if len(got.Trace) != 2 || got.Trace[0].Step != types.TraceStepRewriteQuery {
+		t.Errorf("trace = %+v, want the rewrite_query step without a compaction", got.Trace)
+	}
+	if strings.Contains(chat.gotTurns[1].Content, "Earlier conversation (summary)") {
+		t.Errorf("rewrite prompt %q carries a summary when no compaction ran", chat.gotTurns[1].Content)
+	}
+}
+
+func TestRetrieveWithoutQueryRewriteDoesNotCompactTheHistory(t *testing.T) {
+	chat := &fakeGenerator{model: "test-chat", reply: &types.ChatResponse{Content: "must not be used"}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, chat,
+		WithHistoryBudget(1000))
+
+	req := rewriteRequest("follow-up", compactionHistory())
+	req.RetrievalConfig.Techniques = []types.RetrievalTechnique{types.RetrievalTechniqueBM25}
+	got, err := retrieval.Retrieve(callerContext(uuid.New()), req)
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	if chat.calls != 0 {
+		t.Errorf("chat called %d times without query_rewrite, want none", chat.calls)
+	}
+	if len(got.Trace) != 1 || got.Trace[0].Step != types.TraceStepSearch {
+		t.Errorf("trace = %+v, want only the search step", got.Trace)
+	}
+}
+
+func TestRetrieveKeepsAProviderRejectionOfACompaction(t *testing.T) {
+	cause := errors.New("the provider said secret")
+	chat := &fakeGenerator{err: apperrors.NewModelProviderError("chat", http.StatusTooManyRequests, cause)}
+	docs := &fakeReadableDocuments{err: errors.New("must not be reached")}
+	retrieval := NewRetrievalService(docs, &fakeChunkSearch{}, nil, nil, chat, WithHistoryBudget(1000))
+
+	_, err := retrieval.Retrieve(callerContext(uuid.New()), rewriteRequest("follow-up", compactionHistory()))
+	appErr, ok := apperrors.IsAppError(err)
+	if !ok || appErr.Code != apperrors.ErrModelProvider || appErr.HTTPCode != http.StatusBadGateway {
+		t.Fatalf("Retrieve = %v, want the provider-rejection 502", err)
+	}
+	if !strings.Contains(appErr.Message, "chat") {
+		t.Errorf("message = %q, want it to name the chat role", appErr.Message)
+	}
+	if strings.Contains(appErr.Message, "secret") {
+		t.Errorf("message = %q, want the provider's body left out", appErr.Message)
+	}
+	if !strings.Contains(err.Error(), "compact history") {
+		t.Errorf("error = %v, want it to name the failed compaction", err)
+	}
+	if docs.calls != 0 {
+		t.Errorf("readable Documents asked %d times after a failed compaction, want none", docs.calls)
+	}
+}
+
 func TestParseSubQuestionsKeepsTheUsableEntries(t *testing.T) {
 	long := strings.Repeat("a", types.RetrievalQueryMaxRunes+1)
 	for name, tc := range map[string]struct {

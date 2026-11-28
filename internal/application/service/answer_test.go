@@ -589,9 +589,9 @@ func TestAForeignConversationIsNotFoundBeforeRetrieving(t *testing.T) {
 	}
 }
 
-func TestTheAnswerLoadsTheLastFiveTurnsAsHistory(t *testing.T) {
+func TestTheAnswerLoadsTheConfiguredNumberOfTurnsAsHistory(t *testing.T) {
 	conversationID := uuid.New()
-	turns := make([]types.ConversationTurn, 5)
+	turns := make([]types.ConversationTurn, 3)
 	for i := range turns {
 		turns[i] = types.ConversationTurn{
 			Seq:            int64(i + 1),
@@ -602,14 +602,14 @@ func TestTheAnswerLoadsTheLastFiveTurnsAsHistory(t *testing.T) {
 	}
 	conversations := &fakeConversations{owned: true, turns: turns}
 	retrieval := &stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}}
-	svc := NewAnswerService(retrieval, &fakeGenerator{reply: &types.ChatResponse{Content: "Answer [1]."}}, conversations, &fakeReadableDocuments{})
+	svc := NewAnswerService(retrieval, &fakeGenerator{reply: &types.ChatResponse{Content: "Answer [1]."}}, conversations, &fakeReadableDocuments{}, WithHistoryMaxTurns(3))
 
 	if _, err := svc.Answer(callerContext(uuid.New()), conversationAnswerRequest("follow-up", conversationID, false)); err != nil {
 		t.Fatalf("Answer: %v", err)
 	}
-	if conversations.listCalls != 1 || conversations.gotLimit != conversationHistoryTurns {
-		t.Errorf("ListRecentConversationTurns calls/limit = %d/%d, want one for %d",
-			conversations.listCalls, conversations.gotLimit, conversationHistoryTurns)
+	if conversations.listCalls != 1 || conversations.gotLimit != 3 {
+		t.Errorf("ListRecentConversationTurns calls/limit = %d/%d, want one for 3",
+			conversations.listCalls, conversations.gotLimit)
 	}
 	got := retrieval.got.History
 	if len(got) != len(turns) {
@@ -619,6 +619,19 @@ func TestTheAnswerLoadsTheLastFiveTurnsAsHistory(t *testing.T) {
 		if turn.Seq != turns[i].Seq || turn.Question != turns[i].Question || turn.Answer != turns[i].Answer {
 			t.Errorf("history turn %d = %+v, want %+v", i, turn, turns[i])
 		}
+	}
+}
+
+func TestTheAnswerLoadsFiftyTurnsByDefault(t *testing.T) {
+	conversations := &fakeConversations{owned: true}
+	retrieval := &stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}}
+	svc := NewAnswerService(retrieval, &fakeGenerator{reply: &types.ChatResponse{Content: "Answer [1]."}}, conversations, &fakeReadableDocuments{})
+
+	if _, err := svc.Answer(callerContext(uuid.New()), conversationAnswerRequest("follow-up", uuid.New(), false)); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if conversations.gotLimit != 50 {
+		t.Errorf("ListRecentConversationTurns limit = %d, want the 50-turn default", conversations.gotLimit)
 	}
 }
 
@@ -848,6 +861,63 @@ func TestDebugUsageIncludesTheHyDECHatCall(t *testing.T) {
 	}
 	if !sawHypothetical {
 		t.Errorf("debug trace = %+v, want the generate_hypothetical step", got.Debug.Trace)
+	}
+}
+
+func TestDebugUsageIncludesTheCompactionChatCall(t *testing.T) {
+	summaryUsage := types.TokenUsage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}
+	rewriteUsage := types.TokenUsage{PromptTokens: 4, CompletionTokens: 3, TotalTokens: 7}
+	generateUsage := types.TokenUsage{PromptTokens: 6, CompletionTokens: 4, TotalTokens: 10}
+	conversationID := uuid.New()
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	chunks := &fakeChunkSearch{bm25Matches: []*types.ChunkMatch{
+		{Chunk: &types.Chunk{ID: chunkID, DocumentID: docID, Seq: 0, Content: "Thuế TNCN năm 2024 giảm."}, Score: 2},
+	}}
+	chat := &fakeGenerator{
+		model: "test-chat",
+		replies: []*types.ChatResponse{
+			{Content: "the summary", Usage: summaryUsage},
+			{Content: "standalone", Usage: rewriteUsage},
+		},
+	}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}}, chunks,
+		nil, nil, chat, WithHistoryBudget(1000))
+	conversations := &fakeConversations{owned: true, turns: compactionHistory()}
+	generate := &fakeGenerator{reply: &types.ChatResponse{Content: "Answer [1].", Usage: generateUsage}}
+	svc := NewAnswerService(retrieval, generate, conversations, &fakeReadableDocuments{})
+
+	req := conversationAnswerRequest("và năm 2024 thì sao?", conversationID, true)
+	req.RetrievalConfig.Techniques = []types.RetrievalTechnique{
+		types.RetrievalTechniqueBM25, types.RetrievalTechniqueQueryRewrite,
+	}
+	got, err := svc.Answer(callerContext(uuid.New()), req)
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Debug == nil {
+		t.Fatal("debug = nil, want the summed usage")
+	}
+	want := types.TokenUsage{PromptTokens: 15, CompletionTokens: 9, TotalTokens: 24}
+	if got.Debug.Usage != want {
+		t.Errorf("debug usage = %+v, want the compaction, rewrite and generate calls summed to %+v",
+			got.Debug.Usage, want)
+	}
+	if len(got.Debug.Trace) != 4 {
+		t.Fatalf("debug trace = %+v, want compact_history, rewrite_query, search and generate", got.Debug.Trace)
+	}
+	compact := got.Debug.Trace[0]
+	if compact.Step != types.TraceStepCompactHistory || compact.Summary != "the summary" ||
+		compact.CompactedTurns == nil || *compact.CompactedTurns != 2 ||
+		compact.Usage == nil || *compact.Usage != summaryUsage {
+		t.Errorf("trace[0] = %+v, want the compact_history step with its summary, turn count and usage", compact)
+	}
+	if got.Debug.Trace[1].Step != types.TraceStepRewriteQuery ||
+		got.Debug.Trace[1].RewrittenQuery != "standalone" {
+		t.Errorf("trace[1] = %+v, want the rewrite_query step", got.Debug.Trace[1])
+	}
+	if got.Debug.Trace[3].Step != types.TraceStepGenerate {
+		t.Errorf("trace[3] = %+v, want the generate step", got.Debug.Trace[3])
 	}
 }
 

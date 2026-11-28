@@ -84,6 +84,9 @@ type answerService struct {
 	// streams buffers the events of answers being generated or retained for
 	// resume (ADR-0010).
 	streams *answerStreamHub
+	// historyMaxTurns is how many recent turns of a Conversation a follow-up
+	// loads before withheld ones are dropped.
+	historyMaxTurns int
 	// generationTimeout bounds one streamed answer's generation.
 	generationTimeout time.Duration
 	// generations tracks the streamed answers still draining, so Close can
@@ -91,25 +94,37 @@ type answerService struct {
 	generations sync.WaitGroup
 }
 
-// conversationHistoryTurns is how many earlier turns of a Conversation a
-// follow-up question carries into retrieval.
-const conversationHistoryTurns = 5
+// AnswerServiceOption configures an answer service.
+type AnswerServiceOption func(*answerService)
+
+// WithHistoryMaxTurns sets how many recent turns of a Conversation a
+// follow-up loads.
+func WithHistoryMaxTurns(turns int) AnswerServiceOption {
+	return func(s *answerService) { s.historyMaxTurns = turns }
+}
 
 // NewAnswerService returns the Pipeline Answer use case. generator may be nil
 // when no chat model is configured; an answer then fails with a
 // service-unavailable error before any retrieval. conversations and documents
-// may be nil only when no request carries a conversation_id.
+// may be nil only when no request carries a conversation_id. opts set how many
+// turns of a Conversation a follow-up loads.
 func NewAnswerService(retrieval interfaces.RetrievalService, generator interfaces.Generator,
 	conversations interfaces.ConversationRepository, documents interfaces.DocumentRepository,
+	opts ...AnswerServiceOption,
 ) interfaces.AnswerService {
-	return &answerService{
+	s := &answerService{
 		retrieval:         retrieval,
 		generator:         generator,
 		conversations:     conversations,
 		documents:         documents,
 		streams:           newAnswerStreamHub(answerStreamRetention, answerStreamMaxEvents),
+		historyMaxTurns:   types.ConversationHistoryMaxTurnsDefault,
 		generationTimeout: answerGenerationTimeout,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // prepare runs the steps both answers share before generation: identify the
@@ -149,11 +164,10 @@ func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 
 // loadHistory checks that principalID owns req's Conversation and fills
 // req.History with its recent turns whose source Documents are all readable
-// now, oldest first. The last conversationHistoryTurns are loaded first and
-// withheld turns are then dropped, so a follow-up may carry fewer than five
-// when an earlier answer is no longer readable. An unknown or foreign
-// Conversation is the one not-found error the routes answer, so its existence
-// never leaks.
+// now, oldest first. The last historyMaxTurns are loaded first and withheld
+// turns are then dropped, so a follow-up may carry fewer when an earlier
+// answer is no longer readable. An unknown or foreign Conversation is the one
+// not-found error the routes answer, so its existence never leaks.
 func (s *answerService) loadHistory(ctx context.Context, principalID uuid.UUID, req *types.AnswerRequest) error {
 	if _, err := s.conversations.GetConversation(ctx, principalID, *req.ConversationID); err != nil {
 		if errors.Is(err, repository.ErrConversationNotFound) {
@@ -161,7 +175,7 @@ func (s *answerService) loadHistory(ctx context.Context, principalID uuid.UUID, 
 		}
 		return err
 	}
-	turns, err := s.conversations.ListRecentConversationTurns(ctx, *req.ConversationID, conversationHistoryTurns)
+	turns, err := s.conversations.ListRecentConversationTurns(ctx, *req.ConversationID, s.historyMaxTurns)
 	if err != nil {
 		return err
 	}
@@ -230,7 +244,9 @@ func sourceDocumentIDs(results []types.RetrievedChunk) []uuid.UUID {
 // ran, the rewritten query was built from the history answers, so their
 // source Documents are inherited too; without a rewrite the history never
 // reached the turn. Withheld history turns are already absent from history and
-// contribute nothing.
+// contribute nothing. Compacted turns stay in req.History — compaction is
+// computed per request inside retrieval and never rewrites it — so the
+// summary's sources are inherited as well.
 func turnSourceDocumentIDs(retrieved *types.RetrievalResult, history []types.ConversationTurn) []uuid.UUID {
 	ids := sourceDocumentIDs(retrieved.Results)
 	if retrieved.RewrittenQuery == nil {

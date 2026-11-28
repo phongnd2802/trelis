@@ -43,11 +43,26 @@ type retrievalService struct {
 	// the query in place of a hypothetical answer. The stages share the one
 	// role.
 	chat interfaces.Generator
+	// historyBudget bounds two things separately: the runes of Conversation
+	// History turns kept verbatim, newest first and with the latest always
+	// kept, and the runes of the summary that replaces the older turns, so the
+	// rewrite prompt can carry up to about twice the budget.
+	historyBudget int
 	// runners maps every candidate Retrieval Technique this build implements
 	// to the function that runs it. It is built once, so no request has to map
 	// names to implementations again. Rerank has no runner: it reorders the
 	// candidates the others found.
 	runners map[types.RetrievalTechnique]techniqueRunner
+}
+
+// RetrievalServiceOption configures a retrieval service.
+type RetrievalServiceOption func(*retrievalService)
+
+// WithHistoryBudget sets the most runes of Conversation History turns kept
+// verbatim (newest first, the latest always kept) and, separately, the most
+// runes of the summary that replaces the older turns.
+func WithHistoryBudget(budget int) RetrievalServiceOption {
+	return func(s *retrievalService) { s.historyBudget = budget }
 }
 
 // NewRetrievalService returns the retrieval use case. embedder may be nil
@@ -56,12 +71,17 @@ type retrievalService struct {
 // no rerank model is configured; a request naming rerank then answers a
 // service-unavailable error. chat may be nil when no chat model is
 // configured; a request naming query_rewrite, query_decomposition or hyde
-// then answers a service-unavailable error.
+// then answers a service-unavailable error. opts set the Conversation History
+// budget.
 func NewRetrievalService(documents interfaces.DocumentRepository, chunks interfaces.ChunkSearcher,
 	embedder interfaces.Embedder, reranker interfaces.Reranker, chat interfaces.Generator,
+	opts ...RetrievalServiceOption,
 ) interfaces.RetrievalService {
 	s := &retrievalService{documents: documents, chunks: chunks, embedder: embedder, reranker: reranker,
-		chat: chat}
+		chat: chat, historyBudget: types.ConversationHistoryBudgetDefault}
+	for _, opt := range opts {
+		opt(s)
+	}
 	s.runners = map[types.RetrievalTechnique]techniqueRunner{
 		types.RetrievalTechniqueDense: s.runDense,
 		types.RetrievalTechniqueBM25:  s.runBM25,
@@ -131,10 +151,22 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	// A follow-up with history and query_rewrite calls the chat role once,
 	// before any technique runs, and every technique then searches with the
 	// standalone query. Without history there is nothing to resolve, so no
-	// call and no step: the raw question is already standalone.
+	// call and no step: the raw question is already standalone. When the older
+	// turns no longer fit the budget, one earlier chat call compacts them into
+	// a summary, so a long Conversation still rewrites from what it discussed.
 	query := req.Query
 	if rewriteOn && len(req.History) > 0 {
-		rewritten, step, err := s.rewriteQuery(ctx, req.Query, req.History)
+		history, summary := req.History, ""
+		if older, kept := splitHistory(history, s.historyBudget); len(older) > 0 {
+			var step types.TraceStep
+			summary, step, err = s.compactHistory(ctx, older)
+			if err != nil {
+				return nil, err
+			}
+			recordChatStep(result, step)
+			history = kept
+		}
+		rewritten, step, err := s.rewriteQuery(ctx, req.Query, history, summary)
 		if err != nil {
 			return nil, err
 		}
@@ -310,17 +342,18 @@ func (s *retrievalService) chatCall(ctx context.Context, step string, technique 
 }
 
 // rewriteQuery turns the latest question into one standalone query with the
-// chat role, using history oldest first, and returns the query to search with
-// and the trace step that records the call. The reply is trimmed; a blank or
+// chat role, using history oldest first and the summary of any older turns
+// that no longer fit the budget, and returns the query to search with and the
+// trace step that records the call. The reply is trimmed; a blank or
 // over-long reply falls back to the raw question, so a bad rewrite can never
 // send an arbitrary string to a paid search. A provider failure keeps its own
 // error, which the handler maps to 502 for a rejection and 500 otherwise, the
 // same as the other model calls.
 func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
-	history []types.ConversationTurn,
+	history []types.ConversationTurn, summary string,
 ) (string, types.TraceStep, error) {
 	reply, step, err := s.chatCall(ctx, types.TraceStepRewriteQuery,
-		types.RetrievalTechniqueQueryRewrite, rewriteTurns(history, query))
+		types.RetrievalTechniqueQueryRewrite, rewriteTurns(history, query, summary))
 	if err != nil {
 		return "", types.TraceStep{}, fmt.Errorf("rewrite query: %w", err)
 	}
@@ -333,6 +366,52 @@ func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 	}
 	step.RewrittenQuery = rewritten
 	return rewritten, step, nil
+}
+
+// compactHistory folds the older turns that no longer fit the history budget
+// into one summary with the chat role, and returns the summary with the trace
+// step that records the call. The reply is trimmed and the summary is cut to
+// the budget's length; a nil or blank reply leaves no summary, so the rewrite
+// carries only the kept turns. A provider failure keeps its own error, mapped
+// like the other model calls.
+func (s *retrievalService) compactHistory(ctx context.Context,
+	older []types.ConversationTurn,
+) (string, types.TraceStep, error) {
+	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory,
+		types.RetrievalTechniqueQueryRewrite, compactTurns(older))
+	if err != nil {
+		return "", types.TraceStep{}, fmt.Errorf("compact history: %w", err)
+	}
+	summary := ""
+	if reply != nil {
+		summary = cutRunes(reply.Content, s.historyBudget)
+	}
+	compacted := len(older)
+	step.Summary = summary
+	step.CompactedTurns = &compacted
+	return summary, step, nil
+}
+
+// splitHistory splits history into the older turns that no longer fit budget
+// and the turns kept verbatim, both oldest first. A turn costs what the
+// rewrite prompt carries for it: its question and its answer truncated to
+// rewriteAnswerMaxRunes runes. Turns are kept newest first while the running
+// total stays within budget, and the latest turn is always kept, even when it
+// alone exceeds the budget. The summary of the older turns is cut separately,
+// so this budget bounds the kept turns, not the whole rewrite prompt.
+func splitHistory(history []types.ConversationTurn, budget int) (older, kept []types.ConversationTurn) {
+	firstKept := len(history)
+	total := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		turn := history[i]
+		cost := utf8.RuneCountInString(turn.Question) + utf8.RuneCountInString(truncateAnswer(turn.Answer))
+		if i < len(history)-1 && total+cost > budget {
+			break
+		}
+		total += cost
+		firstKept = i
+	}
+	return history[:firstKept], history[firstKept:]
 }
 
 // decomposeQuery splits query into sub-questions with the chat role and
@@ -498,10 +577,7 @@ func (s *retrievalService) generateHypothetical(ctx context.Context,
 	}
 	hypothetical := query
 	if reply != nil {
-		if trimmed := strings.TrimSpace(reply.Content); trimmed != "" {
-			if runes := []rune(trimmed); len(runes) > types.RetrievalQueryMaxRunes {
-				trimmed = string(runes[:types.RetrievalQueryMaxRunes])
-			}
+		if trimmed := cutRunes(reply.Content, types.RetrievalQueryMaxRunes); trimmed != "" {
 			hypothetical = trimmed
 		}
 	}

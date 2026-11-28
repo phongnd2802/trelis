@@ -334,9 +334,11 @@ func run(configPath string, args []string) (err error) {
 		service.NewReconcileService(docRepo, files, starter), cfg.Reconciler.Interval)
 	defer stopReconciler()
 	docs := handler.NewDocumentHandler(documentService, cfg.Storage.MaxFileSize())
-	retrievalService := service.NewRetrievalService(docRepo, repository.NewChunkSearcher(dbStore), embedder, reranker, answerGenerator)
+	retrievalService := service.NewRetrievalService(docRepo, repository.NewChunkSearcher(dbStore), embedder, reranker, answerGenerator,
+		service.WithHistoryBudget(cfg.Conversation.HistoryBudget))
 	retrieval := handler.NewRetrievalHandler(retrievalService)
-	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo)
+	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo,
+		service.WithHistoryMaxTurns(cfg.Conversation.HistoryMaxTurns))
 	answers := handler.NewAnswerHandler(answerService)
 	conversations := handler.NewConversationHandler(service.NewConversationService(conversationRepo, docRepo))
 	chunks := handler.NewChunkHandler(service.NewChunkService(repository.NewChunkReader(dbStore)))

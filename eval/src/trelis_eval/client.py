@@ -207,6 +207,8 @@ class TraceStep:
     query_index: int | None = None
     usage: Usage | None = None
     expanded: tuple[ParentExpansion, ...] | None = None
+    summary: str | None = None
+    compacted_turns: int | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> TraceStep:
@@ -229,6 +231,8 @@ class TraceStep:
             query_index=optional_int_field(value, "query_index"),
             usage=_optional_usage(value, "usage"),
             expanded=_optional_list(value, "expanded", ParentExpansion.from_json),
+            summary=optional_string_field(value, "summary"),
+            compacted_turns=optional_int_field(value, "compacted_turns"),
         )
 
 

@@ -548,6 +548,34 @@ def test_a_trace_step_keeps_the_hypothetical_answer():
     assert step.expanded is None
 
 
+def test_a_trace_step_keeps_the_compaction_summary():
+    step = TraceStep.from_json(
+        {
+            "step": "compact_history",
+            "technique": "query_rewrite",
+            "duration_ms": 15,
+            "model": "chat-model",
+            "summary": "The user asked about the Alpha Mission and 2024.",
+            "compacted_turns": 3,
+            "usage": {"prompt_tokens": 30, "completion_tokens": 9, "total_tokens": 39},
+        }
+    )
+
+    assert step == TraceStep(
+        step="compact_history",
+        technique="query_rewrite",
+        duration_ms=15,
+        model="chat-model",
+        candidates=None,
+        summary="The user asked about the Alpha Mission and 2024.",
+        compacted_turns=3,
+        usage=Usage(prompt_tokens=30, completion_tokens=9, total_tokens=39),
+    )
+    assert step.rewritten_query is None
+    assert step.queries is None
+    assert step.expanded is None
+
+
 def test_a_trace_step_ignores_an_unknown_field():
     step = TraceStep.from_json(
         {"step": "search", "duration_ms": 1, "candidates": 2, "future_field": {"x": 1}}
@@ -561,6 +589,8 @@ def test_a_trace_step_ignores_an_unknown_field():
     [
         {"rewritten_query": 7},
         {"hypothetical": 7},
+        {"summary": 7},
+        {"compacted_turns": "three"},
         {"queries": "nope"},
         {"queries": [{"query": "q", "chunk_ids": "nope"}]},
         {"queries": [{"query": "q", "chunk_ids": [1]}]},

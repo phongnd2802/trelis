@@ -785,3 +785,55 @@ func TestLoadRejectsNonPositiveReconcilerInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestConversationDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Conversation{HistoryMaxTurns: 50, HistoryBudget: 6000}
+	if cfg.Conversation != want {
+		t.Errorf("Conversation = %+v, want %+v", cfg.Conversation, want)
+	}
+}
+
+func TestConversationSettingsAreReadFromEnv(t *testing.T) {
+	t.Setenv("TRELIS_CONVERSATION_HISTORY_MAX_TURNS", "7")
+	t.Setenv("TRELIS_CONVERSATION_HISTORY_BUDGET", "2500")
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Conversation{HistoryMaxTurns: 7, HistoryBudget: 2500}
+	if cfg.Conversation != want {
+		t.Errorf("Conversation = %+v, want the env values %+v", cfg.Conversation, want)
+	}
+}
+
+func TestLoadRejectsInvalidConversationSettings(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantMsg string
+	}{
+		{"zero max turns", map[string]string{"TRELIS_CONVERSATION_HISTORY_MAX_TURNS": "0"}, "conversation.history_max_turns"},
+		{"too many max turns", map[string]string{"TRELIS_CONVERSATION_HISTORY_MAX_TURNS": "201"}, "conversation.history_max_turns"},
+		{"budget below minimum", map[string]string{"TRELIS_CONVERSATION_HISTORY_BUDGET": "999"}, "conversation.history_budget"},
+		{"budget above maximum", map[string]string{"TRELIS_CONVERSATION_HISTORY_BUDGET": "100001"}, "conversation.history_budget"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := Load(writeConfig(t, validYAML))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error %q does not mention %q", err, tc.wantMsg)
+			}
+		})
+	}
+}

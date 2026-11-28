@@ -353,3 +353,109 @@ func TestConversationHistoryRewritesAFollowUpAndStaysPrivate(t *testing.T) {
 		t.Errorf("a follow-up over withheld history made %d chat calls, want none", after-before)
 	}
 }
+
+func TestAConversationOverBudgetCompactsItsHistory(t *testing.T) {
+	tr := startWith(t, "TRELIS_CONVERSATION_HISTORY_BUDGET=1000")
+	alice := tr.principalKey(t, "alice")
+
+	docID := tr.upload(t, alice, "tax.md",
+		"# Thuế\n\nThuế TNCN là thuế thu nhập cá nhân.\n\nThuế TNCN năm 2024 là 10%.\n")
+	if got := tr.waitForIngest(t, alice, docID); got.ParseStatus != "completed" {
+		t.Fatalf("Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+
+	const summary = "Người dùng hỏi về thuế TNCN và mức 10% năm 2024."
+	// Longer than the rewrite's answer cut, so each turn alone exceeds the
+	// 1000-rune budget and the older one has to be compacted.
+	longAnswer := strings.Repeat("Thuế TNCN là thuế thu nhập cá nhân. ", 30)
+	tr.provider.Reply(modeltest.Contains("Summarize"), modeltest.Text(summary))
+	tr.provider.Reply(modeltest.LastContains("Latest question:"), modeltest.Text("Thuế TNCN năm 2024"))
+	tr.provider.Reply(modeltest.Contains("Question: Thuế TNCN năm 2024"),
+		modeltest.Text("Thuế TNCN năm 2024 là 10% [1]."))
+	tr.provider.Reply(modeltest.Contains("Question:"), modeltest.Text(longAnswer))
+
+	conversationID := tr.createConversation(t, alice)
+	plain := map[string]any{"techniques": []string{"bm25"}}
+	tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            "Thuế TNCN là gì?",
+		"retrieval_config": plain,
+	})
+	tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            "và mức thuế thì sao?",
+		"retrieval_config": plain,
+	})
+
+	compacted := tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            "và năm 2024 thì sao?",
+		"retrieval_config": map[string]any{"techniques": []string{"bm25", "query_rewrite"}},
+	})
+	trace := compacted.Data.Debug.Trace
+	if len(trace) != 4 {
+		t.Fatalf("trace = %+v, want compact_history, rewrite_query, the bm25 search and generate", trace)
+	}
+	compact := trace[0]
+	if compact.Step != "compact_history" || compact.Technique != "query_rewrite" ||
+		compact.Model != chatModel || compact.Summary != summary ||
+		compact.CompactedTurns == nil || *compact.CompactedTurns != 1 ||
+		compact.Usage == nil || compact.Usage.TotalTokens <= 0 {
+		t.Errorf("trace[0] = %+v, want the compact_history step with the summary, one turn and its usage", compact)
+	}
+	if trace[1].Step != "rewrite_query" || trace[1].RewrittenQuery != "Thuế TNCN năm 2024" {
+		t.Errorf("trace[1] = %+v, want the rewrite_query step", trace[1])
+	}
+	if trace[2].Step != "search" || trace[2].Technique != "bm25" || trace[3].Step != "generate" {
+		t.Errorf("trace = %+v, want the bm25 search then generate", trace)
+	}
+	if got, want := compacted.Data.Answer, "Thuế TNCN năm 2024 là 10% [1]."; got != want {
+		t.Errorf("answer = %q, want the model's cited answer %q", got, want)
+	}
+	if len(compacted.Data.Debug.Results) == 0 {
+		t.Fatal("debug results = none, want the Chunk the rewritten query retrieved")
+	}
+	expected := compacted.Data.Debug.Results[0]
+	if !strings.Contains(expected.Content, "năm 2024") {
+		t.Fatalf("first result = %+v, want the Chunk holding the 2024 figure", expected)
+	}
+	if len(compacted.Data.Citations) != 1 {
+		t.Fatalf("citations = %+v, want the one cited source", compacted.Data.Citations)
+	}
+	citation := compacted.Data.Citations[0]
+	if citation.Marker != 1 || citation.ChunkID != expected.ChunkID || citation.DocumentID != docID {
+		t.Errorf("citation = %+v, want marker 1 on the first result %s of Document %s",
+			citation, expected.ChunkID, docID)
+	}
+	usage := compacted.Data.Debug.Usage
+	if usage.TotalTokens <= compact.Usage.TotalTokens+trace[1].Usage.TotalTokens {
+		t.Errorf("debug usage = %+v, want the generate call's tokens on top of the compaction %+v and rewrite %+v",
+			usage, *compact.Usage, *trace[1].Usage)
+	}
+
+	// The compaction saw the older turn only; the rewrite saw its summary and
+	// the kept turn only.
+	requests := tr.provider.Requests(modeltest.ChatCompletions)
+	if len(requests) != 5 {
+		t.Fatalf("/chat/completions received %d requests, want two answers, the compaction, the rewrite and the last answer",
+			len(requests))
+	}
+	var compactionPrompt, rewritePrompt string
+	for _, request := range requests {
+		prompt := chatPromptText(t, request.Body)
+		switch {
+		case strings.Contains(prompt, "Summarize"):
+			compactionPrompt = prompt
+		case strings.Contains(prompt, "Latest question:"):
+			rewritePrompt = prompt
+		}
+	}
+	if !strings.Contains(compactionPrompt, "Q: Thuế TNCN là gì?") ||
+		strings.Contains(compactionPrompt, "Q: và mức thuế thì sao?") {
+		t.Errorf("compaction prompt %q does not carry only the older turn", compactionPrompt)
+	}
+	if !strings.Contains(rewritePrompt, "Earlier conversation (summary): "+summary+"\n\n") {
+		t.Errorf("rewrite prompt %q does not carry the summary", rewritePrompt)
+	}
+	if !strings.Contains(rewritePrompt, "Q: và mức thuế thì sao?") ||
+		strings.Contains(rewritePrompt, "Q: Thuế TNCN là gì?") {
+		t.Errorf("rewrite prompt %q does not carry only the kept turn", rewritePrompt)
+	}
+}

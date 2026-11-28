@@ -22,7 +22,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the answer is a fixed sentence in the question's language and no chat call is made. debug adds the retrieved Chunks (exactly as POST /retrieve answers them), the trace with a final generate step, and the token usage of every model call, including a query rewrite, decomposition or hypothetical answer. With conversation_id, the Conversation's last five turns are carried into retrieval and this question and the cleaned answer are recorded as its next turn; naming query_rewrite then rewrites a follow-up into one standalone query before any technique searches, and the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, token {\"text\"} per model delta, citation {\"marker\",\"chunk_id\",\"document_id\"} after the text, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. The chat stream is opened before the SSE response, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or opening the chat stream (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
+                "description": "Retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the answer is a fixed sentence in the question's language and no chat call is made. debug adds the retrieved Chunks (exactly as POST /retrieve answers them), the trace with a final generate step, and the token usage of every model call, including a history compaction, query rewrite, decomposition or hypothetical answer. With conversation_id, the Conversation's last conversation.history_max_turns turns (default 50) are carried into retrieval and this question and the cleaned answer are recorded as its next turn; naming query_rewrite rewrites a follow-up into one standalone query before any technique searches, and when the turns kept verbatim would exceed conversation.history_budget runes (the latest is always kept), it first compacts the older turns into one summary, recorded as a compact_history step before rewrite_query; the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, token {\"text\"} per model delta, citation {\"marker\",\"chunk_id\",\"document_id\"} after the text, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. The chat stream is opened before the SSE response, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or opening the chat stream (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
                 "consumes": [
                     "application/json"
                 ],
@@ -252,7 +252,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Creates a Conversation owned by the caller for a series of follow-up questions. The body is empty or an empty JSON object. Ask a question in it with POST /answer and its conversation_id; the answer carries the last five turns into retrieval and records the new turn.",
+                "description": "Creates a Conversation owned by the caller for a series of follow-up questions. The body is empty or an empty JSON object. Ask a question in it with POST /answer and its conversation_id; the answer carries the last conversation.history_max_turns turns (default 50) into retrieval, compacts the older ones into one summary when the request names query_rewrite and the turns kept verbatim would exceed conversation.history_budget, and records the new turn.",
                 "consumes": [
                     "application/json"
                 ],
@@ -1246,7 +1246,7 @@ const docTemplate = `{
                     }
                 },
                 "usage": {
-                    "description": "Usage is the token accounting of every chat call the answer made,\nretrieval's rewrite, decomposition or hypothetical answer included;\nzeros when none was made.",
+                    "description": "Usage is the token accounting of every chat call the answer made,\nretrieval's history compaction, rewrite, decomposition or hypothetical\nanswer included; zeros when none was made.",
                     "allOf": [
                         {
                             "$ref": "#/definitions/types.TokenUsage"
@@ -1674,6 +1674,10 @@ const docTemplate = `{
                     "description": "Candidate count fields below keep their pointer shape so a step that\nhas no count leaves the field out.\n\nCandidates is how many Chunks the step returned: the search step's own\nmatches, the distinct Chunks a fuse step combined, the pool size sent\nto the reranker, or the results the expand_parents step produced before\nthe cut.",
                     "type": "integer"
                 },
+                "compacted_turns": {
+                    "description": "CompactedTurns is how many older turns the compact_history step folded\ninto the summary.",
+                    "type": "integer"
+                },
                 "duration_ms": {
                     "description": "DurationMS is how long the step took, in milliseconds.",
                     "type": "integer"
@@ -1712,6 +1716,10 @@ const docTemplate = `{
                     "description": "Step names what ran, e.g. TraceStepEmbedQuery.",
                     "type": "string"
                 },
+                "summary": {
+                    "description": "Summary is the summary of the older Conversation History turns the\nrewrite received, on the compact_history step: the model's reply cut to\nthe history budget, or empty when the reply was blank or missing.",
+                    "type": "string"
+                },
                 "technique": {
                     "description": "Technique is the Retrieval Technique the step belongs to, or\nRetrievalTechniqueRRF on the fuse step.",
                     "allOf": [
@@ -1721,7 +1729,7 @@ const docTemplate = `{
                     ]
                 },
                 "usage": {
-                    "description": "Usage is the chat call's token accounting on the rewrite_query,\ndecompose_query or generate_hypothetical step.",
+                    "description": "Usage is the chat call's token accounting on the compact_history,\nrewrite_query, decompose_query or generate_hypothetical step.",
                     "allOf": [
                         {
                             "$ref": "#/definitions/types.TokenUsage"

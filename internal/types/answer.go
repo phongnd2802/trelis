@@ -41,8 +41,8 @@ type AnswerDebug struct {
 	Results []RetrievedChunk `json:"results"`
 	Trace   []TraceStep      `json:"trace"`
 	// Usage is the token accounting of every chat call the answer made,
-	// retrieval's rewrite, decomposition or hypothetical answer included;
-	// zeros when none was made.
+	// retrieval's history compaction, rewrite, decomposition or hypothetical
+	// answer included; zeros when none was made.
 	Usage TokenUsage `json:"usage"`
 }
 
