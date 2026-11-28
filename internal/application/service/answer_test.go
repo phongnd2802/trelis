@@ -803,6 +803,54 @@ func TestDebugUsageSumsTheRetrievalChatAndGenerateCalls(t *testing.T) {
 	}
 }
 
+func TestDebugUsageIncludesTheHyDECHatCall(t *testing.T) {
+	hydeUsage := types.TokenUsage{PromptTokens: 12, CompletionTokens: 6, TotalTokens: 18}
+	generateUsage := types.TokenUsage{PromptTokens: 9, CompletionTokens: 5, TotalTokens: 14}
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	const hypothetical = "Thuế TNCN là thuế thu nhập cá nhân."
+	chunks := &fakeChunkSearch{denseMatches: []*types.ChunkMatch{
+		chunkMatch(chunkID, docID, hypothetical, 0.9),
+	}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}}, chunks,
+		&fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}, nil,
+		&fakeGenerator{model: "test-chat", reply: &types.ChatResponse{Content: hypothetical, Usage: hydeUsage}})
+	generate := &fakeGenerator{reply: &types.ChatResponse{
+		Content: "Answer [1].", FinishReason: "stop", Usage: generateUsage,
+	}}
+	svc := NewAnswerService(retrieval, generate, nil, &fakeReadableDocuments{})
+
+	req := answerRequest("Thuế TNCN là gì?", true)
+	req.RetrievalConfig.Techniques = []types.RetrievalTechnique{
+		types.RetrievalTechniqueDense, types.RetrievalTechniqueHyDE,
+	}
+	got, err := svc.Answer(callerContext(uuid.New()), req)
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Debug == nil {
+		t.Fatal("debug = nil, want the summed usage")
+	}
+	want := types.TokenUsage{PromptTokens: 21, CompletionTokens: 11, TotalTokens: 32}
+	if got.Debug.Usage != want {
+		t.Errorf("debug usage = %+v, want the hypothetical and generate calls summed to %+v",
+			got.Debug.Usage, want)
+	}
+	sawHypothetical := false
+	for _, step := range got.Debug.Trace {
+		if step.Step != types.TraceStepGenerateHypothetical {
+			continue
+		}
+		sawHypothetical = true
+		if step.Hypothetical != hypothetical || step.Usage == nil || *step.Usage != hydeUsage {
+			t.Errorf("generate_hypothetical step = %+v, want the text and usage the call made", step)
+		}
+	}
+	if !sawHypothetical {
+		t.Errorf("debug trace = %+v, want the generate_hypothetical step", got.Debug.Trace)
+	}
+}
+
 func TestAFailedTurnRecordFailsTheAnswer(t *testing.T) {
 	cause := errors.New("postgres down")
 	conversations := &fakeConversations{owned: true, insertErr: cause}

@@ -38,9 +38,10 @@ type retrievalService struct {
 	// request naming rerank unavailable rather than silently skipping it.
 	reranker interfaces.Reranker
 	// chat is nil when models.chat is not configured, which makes a request
-	// naming query_rewrite or query_decomposition unavailable rather than
-	// searching with the raw follow-up or skipping the split. Both stages
-	// share the one role.
+	// naming query_rewrite, query_decomposition or hyde unavailable rather
+	// than searching with the raw follow-up, skipping the split or embedding
+	// the query in place of a hypothetical answer. The stages share the one
+	// role.
 	chat interfaces.Generator
 	// runners maps every candidate Retrieval Technique this build implements
 	// to the function that runs it. It is built once, so no request has to map
@@ -54,8 +55,8 @@ type retrievalService struct {
 // service-unavailable error, while BM25 still runs. reranker may be nil when
 // no rerank model is configured; a request naming rerank then answers a
 // service-unavailable error. chat may be nil when no chat model is
-// configured; a request naming query_rewrite or query_decomposition then
-// answers a service-unavailable error.
+// configured; a request naming query_rewrite, query_decomposition or hyde
+// then answers a service-unavailable error.
 func NewRetrievalService(documents interfaces.DocumentRepository, chunks interfaces.ChunkSearcher,
 	embedder interfaces.Embedder, reranker interfaces.Reranker, chat interfaces.Generator,
 ) interfaces.RetrievalService {
@@ -74,7 +75,9 @@ func NewRetrievalService(documents interfaces.DocumentRepository, chunks interfa
 // ranks are fused with Reciprocal Rank Fusion. When the config names
 // query_decomposition, the chat role first splits the query into
 // sub-questions and every technique runs for the original and each
-// sub-question, all of their lists fused into one. When the config also names
+// sub-question, all of their lists fused into one. When the config names
+// hyde, each dense run first writes a hypothetical answer with the chat role
+// and embeds that passage in place of its query. When the config also names
 // rerank, the candidate pool (fused when there are several lists) is reordered
 // by the rerank model against the original query. When it names parent_child,
 // the ordered pool is replaced by the Parent Chunks its Chunks link to,
@@ -100,6 +103,7 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	candidateTechniques := req.RetrievalConfig.CandidateTechniques()
 	rewriteOn := req.RetrievalConfig.RewritesQuery()
 	decomposeOn := req.RetrievalConfig.DecomposesQuery()
+	hydeOn := req.RetrievalConfig.UsesHyDE()
 	rerankOn := req.RetrievalConfig.Reranks()
 	parentChildOn := req.RetrievalConfig.ExpandsParents()
 	if rewriteOn && s.chat == nil {
@@ -109,6 +113,10 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	if decomposeOn && s.chat == nil {
 		return nil, apperrors.NewServiceUnavailableError(
 			"query decomposition needs models.chat to be configured")
+	}
+	if hydeOn && s.chat == nil {
+		return nil, apperrors.NewServiceUnavailableError(
+			"HyDE needs models.chat to be configured")
 	}
 	if rerankOn && s.reranker == nil {
 		return nil, apperrors.NewServiceUnavailableError(
@@ -177,7 +185,8 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 		poolSize = *req.RetrievalConfig.RerankCandidates
 		depth = max(depth, poolSize)
 	}
-	runs, err := s.runTechniques(ctx, candidateTechniques, documentIDs, queries, depth)
+	runs, err := s.runTechniques(ctx, s.runnersFor(hydeOn), candidateTechniques,
+		documentIDs, queries, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +194,7 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	// One list per (query, technique) run, in query index then request order,
 	// so both the trace and the k-th list of one technique are deterministic
 	// even though the runs finish in any order. perQuery keeps each query's
-	// own lists for its evidence; a decomposed run stamps every search step
+	// own lists for its evidence; a decomposed run stamps every step of a run
 	// with the query index it ran for.
 	lists := make([]techniqueList, 0, len(runs))
 	perQuery := make([][]techniqueList, len(queries))
@@ -195,6 +204,13 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 			queryIndex := run.queryIndex
 			for j := range run.steps {
 				run.steps[j].QueryIndex = &queryIndex
+			}
+		}
+		// A run's only chat call is HyDE's hypothetical answer, so its usage
+		// joins the first stages' chat total here.
+		for j := range run.steps {
+			if usage := run.steps[j].Usage; usage != nil {
+				result.ChatUsage = addUsage(result.ChatUsage, *usage)
 			}
 		}
 		list := techniqueList{technique: run.technique, matches: run.matches}
@@ -348,19 +364,34 @@ type techniqueRun struct {
 	steps      []types.TraceStep
 }
 
+// runnersFor returns the candidate runners one request needs. With HyDE on,
+// the dense runner embeds a hypothetical answer instead, so the
+// techniqueRunner signature carries no flag the other runners would ignore.
+func (s *retrievalService) runnersFor(hydeOn bool) map[types.RetrievalTechnique]techniqueRunner {
+	if !hydeOn {
+		return s.runners
+	}
+	runners := make(map[types.RetrievalTechnique]techniqueRunner, len(s.runners))
+	for technique, runner := range s.runners {
+		runners[technique] = runner
+	}
+	runners[types.RetrievalTechniqueDense] = s.runDenseHyDE
+	return runners
+}
+
 // runTechniques runs every (query, technique) pair concurrently over the same
 // readable set and the same candidate depth. The answer is ordered by query
 // index, then the technique's request order. Any run's error fails the
 // request; the caller stamps the query index on a decomposed run's steps.
-func (s *retrievalService) runTechniques(ctx context.Context, techniques []types.RetrievalTechnique,
-	documentIDs []uuid.UUID, queries []string, depth int,
+func (s *retrievalService) runTechniques(ctx context.Context, available map[types.RetrievalTechnique]techniqueRunner,
+	techniques []types.RetrievalTechnique, documentIDs []uuid.UUID, queries []string, depth int,
 ) ([]techniqueRun, error) {
 	// Resolve every runner before starting a goroutine, so an unknown
 	// technique fails without leaving goroutines writing to a slice nobody
 	// waits for.
 	runners := make(map[types.RetrievalTechnique]techniqueRunner, len(techniques))
 	for _, technique := range techniques {
-		run, ok := s.runners[technique]
+		run, ok := available[technique]
 		if !ok {
 			return nil, fmt.Errorf("no runner for retrieval technique %q", technique)
 		}
@@ -396,14 +427,15 @@ func (s *retrievalService) runTechniques(ctx context.Context, techniques []types
 	return runs, nil
 }
 
-// runDense embeds the query and ranks the readable Chunks by cosine
-// similarity, returning the embed and search steps.
-func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID, query string,
+// runDense embeds text and ranks the readable Chunks by cosine similarity,
+// returning the embed and search steps. A plain dense run passes the query;
+// a HyDE run passes the hypothetical answer instead.
+func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID, text string,
 	depth int,
 ) ([]*types.ChunkMatch, []types.TraceStep, error) {
 	model := s.embedder.GetModelName()
 	start := time.Now()
-	vectors, err := s.embedder.Embed(ctx, []string{query})
+	vectors, err := s.embedder.Embed(ctx, []string{text})
 	if err != nil {
 		return nil, nil, fmt.Errorf("embed query: %w", err)
 	}
@@ -430,6 +462,51 @@ func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID
 		Candidates: &candidates,
 	})
 	return matches, steps, nil
+}
+
+// runDenseHyDE asks the chat role for a hypothetical answer and has dense
+// retrieval embed that passage instead of the query, returning the
+// hypothetical, embed and search steps in that order.
+func (s *retrievalService) runDenseHyDE(ctx context.Context, documentIDs []uuid.UUID, query string,
+	depth int,
+) ([]*types.ChunkMatch, []types.TraceStep, error) {
+	hypothetical, step, err := s.generateHypothetical(ctx, query)
+	if err != nil {
+		return nil, nil, err
+	}
+	matches, steps, err := s.runDense(ctx, documentIDs, hypothetical, depth)
+	if err != nil {
+		return nil, nil, err
+	}
+	return matches, append([]types.TraceStep{step}, steps...), nil
+}
+
+// generateHypothetical asks the chat role for a hypothetical answer to query,
+// written as it would appear in a document, and returns the text to embed
+// with the trace step that records the call. The reply is trimmed; a nil or
+// blank reply falls back to the query and an over-long one is cut to
+// RetrievalQueryMaxRunes runes, so the embedding call never receives an
+// arbitrary string. A provider failure keeps its own error, mapped like the
+// other model calls.
+func (s *retrievalService) generateHypothetical(ctx context.Context,
+	query string,
+) (string, types.TraceStep, error) {
+	reply, step, err := s.chatCall(ctx, types.TraceStepGenerateHypothetical,
+		types.RetrievalTechniqueHyDE, hydeTurns(query))
+	if err != nil {
+		return "", types.TraceStep{}, fmt.Errorf("generate hypothetical: %w", err)
+	}
+	hypothetical := query
+	if reply != nil {
+		if trimmed := strings.TrimSpace(reply.Content); trimmed != "" {
+			if runes := []rune(trimmed); len(runes) > types.RetrievalQueryMaxRunes {
+				trimmed = string(runes[:types.RetrievalQueryMaxRunes])
+			}
+			hypothetical = trimmed
+		}
+	}
+	step.Hypothetical = hypothetical
+	return hypothetical, step, nil
 }
 
 // runBM25 ranks the readable Chunks by pg_search's BM25 score, with no

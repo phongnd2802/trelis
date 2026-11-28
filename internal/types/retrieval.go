@@ -33,6 +33,12 @@ const (
 	// original, fusing every list. It is a first stage, not a candidate
 	// source, so a request must name at least one other technique.
 	RetrievalTechniqueQueryDecomposition RetrievalTechnique = "query_decomposition"
+	// RetrievalTechniqueHyDE writes a hypothetical answer to the query with
+	// the chat role and embeds that passage in place of the query, so dense
+	// retrieval matches a document that answers the question. It is a first
+	// stage that needs dense, not a candidate source, so a request must name
+	// dense as well.
+	RetrievalTechniqueHyDE RetrievalTechnique = "hyde"
 	// RetrievalTechniqueRerank reorders the Chunks another technique found
 	// with the rerank model's relevance score. It is a second stage, not a
 	// candidate source, so a request must name at least one other technique.
@@ -88,6 +94,7 @@ func KnownRetrievalTechniques() []RetrievalTechnique {
 		RetrievalTechniqueBM25,
 		RetrievalTechniqueQueryRewrite,
 		RetrievalTechniqueQueryDecomposition,
+		RetrievalTechniqueHyDE,
 		RetrievalTechniqueRerank,
 		RetrievalTechniqueParentChild,
 	}
@@ -108,7 +115,7 @@ func (t RetrievalTechnique) Known() bool {
 // candidates, rather than finding candidates of its own.
 func (t RetrievalTechnique) IsStage() bool {
 	return t == RetrievalTechniqueQueryRewrite || t == RetrievalTechniqueQueryDecomposition ||
-		t == RetrievalTechniqueRerank || t == RetrievalTechniqueParentChild
+		t == RetrievalTechniqueHyDE || t == RetrievalTechniqueRerank || t == RetrievalTechniqueParentChild
 }
 
 // quotedTechniqueList names techniques as an error message lists them.
@@ -150,6 +157,9 @@ func stageOnlyMessage(techniques []RetrievalTechnique) string {
 		case RetrievalTechniqueQueryDecomposition:
 			return fmt.Sprintf("retrieval technique %q splits the question into sub-questions another technique searches for",
 				RetrievalTechniqueQueryDecomposition)
+		case RetrievalTechniqueHyDE:
+			return fmt.Sprintf("retrieval technique %q writes a hypothetical answer dense retrieval embeds instead of the query",
+				RetrievalTechniqueHyDE)
 		case RetrievalTechniqueRerank:
 			return fmt.Sprintf("retrieval technique %q reorders the Chunks another technique finds",
 				RetrievalTechniqueRerank)
@@ -158,7 +168,7 @@ func stageOnlyMessage(techniques []RetrievalTechnique) string {
 				RetrievalTechniqueParentChild)
 		}
 	}
-	return fmt.Sprintf("retrieval techniques %s only rewrite or split the question, reorder or expand the Chunks another technique finds",
+	return fmt.Sprintf("retrieval techniques %s only rewrite or split the question, write a hypothetical answer, reorder or expand the Chunks another technique finds",
 		quotedTechniqueList(techniques))
 }
 
@@ -171,9 +181,10 @@ type RetrievalConfig struct {
 	// combined with Reciprocal Rank Fusion. query_rewrite rewrites the
 	// question first when the request carries Conversation History;
 	// query_decomposition splits it into sub-questions that every candidate
-	// technique searches for alongside the original; rerank reorders whatever
-	// the candidate techniques found; parent_child then replaces the ordered
-	// Chunks with their Parent Chunks.
+	// technique searches for alongside the original; hyde writes a
+	// hypothetical answer for dense retrieval to embed instead of each
+	// query; rerank reorders whatever the candidate techniques found;
+	// parent_child then replaces the ordered Chunks with their Parent Chunks.
 	Techniques []RetrievalTechnique `json:"techniques"`
 	// RRFK is the Reciprocal Rank Fusion constant k; nil means the default.
 	// It only affects a request that runs more than one technique, so it is
@@ -187,9 +198,9 @@ type RetrievalConfig struct {
 
 // CandidateTechniques returns the techniques that find candidates: every
 // requested technique except the stage techniques, query_rewrite,
-// query_decomposition, rerank and parent_child. Validation rejects a config
-// that names only stage techniques, so a valid config's result is never
-// empty.
+// query_decomposition, hyde, rerank and parent_child. Validation rejects a
+// config that names only stage techniques, so a valid config's result is
+// never empty.
 func (c *RetrievalConfig) CandidateTechniques() []RetrievalTechnique {
 	out := make([]RetrievalTechnique, 0, len(c.Techniques))
 	for _, technique := range c.Techniques {
@@ -209,6 +220,11 @@ func (c *RetrievalConfig) RewritesQuery() bool {
 // technique.
 func (c *RetrievalConfig) DecomposesQuery() bool {
 	return slices.Contains(c.Techniques, RetrievalTechniqueQueryDecomposition)
+}
+
+// UsesHyDE reports whether the config names the hyde technique.
+func (c *RetrievalConfig) UsesHyDE() bool {
+	return slices.Contains(c.Techniques, RetrievalTechniqueHyDE)
 }
 
 // Reranks reports whether the config names the rerank technique.
@@ -235,8 +251,9 @@ func DefaultRetrievalConfig() *RetrievalConfig {
 
 // Validate rejects an empty list, a technique this build does not implement,
 // a technique listed twice, a config whose only techniques are stage
-// techniques (query_rewrite, query_decomposition, rerank, parent_child), an
-// rrf_k outside 1..RetrievalRRFKMax and a rerank_candidates outside
+// techniques (query_rewrite, query_decomposition, hyde, rerank, parent_child),
+// a hyde config that does not also name dense, an rrf_k outside
+// 1..RetrievalRRFKMax and a rerank_candidates outside
 // 1..RetrievalRerankCandidatesMax. It fills an omitted rrf_k with
 // RetrievalRRFKDefault and an omitted rerank_candidates with
 // RetrievalRerankCandidatesDefault. The messages are fit for the client.
@@ -259,6 +276,10 @@ func (c *RetrievalConfig) Validate() error {
 	if len(c.CandidateTechniques()) == 0 {
 		return fmt.Errorf("%s, so techniques must name at least one candidate technique as well (candidate techniques: %s)",
 			stageOnlyMessage(c.Techniques), knownCandidateTechniqueList())
+	}
+	if c.UsesHyDE() && !slices.Contains(c.Techniques, RetrievalTechniqueDense) {
+		return fmt.Errorf("retrieval technique %q embeds a hypothetical answer for dense retrieval, so techniques must name %q as well",
+			RetrievalTechniqueHyDE, RetrievalTechniqueDense)
 	}
 	if c.RRFK == nil {
 		rrfK := RetrievalRRFKDefault
@@ -370,6 +391,9 @@ const (
 	// TraceStepDecomposeQuery splits the query into sub-questions with the
 	// chat role before the candidate techniques search.
 	TraceStepDecomposeQuery = "decompose_query"
+	// TraceStepGenerateHypothetical writes a hypothetical answer to the query
+	// with the chat role, for dense retrieval to embed instead of the query.
+	TraceStepGenerateHypothetical = "generate_hypothetical"
 	// TraceStepEmbedQuery embeds the query text with the embedding role.
 	TraceStepEmbedQuery = "embed_query"
 	// TraceStepSearch searches the Chunks of the readable Documents.
@@ -414,17 +438,22 @@ type TraceStep struct {
 	// rewrite_query step: the model's reply, or the raw question when the
 	// reply was blank or too long.
 	RewrittenQuery string `json:"rewritten_query,omitempty"`
+	// Hypothetical is the text dense retrieval embedded, on the
+	// generate_hypothetical step: the model's reply, cut to
+	// RetrievalQueryMaxRunes runes when it was longer, or the query when the
+	// reply was blank or missing.
+	Hypothetical string `json:"hypothetical,omitempty"`
 	// Queries is the queries a decompose_query run searched with, one entry
 	// per query index: entry 0 is the original question, then one entry per
 	// Sub-question. It is a pointer so the step always answers queries while
 	// every other step leaves the field out.
 	Queries *[]QueryEvidence `json:"queries,omitempty"`
 	// QueryIndex is the index into the decompose step's queries an
-	// embed_query or search step ran for; it is set only when the config
-	// names query_decomposition.
+	// embed_query, generate_hypothetical or search step ran for; it is set
+	// only when the config names query_decomposition.
 	QueryIndex *int `json:"query_index,omitempty"`
-	// Usage is the chat call's token accounting on the rewrite_query or
-	// decompose_query step.
+	// Usage is the chat call's token accounting on the rewrite_query,
+	// decompose_query or generate_hypothetical step.
 	Usage *TokenUsage `json:"usage,omitempty"`
 }
 
@@ -461,10 +490,11 @@ type RetrievalResult struct {
 	Trace   []TraceStep      `json:"trace"`
 	// Query is the query the answer stands for: the rewritten query when
 	// query_rewrite ran, else the raw question. Query decomposition searches
-	// additional sub-questions but does not change it, so generation answers
-	// the original question. It is not part of the response, so a caller that
-	// rewrites (the answer service) generates with it while the wire shape
-	// stays what POST /retrieve always answered.
+	// additional sub-questions and hyde embeds a hypothetical answer, but
+	// neither changes it, so generation answers the original question. It is
+	// not part of the response, so a caller that rewrites (the answer
+	// service) generates with it while the wire shape stays what POST
+	// /retrieve always answered.
 	Query string `json:"-"`
 	// RewrittenQuery is the query a rewrite produced and retrieval searched
 	// with, nil when no rewrite ran. It is the query actually used, so a
@@ -472,7 +502,7 @@ type RetrievalResult struct {
 	// rewrite_query trace step records it on the wire.
 	RewrittenQuery *string `json:"-"`
 	// ChatUsage is the token usage of every chat call retrieval made, the
-	// rewrite and the decomposition summed, and the zero value when none did,
-	// so a caller can account for every model call.
+	// rewrite, the decomposition and the hypothetical answers summed, and the
+	// zero value when none did, so a caller can account for every model call.
 	ChatUsage TokenUsage `json:"-"`
 }

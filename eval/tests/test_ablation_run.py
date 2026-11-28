@@ -1010,6 +1010,54 @@ def test_an_empty_expanded_list_round_trips_as_an_empty_list(tmp_path):
     assert lines[1]["trace"][0]["expanded"] == []
 
 
+HYDE_TRACE = (
+    {
+        "step": "generate_hypothetical",
+        "technique": "hyde",
+        "duration_ms": 18,
+        "model": "chat-model",
+        "hypothetical": "The Alpha Mission launched in 2024.",
+        "usage": {"prompt_tokens": 25, "completion_tokens": 9, "total_tokens": 34},
+    },
+    *TRACE,
+)
+
+
+def test_a_retrieval_run_keeps_the_hypothetical_answer_in_the_trace(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    server = RetrievalServer(
+        {"Question q1?": [chunk("doc-a", "chunk-1")]},
+        trace=HYDE_TRACE,
+    )
+    run_file = build_run_file(tmp_path, golden, server)
+    path = tmp_path / "runs" / "hyde" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    [result] = run_file.run.questions
+    assert result.trace[0].hypothetical == "The Alpha Mission launched in 2024."
+    assert result.trace[0].usage == Usage(prompt_tokens=25, completion_tokens=9, total_tokens=34)
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["trace"][0] == {
+        "step": "generate_hypothetical",
+        "technique": "hyde",
+        "duration_ms": 18,
+        "model": "chat-model",
+        "hypothetical": "The Alpha Mission launched in 2024.",
+        "usage": {"prompt_tokens": 25, "completion_tokens": 9, "total_tokens": 34},
+    }
+    assert list(lines[1]["trace"][0]) == [
+        "step",
+        "technique",
+        "duration_ms",
+        "model",
+        "hypothetical",
+        "usage",
+    ]
+
+
 def write_results_with_trace(tmp_path, trace):
     golden = [question("q1", ["https://example.com/a"])]
     server = RetrievalServer({"Question q1?": [chunk("doc-a", "chunk-1")]}, trace=TRACE)
@@ -1036,6 +1084,15 @@ def write_results_with_trace(tmp_path, trace):
         (
             {"step": "search", "technique": "dense", "duration_ms": 6, "rewritten_query": 7},
             "rewritten_query",
+        ),
+        (
+            {
+                "step": "generate_hypothetical",
+                "technique": "hyde",
+                "duration_ms": 6,
+                "hypothetical": 7,
+            },
+            "hypothetical",
         ),
         (
             {
@@ -1071,6 +1128,15 @@ def write_results_with_trace(tmp_path, trace):
         (
             {"step": "search", "technique": "dense", "duration_ms": 6, "rewritten_query": None},
             "rewritten_query",
+        ),
+        (
+            {
+                "step": "generate_hypothetical",
+                "technique": "hyde",
+                "duration_ms": 6,
+                "hypothetical": None,
+            },
+            "hypothetical",
         ),
         (
             {"step": "search", "technique": "dense", "duration_ms": 6, "query_index": None},
