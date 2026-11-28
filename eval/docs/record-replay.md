@@ -47,7 +47,10 @@ Only `POST` is proxied; any other method answers `405` with `Allow: POST`. An
 unknown role answers `404` with a JSON error naming the role and the roles the
 proxy knows. In `record` and `passthrough` those are the roles named by
 `--upstream`; in `replay` the proxy has no upstreams, so any lower-case role
-is routed and an unrecorded one becomes a replay miss instead.
+is routed and an unrecorded one becomes a replay miss instead. A
+`Transfer-Encoding: chunked` request body is refused with `400` and
+`Connection: close`, after the proxy drains up to about 1 MiB of it so the
+client can finish writing.
 
 ### Headers
 
