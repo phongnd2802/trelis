@@ -330,7 +330,8 @@ func (s *documentService) accessListDocument(ctx context.Context, id uuid.UUID) 
 // ReplaceAccessList replaces a Document's whole Access List. Only the owner
 // may change it: a reader who is not the owner gets a forbidden error, and a
 // caller who cannot read it gets the same not-found error as for a missing
-// one. The owner stays on the list whether or not list names them. The names
+// one. The owner stays on the list whether or not list names them, and
+// list.Everyone makes the Document readable by every Principal. The names
 // resolve in the same transaction that replaces the grants, so an unknown
 // Principal or Group is a bad request and leaves the previous list in place.
 func (s *documentService) ReplaceAccessList(ctx context.Context, id uuid.UUID, list types.AccessList) (*types.Document, error) {
@@ -361,6 +362,7 @@ func (s *documentService) ReplaceAccessList(ctx context.Context, id uuid.UUID, l
 	logger.Ctx(ctx).Info("document access list replaced",
 		zap.Stringer("document", doc.ID),
 		zap.Stringer("principal", p.ID),
+		zap.Bool("everyone", doc.AccessList.Everyone),
 		zap.Int("principals", len(doc.AccessList.Principals)),
 		zap.Int("groups", len(doc.AccessList.Groups)))
 	return doc, nil

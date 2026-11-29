@@ -49,6 +49,9 @@ type Querier interface {
 	// activities run with no Principal.
 	GetDocumentByID(ctx context.Context, id uuid.UUID) (Document, error)
 	GetDocumentByOwnerAndHash(ctx context.Context, arg GetDocumentByOwnerAndHashParams) (Document, error)
+	// Whether a Document's Access List includes everyone. It is read with the
+	// grant names so an owner's view of the Access List is complete.
+	GetDocumentEveryone(ctx context.Context, id uuid.UUID) (bool, error)
 	// The Document's current upload ID. It is read after an Ingest Event insert,
 	// which already holds the Document row lock, to notice an upload the event's
 	// activity no longer belongs to.
@@ -226,6 +229,9 @@ type Querier interface {
 	// keeps sqlc from having to map the vector type. execrows lets the caller
 	// notice a Chunk that disappeared between listing and updating.
 	SetChunkEmbedding(ctx context.Context, arg SetChunkEmbeddingParams) (int64, error)
+	// The everyone flag is part of the Access List, so a replacement sets it in
+	// the same transaction that replaces the grants.
+	SetDocumentEveryone(ctx context.Context, arg SetDocumentEveryoneParams) (int64, error)
 	// A failed parse keeps its reason; a pending, processing or completed
 	// Document carries none, so the reason can neither go stale nor be set on a
 	// Document that did not fail. execrows lets the caller notice a missing row.

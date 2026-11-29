@@ -102,13 +102,14 @@ func NewDocumentHandler(service interfaces.DocumentService, maxFileSize int64,
 }
 
 // CreateDocumentFromFile answers POST /documents: a multipart/form-data body
-// with a "file" part, and optional "principals" and "groups" fields, each a
-// comma-separated list of names, making up the Access List (the uploader is
-// always on it). It answers 200 with the pending Document, or 409 with the
-// earlier Document when the caller already uploaded the same content.
+// with a "file" part, optional "principals" and "groups" fields, each a
+// comma-separated list of names, and an optional "everyone" field, making up
+// the Access List (the uploader is always on it). It answers 200 with the
+// pending Document, or 409 with the earlier Document when the caller already
+// uploaded the same content.
 //
 //	@Summary		Upload a Document
-//	@Description	Uploads one file as a new Document. "principals" and "groups" each name a comma-separated list added to the Access List; the uploader is always on it. Answers 409 when the caller already uploaded the same content.
+//	@Description	Uploads one file as a new Document. "principals" and "groups" each name a comma-separated list added to the Access List; the uploader is always on it. "everyone", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Answers 409 when the caller already uploaded the same content.
 //	@Tags			documents
 //	@Accept			multipart/form-data
 //	@Produce		json
@@ -116,8 +117,9 @@ func NewDocumentHandler(service interfaces.DocumentService, maxFileSize int64,
 //	@Param			file		formData	file	true	"The file to upload"
 //	@Param			principals	formData	string	false	"Comma-separated Principal names for the Access List"
 //	@Param			groups		formData	string	false	"Comma-separated Group names for the Access List"
+//	@Param			everyone	formData	bool	false	"true makes the Document readable by every Principal, including ones created later; false when absent"
 //	@Success		200			{object}	handler.DataResponse{data=types.Document}
-//	@Failure		400			{object}	handler.ErrorResponse	"Malformed upload, unknown Principal or Group, or unsupported file type"
+//	@Failure		400			{object}	handler.ErrorResponse	"Malformed upload, invalid everyone value, unknown Principal or Group, or unsupported file type"
 //	@Failure		401			{object}	router.ErrorResponse	"Missing or invalid API key"
 //	@Failure		409			{object}	handler.DuplicateDocumentResponse	"The caller already uploaded this content"
 //	@Failure		413			{object}	handler.ErrorResponse	"File larger than storage.max_file_size_mb"
@@ -130,9 +132,15 @@ func (h *DocumentHandler) CreateDocumentFromFile(w http.ResponseWriter, r *http.
 	}
 	defer func() { _ = r.MultipartForm.RemoveAll() }()
 
+	everyone, parseErr := parseEveryone(r)
+	if parseErr != nil {
+		writeError(w, r, errors.NewValidationError("Invalid everyone value").WithDetails(parseErr.Error()))
+		return
+	}
 	accessList := types.AccessList{
 		Principals: parseCommaSeparated(r.FormValue("principals")),
 		Groups:     parseCommaSeparated(r.FormValue("groups")),
+		Everyone:   everyone,
 	}
 	doc, err := h.service.CreateDocumentFromFile(r.Context(), file, accessList)
 	if err != nil {
@@ -200,21 +208,22 @@ func (h *DocumentHandler) ReplaceDocumentFile(w http.ResponseWriter, r *http.Req
 }
 
 // ReplaceAccessList answers PUT /documents/{id}/access_list with the whole
-// Access List, replacing the Document's previous Principals and Groups. Only
-// the owner may change it; the owner always stays on the list. Names resolve
-// through the upload's ResolveNames path, so an unknown name is the same 400.
-// The change takes effect on the very next request.
+// Access List, replacing the Document's previous Principals, Groups and
+// everyone flag. Only the owner may change it; the owner always stays on the
+// list. Names resolve through the upload's ResolveNames path, so an unknown
+// name is the same 400. An omitted "everyone" means false. The change takes
+// effect on the very next request.
 //
 //	@Summary		Replace a Document's Access List
-//	@Description	Replaces the whole Access List with the named Principals and Groups. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.
+//	@Description	Replaces the whole Access List with the named Principals and Groups, and sets "everyone" (optional, false when absent) to make it readable by every Principal, including ones created later. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name or an invalid everyone value is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.
 //	@Tags			documents
 //	@Accept			json
 //	@Produce		json
 //	@Security		bearerAuth
 //	@Param			id		path	string				true	"Document ID"	format(uuid)
-//	@Param			request	body	types.AccessList	true	"The whole Access List; both lists are required and may be empty"
+//	@Param			request	body	types.AccessList	true	"The whole Access List; both lists are required and may be empty, and everyone is optional"
 //	@Success		200		{object}	handler.DataResponse{data=types.Document}
-//	@Failure		400		{object}	handler.ErrorResponse	"Invalid Document ID, malformed body, missing principals or groups list, or unknown Principal or Group"
+//	@Failure		400		{object}	handler.ErrorResponse	"Invalid Document ID, malformed body, missing principals or groups list, an invalid everyone value, or an unknown Principal or Group"
 //	@Failure		401		{object}	router.ErrorResponse	"Missing or invalid API key"
 //	@Failure		403		{object}	handler.ErrorResponse	"The caller can read the Document but is not its owner"
 //	@Failure		404		{object}	handler.ErrorResponse	"No readable Document with that ID"
@@ -548,6 +557,19 @@ func parseCommaSeparated(raw string) []string {
 		result = append(result, p)
 	}
 	return result
+}
+
+// parseEveryone reads the optional "everyone" upload field: blank or absent
+// is false, and only the exact values true and false are accepted.
+func parseEveryone(r *http.Request) (bool, error) {
+	switch r.FormValue("everyone") {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, stderrors.New(`"everyone" must be true or false`)
+	}
 }
 
 // isRequestBodyTooLarge reports whether a multipart parsing error is the body

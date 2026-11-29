@@ -16,9 +16,9 @@ import (
 // caller already uploaded the same content.
 type DocumentService interface {
 	// CreateDocumentFromFile stores the file as a pending Document owned by
-	// the caller, readable by the caller and everyone on accessList, and
-	// starts its ingest workflow. A workflow that will not start does not
-	// fail the upload.
+	// the caller, readable by the caller and everyone on accessList (or by
+	// every Principal when it includes everyone), and starts its ingest
+	// workflow. A workflow that will not start does not fail the upload.
 	CreateDocumentFromFile(ctx context.Context, file *multipart.FileHeader, accessList types.AccessList) (*types.Document, error)
 	// EnsureCanReplace checks that the caller can read the Document and owns
 	// it, with the same not-found and forbidden errors ReplaceDocumentFile
@@ -43,8 +43,10 @@ type DocumentService interface {
 	// its owner on it. Only the owner may change it: a caller who can read it
 	// but is not its owner gets a forbidden error, and one who cannot read it
 	// gets the same not-found error as for a missing Document. An unknown
-	// Principal or Group name is a bad request. The Document is returned as
-	// GET /documents/{id} answers it for its owner.
+	// Principal or Group name is a bad request. list.Everyone makes the
+	// Document readable by every Principal, including ones created later.
+	// The Document is returned as GET /documents/{id} answers it for its
+	// owner.
 	ReplaceAccessList(ctx context.Context, id uuid.UUID, list types.AccessList) (*types.Document, error)
 	// GetDocumentByID returns a Document the caller can read; one that does
 	// not exist and one they cannot read are the same not-found error.
@@ -97,8 +99,9 @@ type DocumentUseCases interface {
 // DocumentRepository persists Documents and their Access Lists.
 type DocumentRepository interface {
 	// CreateDocument inserts doc and grants it to its owner and to grants.
-	// It starts no transaction: the caller runs it in one so a failed grant
-	// leaves nothing. The owner already holding that content is
+	// grants.Everyone makes it readable by every Principal. It starts no
+	// transaction: the caller runs it in one so a failed grant leaves
+	// nothing. The owner already holding that content is
 	// ErrDuplicateDocument.
 	CreateDocument(ctx context.Context, doc *types.Document, grants types.AccessGrants) error
 	// GetDocumentByOwnerAndHash returns the owner's Document with that
@@ -150,11 +153,13 @@ type DocumentRepository interface {
 	// search, so a Document mid-ingest (with partial embeddings) is never
 	// searched.
 	ListReadableDocumentIDs(ctx context.Context, principalID uuid.UUID) ([]uuid.UUID, error)
-	// GetAccessList returns the names on a Document's Access List.
+	// GetAccessList returns the names on a Document's Access List and whether
+	// it includes everyone. A missing Document is ErrDocumentNotFound.
 	GetAccessList(ctx context.Context, id uuid.UUID) (*types.AccessList, error)
-	// ReplaceAccessList deletes every grant of the Document and inserts
-	// grants. It starts no transaction: the caller runs it in one so a failed
-	// insert leaves the previous Access List in place.
+	// ReplaceAccessList sets whether the Document includes everyone and
+	// replaces its grants with grants. It starts no transaction: the caller
+	// runs it in one so a failed insert leaves the previous Access List in
+	// place.
 	ReplaceAccessList(ctx context.Context, documentID uuid.UUID, grants types.AccessGrants) error
 	// ListPendingDocuments returns the current upload of every Document with
 	// parse_status pending, ordered by Document ID. That includes a Document

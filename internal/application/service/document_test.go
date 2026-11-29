@@ -408,6 +408,78 @@ func TestOwnerReplacesTheAccessListAndStaysOnIt(t *testing.T) {
 	}
 }
 
+func TestUploadCarriesEveryoneOntoTheAccessList(t *testing.T) {
+	ctx := context.Background()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, _ := principalContext(t, store, "alice")
+	readerCtx, _ := principalContext(t, store, "bob")
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	doc, err := svc.CreateDocumentFromFile(ownerCtx, uploadHeader(t, "luat.txt", "Điều 1. Phạm vi"),
+		types.AccessList{Everyone: true})
+	if err != nil {
+		t.Fatalf("CreateDocumentFromFile: %v", err)
+	}
+	if doc.AccessList == nil || !doc.AccessList.Everyone {
+		t.Errorf("uploaded Document access list = %+v, want everyone true", doc.AccessList)
+	}
+	stored, err := repository.NewDocumentRepository(store).GetAccessList(ctx, doc.ID)
+	if err != nil || !stored.Everyone {
+		t.Errorf("stored Access List = %+v, %v; want everyone true", stored, err)
+	}
+
+	// A Principal on no list reads it; only the owner's view carries the
+	// Access List.
+	read, err := svc.GetDocumentByID(readerCtx, doc.ID)
+	if err != nil || read.ID != doc.ID {
+		t.Errorf("reader GetDocumentByID = %+v, %v; want the Document", read, err)
+	} else if read.AccessList != nil {
+		t.Errorf("reader sees access list %+v, want none", read.AccessList)
+	}
+	owned, err := svc.GetDocumentByID(ownerCtx, doc.ID)
+	if err != nil {
+		t.Fatalf("owner GetDocumentByID: %v", err)
+	}
+	if owned.AccessList == nil || !owned.AccessList.Everyone {
+		t.Errorf("owner's access list = %+v, want everyone true", owned.AccessList)
+	}
+}
+
+func TestReplacingTheAccessListCarriesEveryone(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	readerCtx, reader := principalContext(t, store, "bob")
+	outsiderCtx, _ := principalContext(t, store, "carol")
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{PrincipalIDs: []uuid.UUID{reader.ID}})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	got, err := svc.ReplaceAccessList(ownerCtx, doc.ID, types.AccessList{Everyone: true})
+	if err != nil {
+		t.Fatalf("ReplaceAccessList(everyone): %v", err)
+	}
+	if got.AccessList == nil || !got.AccessList.Everyone {
+		t.Errorf("returned Access List = %+v, want everyone true", got.AccessList)
+	}
+	if _, err := svc.GetDocumentByID(outsiderCtx, doc.ID); err != nil {
+		t.Errorf("a Principal on no list after everyone on = %v, want the Document", err)
+	}
+
+	// Leaving everyone out turns it off again, and the very next read is the
+	// not-found answer.
+	got, err = svc.ReplaceAccessList(ownerCtx, doc.ID, types.AccessList{})
+	if err != nil {
+		t.Fatalf("ReplaceAccessList(everyone off): %v", err)
+	}
+	if got.AccessList == nil || got.AccessList.Everyone {
+		t.Errorf("returned Access List after everyone off = %+v, want everyone false", got.AccessList)
+	}
+	if _, err := svc.GetDocumentByID(readerCtx, doc.ID); err == nil {
+		t.Error("reader after everyone off = nil, want the not-found error")
+	} else if appErr, ok := werrors.IsAppError(err); !ok || appErr.Code != werrors.ErrNotFound {
+		t.Errorf("reader after everyone off = %v, want the not-found error", err)
+	}
+}
+
 func TestReplacingTheAccessListIsOwnerOnly(t *testing.T) {
 	store := db.NewStore(dbtest.Migrated(t))
 	ownerCtx, owner := principalContext(t, store, "alice")
@@ -452,7 +524,7 @@ func TestReplacingTheAccessListLogsIDsAndCountsWithoutNames(t *testing.T) {
 	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
 
 	if _, err := svc.ReplaceAccessList(types.WithPrincipal(ctx, owner), doc.ID, types.AccessList{
-		Principals: []string{"bob"}, Groups: []string{"legal"},
+		Principals: []string{"bob"}, Groups: []string{"legal"}, Everyone: true,
 	}); err != nil {
 		t.Fatalf("ReplaceAccessList: %v", err)
 	}
@@ -465,6 +537,7 @@ func TestReplacingTheAccessListLogsIDsAndCountsWithoutNames(t *testing.T) {
 	want := map[string]any{
 		"document":   doc.ID.String(),
 		"principal":  owner.ID.String(),
+		"everyone":   true,
 		"principals": int64(2),
 		"groups":     int64(1),
 	}
@@ -595,6 +668,26 @@ func TestTheReplacedDocumentKeepsItsAccessList(t *testing.T) {
 	appErr, ok = werrors.IsAppError(err)
 	if !ok || appErr.Code != werrors.ErrForbidden {
 		t.Errorf("reader ReplaceDocumentFile = %v, want the forbidden error", err)
+	}
+}
+
+func TestReplacingTheSourceFileKeepsEveryone(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	readerCtx, _ := principalContext(t, store, "bob")
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{Everyone: true})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	got, err := svc.ReplaceDocumentFile(ownerCtx, doc.ID, uploadHeader(t, "new.txt", "new version"))
+	if err != nil {
+		t.Fatalf("ReplaceDocumentFile: %v", err)
+	}
+	if got.AccessList == nil || !got.AccessList.Everyone {
+		t.Errorf("access list after the replacement = %+v, want everyone kept", got.AccessList)
+	}
+	read, err := svc.GetDocumentByID(readerCtx, doc.ID)
+	if err != nil || read.ID != doc.ID {
+		t.Errorf("reader GET after replace = %+v, %v; want the new upload readable", read, err)
 	}
 }
 

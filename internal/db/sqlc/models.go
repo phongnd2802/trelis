@@ -87,6 +87,8 @@ type Document struct {
 	ParseError pgtype.Text
 	// Last Ingest Event seq allocated for the Document; advanced under the row lock so seq order is commit order
 	IngestEventSeq int64
+	// The Access List includes everyone: every Principal may read the Document
+	Everyone bool
 }
 
 type DocumentGroup struct {

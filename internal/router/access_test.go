@@ -75,6 +75,9 @@ func TestTheOwnerReplacesTheAccessListAndStaysOnIt(t *testing.T) {
 	if doc.AccessList == nil {
 		t.Fatalf("body = %s, want the Document with its access_list", rec.Body)
 	}
+	if doc.AccessList.Everyone {
+		t.Error("everyone = true, want false when the body leaves it out")
+	}
 	if want := []string{"alice", "bob", "carol"}; !slices.Equal(doc.AccessList.Principals, want) {
 		t.Errorf("principals = %v, want %v", doc.AccessList.Principals, want)
 	}
@@ -121,6 +124,58 @@ func TestTheOwnerReplacesTheAccessListAndStaysOnIt(t *testing.T) {
 	}
 }
 
+func TestTheOwnerAddsAndRemovesEveryone(t *testing.T) {
+	c := newServer(t, "alice", "bob", "carol")
+	id := c.uploaded("alice", upFile("luat.txt", "Điều 1. Phạm vi"), principals("bob"))
+	if rec := get(t, c.h, "/documents/"+id, c.key("carol")); rec.Code != http.StatusNotFound {
+		t.Fatalf("carol before everyone = %d %s, want 404", rec.Code, rec.Body)
+	}
+
+	rec := c.putAccessList("alice", id, `{"principals":[],"groups":[],"everyone":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT everyone=true = %d %s, want 200", rec.Code, rec.Body)
+	}
+	doc := decodeDoc(t, rec)
+	if doc.AccessList == nil || !doc.AccessList.Everyone ||
+		!slices.Equal(doc.AccessList.Principals, []string{"alice"}) || len(doc.AccessList.Groups) != 0 {
+		t.Errorf("access_list = %+v, want only alice and everyone true", doc.AccessList)
+	}
+
+	// The change takes effect on the very next request, for a Principal on
+	// no list, while only the owner sees the Access List.
+	for _, who := range []string{"bob", "carol"} {
+		got := get(t, c.h, "/documents/"+id, c.key(who))
+		if got.Code != http.StatusOK {
+			t.Errorf("%s GET after everyone true = %d %s, want 200", who, got.Code, got.Body)
+			continue
+		}
+		if list := decodeDoc(t, got).AccessList; list != nil {
+			t.Errorf("%s sees access list %+v, want none", who, list)
+		}
+	}
+	if got := get(t, c.h, "/documents/"+id, c.key("alice")); got.Code != http.StatusOK {
+		t.Errorf("alice GET after everyone true = %d %s, want 200", got.Code, got.Body)
+	} else if list := decodeDoc(t, got).AccessList; list == nil || !list.Everyone {
+		t.Errorf("stored access_list = %+v, want everyone true", list)
+	}
+
+	rec = c.putAccessList("alice", id, `{"principals":[],"groups":[],"everyone":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT everyone=false = %d %s, want 200", rec.Code, rec.Body)
+	}
+	if doc = decodeDoc(t, rec); doc.AccessList == nil || doc.AccessList.Everyone {
+		t.Errorf("access_list after everyone false = %+v, want everyone false", doc.AccessList)
+	}
+	for _, who := range []string{"bob", "carol"} {
+		if got := get(t, c.h, "/documents/"+id, c.key(who)); got.Code != http.StatusNotFound {
+			t.Errorf("%s GET after everyone false = %d %s, want 404", who, got.Code, got.Body)
+		}
+	}
+	if got := get(t, c.h, "/documents/"+id, c.key("alice")); got.Code != http.StatusOK {
+		t.Errorf("alice GET after everyone false = %d %s, want 200", got.Code, got.Body)
+	}
+}
+
 func TestReplacingTheAccessListAnswersEveryRefusal(t *testing.T) {
 	c := newServer(t, "alice", "bob", "carol")
 	id := c.uploaded("alice", upFile("luat.txt", "Điều 1. Phạm vi"), principals("bob"))
@@ -143,6 +198,7 @@ func TestReplacingTheAccessListAnswersEveryRefusal(t *testing.T) {
 		{"missing principals", "alice", id, `{"groups":[]}`, http.StatusBadRequest, errors.ErrBadRequest},
 		{"unknown Principal", "alice", id, `{"principals":["ghost"],"groups":[]}`, http.StatusBadRequest, errors.ErrBadRequest},
 		{"unknown Group", "alice", id, `{"principals":[],"groups":["nobody"]}`, http.StatusBadRequest, errors.ErrBadRequest},
+		{"everyone is not a boolean", "alice", id, `{"principals":[],"groups":[],"everyone":"yes"}`, http.StatusBadRequest, errors.ErrValidation},
 	} {
 		rec := c.putAccessList(tc.as, tc.id, tc.body)
 		if rec.Code != tc.want {

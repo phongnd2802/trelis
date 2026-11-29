@@ -119,6 +119,11 @@ definitions:
     type: object
   types.AccessList:
     properties:
+      everyone:
+        description: |-
+          Everyone includes every Principal, including ones created after the
+          Document was uploaded.
+        type: boolean
       groups:
         items:
           type: string
@@ -1060,7 +1065,9 @@ paths:
       - multipart/form-data
       description: Uploads one file as a new Document. "principals" and "groups" each
         name a comma-separated list added to the Access List; the uploader is always
-        on it. Answers 409 when the caller already uploaded the same content.
+        on it. "everyone", true or false and false when absent, makes the Document
+        readable by every Principal, including ones created later. Answers 409 when
+        the caller already uploaded the same content.
       parameters:
       - description: The file to upload
         in: formData
@@ -1075,6 +1082,11 @@ paths:
         in: formData
         name: groups
         type: string
+      - description: true makes the Document readable by every Principal, including
+          ones created later; false when absent
+        in: formData
+        name: everyone
+        type: boolean
       produces:
       - application/json
       responses:
@@ -1088,8 +1100,8 @@ paths:
                   $ref: '#/definitions/types.Document'
               type: object
         "400":
-          description: Malformed upload, unknown Principal or Group, or unsupported
-            file type
+          description: Malformed upload, invalid everyone value, unknown Principal
+            or Group, or unsupported file type
           schema:
             $ref: '#/definitions/handler.ErrorResponse'
         "401":
@@ -1202,14 +1214,16 @@ paths:
     put:
       consumes:
       - application/json
-      description: Replaces the whole Access List with the named Principals and Groups.
-        Both lists are required and either may be empty; naming a Principal or Group
-        twice is harmless. The owner always stays on the list, whether or not the
-        body names them. Only the owner may change it; the access and owner checks
-        run before the body is read. An unknown Principal or Group name is a 400,
-        and the previous Access List stays in place. The change takes effect on the
-        very next request. Answers with the Document as GET /documents/{id} answers
-        it for its owner, including access_list.
+      description: Replaces the whole Access List with the named Principals and Groups,
+        and sets "everyone" (optional, false when absent) to make it readable by every
+        Principal, including ones created later. Both lists are required and either
+        may be empty; naming a Principal or Group twice is harmless. The owner always
+        stays on the list, whether or not the body names them. Only the owner may
+        change it; the access and owner checks run before the body is read. An unknown
+        Principal or Group name or an invalid everyone value is a 400, and the previous
+        Access List stays in place. The change takes effect on the very next request.
+        Answers with the Document as GET /documents/{id} answers it for its owner,
+        including access_list.
       parameters:
       - description: Document ID
         format: uuid
@@ -1217,7 +1231,8 @@ paths:
         name: id
         required: true
         type: string
-      - description: The whole Access List; both lists are required and may be empty
+      - description: The whole Access List; both lists are required and may be empty,
+          and everyone is optional
         in: body
         name: request
         required: true
@@ -1237,7 +1252,7 @@ paths:
               type: object
         "400":
           description: Invalid Document ID, malformed body, missing principals or
-            groups list, or unknown Principal or Group
+            groups list, an invalid everyone value, or an unknown Principal or Group
           schema:
             $ref: '#/definitions/handler.ErrorResponse'
         "401":

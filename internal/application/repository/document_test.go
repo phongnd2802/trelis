@@ -66,6 +66,90 @@ func TestListReadableDocumentIDsReturnsOnlyCompletedReadableDocuments(t *testing
 	}
 }
 
+// TestEveryoneMakesADocumentReadableOnEveryReadPath covers every repository
+// query that filters by readability, for a Principal on no Access List and
+// one created after the Document, and that turning everyone off takes effect
+// on the next call.
+func TestEveryoneMakesADocumentReadableOnEveryReadPath(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	docs := NewDocumentRepository(s)
+	doc := documentGranted(t, s, ids["alice"], types.AccessGrants{Everyone: true})
+	if err := docs.SetParseStatus(ctx, doc.ID, types.ParseStatusCompleted, ""); err != nil {
+		t.Fatal(err)
+	}
+	storedChunks := replaceChunks(t, s, doc, []chunkSeed{{content: "who won the 2024 election?"}})
+	chunkID := storedChunks[0].ID
+
+	carol, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "carol"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readers := map[string]uuid.UUID{
+		"bob, on no list":                 ids["bob"],
+		"carol, created after the upload": carol.ID,
+	}
+	for name, principalID := range readers {
+		readable, err := docs.GetReadableDocumentByID(ctx, principalID, doc.ID)
+		if err != nil || readable.ID != doc.ID {
+			t.Errorf("%s: GetReadableDocumentByID = %+v, %v; want the Document", name, readable, err)
+		}
+
+		page, total, err := docs.ListPagedReadableDocuments(ctx, principalID, &types.Pagination{Page: 1, PageSize: 10})
+		if err != nil || total != 1 || len(page) != 1 || page[0].ID != doc.ID {
+			t.Errorf("%s: list = %d total %d, %v; want the Document", name, len(page), total, err)
+		}
+
+		readableIDs, err := docs.ListReadableDocumentIDs(ctx, principalID)
+		if err != nil || !slices.Contains(readableIDs, doc.ID) {
+			t.Errorf("%s: ListReadableDocumentIDs = %v, %v; want it to include %s", name, readableIDs, err, doc.ID)
+		}
+		matches, err := NewChunkSearcher(s).SearchBM25(ctx, readableIDs, "election", 10)
+		if err != nil || len(matches) != 1 || matches[0].Chunk.DocumentID != doc.ID {
+			t.Errorf("%s: SearchBM25 over the readable IDs = %+v, %v; want the Document's Chunk", name, matches, err)
+		}
+
+		chunk, err := NewChunkReader(s).GetReadableChunk(ctx, principalID, chunkID)
+		if err != nil || chunk.ID != chunkID {
+			t.Errorf("%s: GetReadableChunk = %+v, %v; want the Chunk", name, chunk, err)
+		}
+		list, err := NewChunkReader(s).ListReadableDocumentChunks(ctx, principalID, doc.ID, 0, 10)
+		if err != nil || len(list) != 1 || list[0].ID != chunkID {
+			t.Errorf("%s: ListReadableDocumentChunks = %+v, %v; want the Chunk", name, list, err)
+		}
+	}
+
+	// Turning everyone off is a replacement like any other: the next call on
+	// every path is the not-found answer.
+	if err := docs.ReplaceAccessList(ctx, doc.ID, types.AccessGrants{PrincipalIDs: []uuid.UUID{ids["alice"]}}); err != nil {
+		t.Fatalf("ReplaceAccessList(everyone off): %v", err)
+	}
+	if list, err := docs.GetAccessList(ctx, doc.ID); err != nil || list.Everyone {
+		t.Errorf("Access List after everyone off = %+v, %v; want everyone false", list, err)
+	}
+	for name, principalID := range readers {
+		if _, err := docs.GetReadableDocumentByID(ctx, principalID, doc.ID); !errors.Is(err, ErrDocumentNotFound) {
+			t.Errorf("%s: GetReadableDocumentByID after everyone off = %v, want ErrDocumentNotFound", name, err)
+		}
+		if page, total, err := docs.ListPagedReadableDocuments(ctx, principalID, &types.Pagination{}); err != nil ||
+			total != 0 || len(page) != 0 {
+			t.Errorf("%s: list after everyone off = %d total %d, %v; want nothing", name, len(page), total, err)
+		}
+		if readableIDs, err := docs.ListReadableDocumentIDs(ctx, principalID); err != nil || len(readableIDs) != 0 {
+			t.Errorf("%s: ListReadableDocumentIDs after everyone off = %v, %v; want nothing", name, readableIDs, err)
+		}
+		if _, err := NewChunkReader(s).GetReadableChunk(ctx, principalID, chunkID); !errors.Is(err, ErrChunkNotFound) {
+			t.Errorf("%s: GetReadableChunk after everyone off = %v, want ErrChunkNotFound", name, err)
+		}
+		if _, err := NewChunkReader(s).ListReadableDocumentChunks(ctx, principalID, doc.ID, 0, 10); !errors.Is(err, ErrDocumentNotFound) {
+			t.Errorf("%s: ListReadableDocumentChunks after everyone off = %v, want ErrDocumentNotFound", name, err)
+		}
+	}
+	if _, err := docs.GetReadableDocumentByID(ctx, ids["alice"], doc.ID); err != nil {
+		t.Errorf("the owner after everyone off = %v, want the Document", err)
+	}
+}
+
 func TestListPendingDocumentsReturnsOnlyPendingDocumentsWithTheirUpload(t *testing.T) {
 	s, ids := seeded(t)
 	ctx := context.Background()
