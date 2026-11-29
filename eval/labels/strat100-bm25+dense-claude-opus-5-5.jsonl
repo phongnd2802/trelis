@@ -1,0 +1,61 @@
+{"schema_version": 1, "type": "labels", "run": {"path": "eval/baselines/agent-strat100/bm25+dense-strat100-seed1.jsonl", "sha256": "0cac113310cb877b3d08a9524e48217d669c5591d01f86f82edf44977b2111d2", "run_id": "agent-vs-pipeline-strat100", "config": "bm25+dense", "judge_model": "qwen3.8-flash"}, "golden_set": {"path": "eval/data/multihop-rag/strat100-golden.jsonl", "sha256": "c32a021184e09751e89cd6c41e062059002f9e5da9ab1137440f61902088599e"}, "sample": {"size": 60, "seed": 1}, "graders": ["correctness", "faithfulness", "citation_precision"], "labeller": "claude-opus-5-5", "created_at": "2026-11-29T19:41:44.022002+00:00"}
+{"type": "label", "id": "mhr-0006", "labels": {"correctness": true, "faithfulness": true, "citation_precision": false}, "labelled_at": "2026-11-29T19:41:44.053035+00:00"}
+{"type": "label", "id": "mhr-0070", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.059614+00:00"}
+{"type": "label", "id": "mhr-0081", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.061031+00:00"}
+{"type": "label", "id": "mhr-0082", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.064385+00:00"}
+{"type": "label", "id": "mhr-0087", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.067916+00:00"}
+{"type": "label", "id": "mhr-0099", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.076115+00:00"}
+{"type": "label", "id": "mhr-0311", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.076520+00:00"}
+{"type": "label", "id": "mhr-0457", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.081866+00:00"}
+{"type": "label", "id": "mhr-0492", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.088046+00:00"}
+{"type": "label", "id": "mhr-0504", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.089441+00:00"}
+{"type": "label", "id": "mhr-0568", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.092750+00:00"}
+{"type": "label", "id": "mhr-0703", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.096931+00:00"}
+{"type": "label", "id": "mhr-0763", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.101095+00:00"}
+{"type": "label", "id": "mhr-0820", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.104328+00:00"}
+{"type": "label", "id": "mhr-1030", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.108687+00:00"}
+{"type": "label", "id": "mhr-1038", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.111418+00:00"}
+{"type": "label", "id": "mhr-1047", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.117508+00:00"}
+{"type": "label", "id": "mhr-1064", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.120934+00:00"}
+{"type": "label", "id": "mhr-1070", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.121334+00:00"}
+{"type": "label", "id": "mhr-1090", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.125796+00:00"}
+{"type": "label", "id": "mhr-1091", "labels": {"correctness": true, "faithfulness": false, "citation_precision": false}, "labelled_at": "2026-11-29T19:41:44.130573+00:00"}
+{"type": "label", "id": "mhr-1118", "labels": {"correctness": true, "faithfulness": true, "citation_precision": false}, "labelled_at": "2026-11-29T19:41:44.132219+00:00"}
+{"type": "label", "id": "mhr-1169", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.134807+00:00"}
+{"type": "label", "id": "mhr-1211", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.140370+00:00"}
+{"type": "label", "id": "mhr-1280", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.142896+00:00"}
+{"type": "label", "id": "mhr-1305", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.147781+00:00"}
+{"type": "label", "id": "mhr-1341", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.149722+00:00"}
+{"type": "label", "id": "mhr-1374", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.152751+00:00"}
+{"type": "label", "id": "mhr-1424", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.156962+00:00"}
+{"type": "label", "id": "mhr-1489", "labels": {"correctness": true, "faithfulness": false, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.162017+00:00"}
+{"type": "label", "id": "mhr-1556", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.165750+00:00"}
+{"type": "label", "id": "mhr-1577", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.167267+00:00"}
+{"type": "label", "id": "mhr-1615", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.171929+00:00"}
+{"type": "label", "id": "mhr-1657", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.174421+00:00"}
+{"type": "label", "id": "mhr-1700", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.176830+00:00"}
+{"type": "label", "id": "mhr-1715", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.182115+00:00"}
+{"type": "label", "id": "mhr-1752", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.183746+00:00"}
+{"type": "label", "id": "mhr-1777", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.187426+00:00"}
+{"type": "label", "id": "mhr-1780", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.192195+00:00"}
+{"type": "label", "id": "mhr-1782", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.199305+00:00"}
+{"type": "label", "id": "mhr-1796", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.199945+00:00"}
+{"type": "label", "id": "mhr-1799", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.202684+00:00"}
+{"type": "label", "id": "mhr-1862", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.206342+00:00"}
+{"type": "label", "id": "mhr-1911", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.208975+00:00"}
+{"type": "label", "id": "mhr-1912", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.212551+00:00"}
+{"type": "label", "id": "mhr-1953", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.216399+00:00"}
+{"type": "label", "id": "mhr-1961", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.218082+00:00"}
+{"type": "label", "id": "mhr-1972", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.221614+00:00"}
+{"type": "label", "id": "mhr-1973", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.228138+00:00"}
+{"type": "label", "id": "mhr-2019", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.231087+00:00"}
+{"type": "label", "id": "mhr-2067", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.231750+00:00"}
+{"type": "label", "id": "mhr-2102", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.233550+00:00"}
+{"type": "label", "id": "mhr-2109", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.238787+00:00"}
+{"type": "label", "id": "mhr-2191", "labels": {"correctness": false, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.239533+00:00"}
+{"type": "label", "id": "mhr-2203", "labels": {"correctness": true, "faithfulness": true}, "labelled_at": "2026-11-29T19:41:44.240083+00:00"}
+{"type": "label", "id": "mhr-2207", "labels": {"correctness": true, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.245448+00:00"}
+{"type": "label", "id": "mhr-2228", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.257011+00:00"}
+{"type": "label", "id": "mhr-2425", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.257773+00:00"}
+{"type": "label", "id": "mhr-2477", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.259505+00:00"}
+{"type": "label", "id": "mhr-2543", "labels": {"correctness": false, "faithfulness": true, "citation_precision": true}, "labelled_at": "2026-11-29T19:41:44.263195+00:00"}

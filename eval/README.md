@@ -380,6 +380,47 @@ comparison. The sampling, label-file schema, binarization, formulas and
 interval rules are in
 [docs/metrics.md](docs/metrics.md#judge-calibration).
 
+### Model-labelled cross-check (not a human calibration)
+
+The labels in `eval/labels/strat100-bm25+dense-claude-opus-5-5.jsonl` were
+written by a model, `claude-opus-5-5`, not by a person. The agreement below
+is therefore between two models. It is a cross-check of the judge, not the
+human calibration #197 asks for, which still needs a person's labels.
+
+The labelled run is the pipeline answer run in
+`eval/baselines/agent-strat100/bm25+dense-strat100-seed1.jsonl`. It covers 100
+MultiHop-RAG questions, judged by `qwen3.8-flash`, with a sample of 60 and
+seed 1:
+
+```sh
+uv run --project eval trelis-eval report \
+  eval/baselines/agent-strat100/bm25+dense-strat100-seed1.jsonl \
+  --labels eval/labels/strat100-bm25+dense-claude-opus-5-5.jsonl
+```
+
+| Grader | n | Agreement | Cohen's kappa |
+| --- | --- | --- | --- |
+| Correctness | 60 | 0.950 [0.883, 1.000] | 0.893 [0.757, 1.000] |
+| Faithfulness | 60 | 0.517 [0.383, 0.633] | 0.063 [0.000, 0.167] |
+| Citation precision | 53 | 0.792 [0.679, 0.906] | 0.286 [0.000, 0.564] |
+
+What the disagreements show:
+
+- **Correctness** agrees closely. All 3 disagreements are compound yes/no
+  questions that the answer takes part by part without giving an overall
+  verdict, so judge and labeller read the implied verdict differently.
+- **Faithfulness** disagrees on 29 of 60. In 6 of them the answer is a refusal
+  with no citations ("I could not find the answer in the provided sources"),
+  and the judge counts the refusal itself as an unsupported claim and scores
+  it 0. The other 23 are partial judge scores between 0.57 and 0.93: a Grade
+  passes only at exactly 1.0, so one doubtful claim fails the answer, while
+  the labeller passed answers whose claims were supported apart from
+  interpretation or attribution. The labeller passed 58 of 60, and with that
+  few fails kappa is near 0 even at this agreement.
+- **Citation precision** disagrees on 11 of 53, mostly partial judge scores
+  where the labeller saw every citation support its claim. The 7 excluded
+  questions cite no source, so this Grader is `not_applicable` on them.
+
 ## Build the Ablation Matrix report
 
 Turn results files into the Ablation Matrix, with a 95% confidence interval on
