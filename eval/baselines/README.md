@@ -1,10 +1,15 @@
 # Baselines
 
 Ablation Run files kept in the repo as reference points: each is the
-unchanged JSONL that `trelis-eval retrieval run` wrote (schema in
-[`../docs/metrics.md`](../docs/metrics.md)). They hold question IDs, evidence
-URLs, Chunk and Document IDs, scores and the `/retrieve` trace. They hold no
-question text, Chunk content or API key.
+unchanged JSONL that `trelis-eval retrieval run` or `answer run` wrote (schema
+in [`../docs/metrics.md`](../docs/metrics.md)). They hold question IDs,
+evidence URLs, Chunk and Document IDs, scores and the trace; an answer run
+also holds the model's answer text, its citations, token usage and grades.
+They hold no question text, Chunk content or API key.
+
+`trelis-eval report` compares only runs on the same Golden Set, so runs on
+another Golden Set live in their own subdirectory, reported on their own
+(`trelis-eval report eval/baselines/agent-strat100`).
 
 Document and Chunk IDs are those of the Trelis that produced the run, so they
 mean nothing to another instance. Compare the scores, not the IDs.
@@ -158,3 +163,81 @@ How it was produced (2026-11-28, Trelis `2e87652`, harness 0.1.0, run
   plus BM25 (p50 12 ms). A replayed run's rerank step is milliseconds, so
   compare latency only between runs that made, or replayed, the same model
   calls.
+
+## `agent-strat100/`: Agent Answer vs Pipeline Answer (#68)
+
+Two answer Ablation Runs from one command on a 100-question subset of the
+stratified 500: the Pipeline Answer over `bm25+dense` and the Agent Answer
+over the same Retrieval Config (#66), each graded by correctness,
+faithfulness and citation precision.
+
+| Metric | `bm25+dense` | `agent:bm25+dense` |
+|---|---|---|
+| Correctness | 0.690 [0.600, 0.780] | 0.859 [0.788, 0.919] |
+| Faithfulness | 0.816 [0.757, 0.872] | 0.823 [0.778, 0.865] |
+| Citation precision | 0.938 [0.910, 0.963] | 0.942 [0.919, 0.962] |
+| Recall@10 / Recall (all sources) | 0.817 [0.762, 0.867] | 0.966 [0.942, 0.987] |
+| Steps / Tool calls per answer | — | 4.7 [4.3, 5.2] / 8.1 [7.0, 9.3] |
+| Answers that hit `agent.max_steps` (8) | — | 0.202 [0.121, 0.283] |
+| Tokens per answer | 2,058 | 49,251 |
+| Cost per Correct Answer (USD) | 0.00240 | 0.02760 |
+| Scored / error | 100 / 0 | 99 / 1 |
+
+Values are the regenerated report's, with 95% percentile bootstrap
+intervals. The agent answers correctly more often, and the intervals do not
+overlap. Failure Attribution puts the gain in retrieval: Retrieval miss falls
+from 11% to 1% of graded answers, and comparison questions go from 0.52 to
+0.85 correct. Faithfulness and citation precision stay level, and Citation
+error (24%) is the agent's largest failure label. The gain costs about 11
+times as much per correct answer, at the peak price in `../prices.toml`;
+cost counts Trelis's chat calls only, not the judge. One fifth of the agent's
+answers hit the step limit. The one agent error is a request that ran past
+the 300 s timeout.
+
+How they were produced (2026-11-29, Trelis `744698a`, harness 0.1.0, run
+`agent-vs-pipeline-strat100`):
+
+- **Corpus and embedding:** the same as the other baselines: all 609
+  MultiHop-RAG documents, 16,920 Chunks, `qwen/qwen3-embedding-8b`.
+- **Models:** chat `deepseek-v4-flash-0731` for both answers (Alibaba Cloud
+  Model Studio), judge `qwen3.8-flash`. `agent.max_steps` is the default 8.
+- **Golden Set:** 100 questions drawn from `strat500-golden.jsonl`, the
+  same share of each question type (comparison 33, inference 32, temporal 23,
+  null 12) with seed 1; sha256 `c32a0211…`, in each file's header.
+  Regenerate it with:
+
+  ```sh
+  python3 - <<'PY'
+  import collections, json, random
+  rows = [json.loads(line) for line in open("eval/data/multihop-rag/strat500-golden.jsonl")]
+  by_type = collections.defaultdict(list)
+  for row in rows:
+      by_type[row["slices"][0]].append(row)
+  rng, picked = random.Random(1), []
+  for name in sorted(by_type):
+      picked += rng.sample(by_type[name], round(len(by_type[name]) * 100 / 500))
+  with open("eval/data/multihop-rag/strat100-golden.jsonl", "w") as out:
+      for row in sorted(picked, key=lambda row: row["id"]):
+          out.write(json.dumps(row, ensure_ascii=False) + "\n")
+  PY
+  ```
+
+- **Command:**
+
+  ```sh
+  scripts/eval-stack.sh up record
+  set -a; . .local/eval.env; set +a
+  export TRELIS_EVAL_MODEL_MODE=record
+  uv run --project eval trelis-eval answer run \
+    --golden eval/data/multihop-rag/strat100-golden.jsonl \
+    --manifest eval/data/multihop-rag/strat500-manifest.jsonl \
+    --config bm25+dense --config agent:bm25+dense \
+    --concurrency 8 --request-timeout 300 \
+    --run-id agent-vs-pipeline-strat100
+  ```
+
+- **Model calls:** embeddings went through the record/replay proxy; the
+  chat and judge calls were made live and are not recorded, so a re-run pays
+  for them again. Latency shows as replayed for a record run, so this pair
+  says nothing about latency; the agent's p50 / p95 request time was 38.5 s /
+  108.3 s against the pipeline's 7.4 s / 26.9 s, at concurrency 8.
