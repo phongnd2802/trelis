@@ -275,7 +275,10 @@ func (r *chunkRepository) SearchDense(ctx context.Context, documentIDs []uuid.UU
 }
 
 // SearchBM25 returns the Chunks of documentIDs that match query, most
-// relevant by pg_search's BM25 score first, ties broken by Chunk ID. The
+// relevant by pg_search's BM25 score first, ties broken by the Chunk's context
+// header and content, then by Chunk ID. Ordering equal scores by text rather
+// than the random UUID keeps a fresh ingest of the same Documents in the same
+// order, which the CI smoke eval's replayed prompts depend on (#53). The
 // readable-ID filter travels into the BM25 index query, so pg_search applies
 // it before its top-K: a Chunk the caller cannot read can neither come back
 // nor push a readable Chunk out of the answer (ADR-0004). The query is a

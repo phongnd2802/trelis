@@ -9,6 +9,8 @@ import json
 import select
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -869,6 +871,136 @@ def test_no_header_name_or_api_key_is_written_under_the_fixtures_directory(tmp_p
     assert API_KEY not in text
     assert "authorization" not in text.lower()
     assert "bearer" not in text.lower()
+
+
+def test_fake_embedding_vector_is_stable_across_calls_and_processes():
+    first = model_proxy.fake_embedding_vector("alpha", 8)
+
+    assert model_proxy.fake_embedding_vector("alpha", 8) == first
+    assert model_proxy.fake_embedding_vector("beta", 8) != first
+    script = (
+        "import json; "
+        "from trelis_eval.model_proxy import fake_embedding_vector; "
+        "print(json.dumps(fake_embedding_vector('alpha', 8)))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(completed.stdout) == first
+
+
+def test_fake_embedding_answers_one_unit_vector_per_input(tmp_path):
+    config = ProxyConfig(
+        ProxyMode.REPLAY,
+        tmp_path / "fixtures",
+        fakes={"embedding"},
+        fake_dimensions=16,
+    )
+    body = json.dumps({"model": "fake-embedding", "input": ["alpha", "beta gamma"]}).encode()
+
+    with RunningProxy(config) as proxy:
+        response = post(proxy.base_url, "embedding", "/embeddings", body)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["model"] == "fake-embedding"
+    assert [entry["index"] for entry in payload["data"]] == [0, 1]
+    vectors = [entry["embedding"] for entry in payload["data"]]
+    assert [len(vector) for vector in vectors] == [16, 16]
+    assert vectors[0] == pytest.approx(model_proxy.fake_embedding_vector("alpha", 16))
+    assert vectors[0] != pytest.approx(vectors[1])
+    for vector in vectors:
+        norm = sum(value * value for value in vector) ** 0.5
+        assert norm == pytest.approx(1.0)
+    assert payload["usage"] == {"prompt_tokens": 3, "total_tokens": 3}
+
+
+def test_fake_embedding_accepts_one_string_input(tmp_path):
+    config = ProxyConfig(ProxyMode.REPLAY, tmp_path / "fixtures", fakes={"embedding"})
+
+    with RunningProxy(config) as proxy:
+        response = post(
+            proxy.base_url,
+            "embedding",
+            "/embeddings",
+            b'{"model": "fake-embedding", "input": "alpha"}',
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["data"]) == 1
+    assert len(payload["data"][0]["embedding"]) == model_proxy.DEFAULT_FAKE_DIMENSIONS
+
+
+def test_fake_role_never_writes_a_fixture_or_a_miss(tmp_path):
+    fixtures = tmp_path / "fixtures"
+    config = ProxyConfig(ProxyMode.REPLAY, fixtures, fakes={"embedding"})
+
+    with RunningProxy(config) as proxy:
+        embedding = post(
+            proxy.base_url, "embedding", "/embeddings", b'{"model": "m", "input": ["alpha"]}'
+        )
+        chat = post(proxy.base_url, "chat", "/chat/completions", b'{"model": "m", "messages": []}')
+
+    assert embedding.status_code == 200
+    assert chat.status_code == 404
+    assert fixture_files(fixtures) == [fixtures / "misses.jsonl"]
+    misses = (fixtures / "misses.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["role"] for line in misses] == ["chat"]
+
+
+def test_fake_role_answers_only_embeddings_requests(tmp_path):
+    fixtures = tmp_path / "fixtures"
+    config = ProxyConfig(ProxyMode.REPLAY, fixtures, fakes={"embedding"})
+
+    with RunningProxy(config) as proxy:
+        response = post(
+            proxy.base_url, "embedding", "/chat/completions", b'{"model": "m", "messages": []}'
+        )
+
+    assert response.status_code == 404
+    assert "only /embeddings" in response.json()["error"]["message"]
+    assert fixture_files(fixtures) == []
+
+
+def test_fake_embedding_needs_an_input_list(tmp_path):
+    config = ProxyConfig(ProxyMode.REPLAY, tmp_path / "fixtures", fakes={"embedding"})
+
+    with RunningProxy(config) as proxy:
+        response = post(
+            proxy.base_url, "embedding", "/embeddings", b'{"model": "m", "input": [1, 2]}'
+        )
+
+    assert response.status_code == 400
+    assert "input" in response.json()["error"]["message"]
+
+
+def test_parse_fakes_accepts_the_embedding_role():
+    assert model_proxy.parse_fakes(["embedding"]) == frozenset({"embedding"})
+
+
+def test_parse_fakes_rejects_an_unsupported_role():
+    with pytest.raises(ValueError, match="only embedding"):
+        model_proxy.parse_fakes(["rerank"])
+
+
+@pytest.mark.parametrize("value", ["Embedding", "emb3dding", ""])
+def test_parse_fakes_rejects_a_malformed_role(value):
+    with pytest.raises(ValueError, match="--fake"):
+        model_proxy.parse_fakes([value])
+
+
+def test_parse_fakes_rejects_a_role_named_twice():
+    with pytest.raises(ValueError, match="more than once"):
+        model_proxy.parse_fakes(["embedding", "embedding"])
+
+
+def test_proxy_config_rejects_an_unsupported_fake_role(tmp_path):
+    with pytest.raises(ValueError, match="only embedding"):
+        ProxyConfig(ProxyMode.REPLAY, tmp_path, fakes={"rerank"})
 
 
 def test_parse_upstreams_accepts_role_url_pairs():

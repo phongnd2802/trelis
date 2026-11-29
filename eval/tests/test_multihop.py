@@ -1,5 +1,6 @@
 """Tests for the MultiHop-RAG loader, subset selection and upload bodies."""
 
+import hashlib
 import json
 import random
 from dataclasses import replace
@@ -11,6 +12,8 @@ import pytest
 from trelis_eval.golden import Evidence, GoldenQuestion
 from trelis_eval.multihop import (
     DATA_BASE_URL,
+    DATA_REVISION,
+    DATA_SHA256,
     BenchmarkDocument,
     MultiHopDataError,
     document_markdown,
@@ -367,12 +370,26 @@ def test_document_markdown_falls_back_for_a_title_with_no_ascii():
     assert file_name.endswith(".md")
 
 
-def test_fetch_downloads_missing_files_and_skips_present_ones(tmp_path):
+FAKE_DATA = {
+    "corpus.json": b'{"corpus": true}',
+    "MultiHopRAG.json": b'{"questions": true}',
+}
+
+
+def fake_data_hashes(monkeypatch):
+    """Point fetch's committed hashes at the small payloads the tests serve."""
+    hashes = {name: hashlib.sha256(body).hexdigest() for name, body in FAKE_DATA.items()}
+    monkeypatch.setattr("trelis_eval.multihop.DATA_SHA256", hashes)
+    return hashes
+
+
+def test_fetch_uses_the_pinned_revision_and_verifies_each_file(tmp_path, monkeypatch):
+    fake_data_hashes(monkeypatch)
     requests = []
 
     def handle(request):
         requests.append(str(request.url))
-        return httpx.Response(200, content=b'{"downloaded": true}')
+        return httpx.Response(200, content=FAKE_DATA[Path(request.url.path).name])
 
     client = httpx.Client(transport=httpx.MockTransport(handle))
     first = fetch(tmp_path, client=client)
@@ -383,10 +400,62 @@ def test_fetch_downloads_missing_files_and_skips_present_ones(tmp_path):
         ),
     )
 
+    assert DATA_REVISION in DATA_BASE_URL
     assert [path.name for path in first] == ["corpus.json", "MultiHopRAG.json"]
     assert [path.name for path in second] == ["corpus.json", "MultiHopRAG.json"]
     assert requests == [
         f"{DATA_BASE_URL}/corpus.json",
         f"{DATA_BASE_URL}/MultiHopRAG.json",
     ]
-    assert (tmp_path / "corpus.json").read_bytes() == b'{"downloaded": true}'
+    assert (tmp_path / "corpus.json").read_bytes() == FAKE_DATA["corpus.json"]
+
+
+def test_fetch_honours_an_overridden_revision(tmp_path, monkeypatch):
+    fake_data_hashes(monkeypatch)
+    requests = []
+
+    def handle(request):
+        requests.append(str(request.url))
+        return httpx.Response(200, content=FAKE_DATA[Path(request.url.path).name])
+
+    fetch(
+        tmp_path,
+        revision="0123456789abcdef",
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+
+    assert requests == [
+        "https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/0123456789abcdef/corpus.json",
+        "https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/0123456789abcdef/MultiHopRAG.json",
+    ]
+
+
+def test_fetch_discards_a_download_whose_sha256_does_not_match(tmp_path, monkeypatch):
+    hashes = fake_data_hashes(monkeypatch)
+    monkeypatch.setitem(hashes, "corpus.json", "0" * 64)
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"tampered"))
+    )
+
+    with pytest.raises(MultiHopDataError, match="sha256"):
+        fetch(tmp_path, client=client)
+
+    assert not (tmp_path / "corpus.json").exists()
+
+
+def test_fetch_rejects_an_existing_file_whose_sha256_does_not_match(tmp_path, monkeypatch):
+    fake_data_hashes(monkeypatch)
+    (tmp_path / "corpus.json").write_bytes(b"stale")
+
+    with pytest.raises(MultiHopDataError, match="sha256"):
+        fetch(
+            tmp_path,
+            client=httpx.Client(
+                transport=httpx.MockTransport(lambda request: pytest.fail("must not fetch"))
+            ),
+        )
+
+
+def test_committed_dataset_hashes_cover_every_data_file():
+    assert set(DATA_SHA256) == {"corpus.json", "MultiHopRAG.json"}
+    assert all(len(digest) == 64 for digest in DATA_SHA256.values())

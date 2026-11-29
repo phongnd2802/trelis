@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -49,22 +50,26 @@ from .calibration import (
     sample_questions,
 )
 from .client import TrelisClient, TrelisError
+from .gate import DEFAULT_MAX_DROP, DEFAULT_METRICS, evaluate_gate, format_gate
 from .golden import GoldenQuestion, GoldenSetError, load_golden_set, write_golden_set
 from .graders import build_graders, default_grader_names, graders_need_judge
 from .ingest import IngestRecord, IngestStatus, ingest, write_manifest
 from .judge import Judge, JudgeClient
 from .labelling import label_questions
 from .model_proxy import (
+    DEFAULT_FAKE_DIMENSIONS,
     FixtureError,
     FixtureStore,
     ProxyConfig,
     ProxyMode,
     base_url_lines,
+    parse_fakes,
     parse_listen,
     parse_upstreams,
     serve,
 )
 from .multihop import (
+    DATA_REVISION,
     MultiHopDataError,
     fetch,
     load_corpus,
@@ -136,6 +141,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "fetch", help="download corpus.json and MultiHopRAG.json"
     )
     fetch_command.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    fetch_command.add_argument(
+        "--revision",
+        default=DATA_REVISION,
+        help=f"MultiHop-RAG dataset commit to download (default: {DATA_REVISION})",
+    )
     fetch_command.set_defaults(handler=_run_fetch)
 
     golden_command = multihop_commands.add_parser(
@@ -380,6 +390,43 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     report_command.set_defaults(handler=_run_report)
 
+    gate_command = commands.add_parser(
+        "gate",
+        help="fail when a gated metric dropped against a baseline Ablation Run",
+        epilog=(
+            "Runs are matched by Retrieval Config and kind (retrieval or answer). "
+            "A missing or empty baseline passes with a 'no baseline yet' line, and "
+            "a candidate run missing a gated metric fails. Reads results files only."
+        ),
+    )
+    gate_command.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="baseline results file or directory of results files",
+    )
+    gate_command.add_argument(
+        "--candidate",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="candidate results file or directory of results files",
+    )
+    gate_command.add_argument(
+        "--max-drop",
+        type=_non_negative_float,
+        default=DEFAULT_MAX_DROP,
+        help=f"largest allowed drop per metric (default: {DEFAULT_MAX_DROP})",
+    )
+    gate_command.add_argument(
+        "--metrics",
+        default=",".join(DEFAULT_METRICS),
+        help="comma-separated metric names, a Grader name included "
+        f"(default: {','.join(DEFAULT_METRICS)})",
+    )
+    gate_command.set_defaults(handler=_run_gate)
+
     proxy = commands.add_parser(
         "proxy",
         help="run the OpenAI-compatible record/replay proxy for model calls",
@@ -405,6 +452,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "e.g. embedding=https://openrouter.ai/api/v1",
     )
     proxy.add_argument(
+        "--fake",
+        action="append",
+        default=[],
+        metavar="ROLE",
+        help="answer the embedding role locally with deterministic fake embeddings, "
+        "without a provider or a fixture (only embedding; repeatable as a set)",
+    )
+    proxy.add_argument(
+        "--fake-dimensions",
+        type=_positive_int,
+        default=None,
+        help=f"vector length a fake embedding role answers with "
+        f"(default: {DEFAULT_FAKE_DIMENSIONS})",
+    )
+    proxy.add_argument(
         "--fixtures",
         type=Path,
         default=Path("eval/fixtures/models"),
@@ -424,7 +486,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Print one line per role and request model with the number of "
             "fixtures recorded for it, without starting the proxy. A fixture "
-            "whose request names no model is listed as (no model)."
+            "whose request names no model is listed as (no model). With "
+            "--json, print a JSON array of {role, model, count} entries instead."
         ),
     )
     fixtures_command.add_argument(
@@ -432,6 +495,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("eval/fixtures/models"),
         help="fixture tree (default: eval/fixtures/models)",
+    )
+    fixtures_command.add_argument(
+        "--json",
+        action="store_true",
+        help="print a JSON array of {role, model, count} entries instead of text",
     )
     fixtures_command.set_defaults(handler=_run_proxy_fixtures)
 
@@ -493,9 +561,9 @@ def _add_run_options(parser: argparse.ArgumentParser, *, request_help: str) -> N
 
 
 def _run_fetch(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
-    """Download the MultiHop-RAG files that are not present yet."""
+    """Download the MultiHop-RAG files, verifying the pinned hashes."""
     del transport
-    for path in fetch(args.data_dir):
+    for path in fetch(args.data_dir, revision=args.revision):
         print(path)
     return 0
 
@@ -887,12 +955,61 @@ def _results_files(arguments: Sequence[Path]) -> list[Path]:
     return paths
 
 
+def _run_gate(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Compare a candidate run with its baseline and report every gated metric."""
+    del transport
+    if args.baseline is None or args.candidate is None:
+        raise CliError("gate needs --baseline DIR and --candidate DIR")
+    metrics = _comma_separated(args.metrics)
+    if not metrics:
+        raise CliError("--metrics needs at least one metric name")
+    baseline = _gate_result_files(args.baseline)
+    candidate = _gate_result_files(args.candidate)
+    if not candidate:
+        raise CliError(f"{args.candidate}: no Ablation Run results to gate")
+    result = evaluate_gate(
+        [load_ablation_run(path) for path in baseline],
+        [load_ablation_run(path) for path in candidate],
+        metrics=metrics,
+        max_drop=args.max_drop,
+    )
+    print(format_gate(result))
+    return 1 if result.failed else 0
+
+
+def _gate_result_files(path: Path) -> list[Path]:
+    """Expand a gate path into its results files, sorted by path.
+
+    A directory is searched recursively, because the smoke runs write one
+    subdirectory per run id. A path that does not exist contributes nothing:
+    the gate treats that as no baseline, and the candidate check reports it.
+    """
+    if path.is_dir():
+        return sorted(path.rglob("*.jsonl"), key=lambda found: str(found))
+    return [path] if path.is_file() else []
+
+
 def _run_proxy_fixtures(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
     """Print the fixtures each role holds, counted per request model."""
     del transport
     if args.mode is not None:
         raise CliError(f"proxy fixtures does not serve, so --mode {args.mode} does not apply")
+    if args.fake:
+        raise CliError(f"proxy fixtures does not serve, so --fake {args.fake[0]} does not apply")
+    if args.fake_dimensions is not None:
+        raise CliError("proxy fixtures does not serve, so --fake-dimensions does not apply")
     counts = FixtureStore(args.fixtures).model_counts()
+    if args.json:
+        print(
+            json.dumps(
+                [
+                    {"role": entry.role, "model": entry.model, "count": entry.count}
+                    for entry in counts
+                ],
+                ensure_ascii=False,
+            )
+        )
+        return 0
     if not counts:
         print(f"No fixtures in {args.fixtures}")
         return 0
@@ -910,13 +1027,23 @@ def _run_proxy(args: argparse.Namespace, transport: httpx.BaseTransport | None) 
         raise CliError("proxy needs --mode record|replay|passthrough, or a subcommand")
     mode = ProxyMode(args.mode)
     upstreams = parse_upstreams(args.upstream)
+    fakes = parse_fakes(args.fake)
     host, port = parse_listen(args.listen)
-    config = ProxyConfig(mode, args.fixtures, upstreams)
+    dimensions = DEFAULT_FAKE_DIMENSIONS if args.fake_dimensions is None else args.fake_dimensions
+    config = ProxyConfig(
+        mode,
+        args.fixtures,
+        upstreams,
+        fakes=fakes,
+        fake_dimensions=dimensions,
+    )
     server = serve(config, host, port)
     bound_host, bound_port = server.server_address[:2]
     try:
         print(f"Listening on http://{bound_host}:{bound_port}/ (mode: {mode.value})")
-        roles = upstreams or FixtureStore(config.fixtures_dir).roles()
+        roles = set(upstreams) | set(fakes)
+        if mode is ProxyMode.REPLAY:
+            roles |= set(FixtureStore(config.fixtures_dir).roles())
         if roles:
             print("Point Trelis's model roles at the proxy with:")
             for line in base_url_lines(bound_host, bound_port, roles):

@@ -227,6 +227,32 @@ ones, so its latency measures neither the provider nor the replay; a `replay`
 run replays every call; both show `replayed`. A run from before model modes
 shows `unknown`.
 
+### The fake embedding role
+
+`--fake embedding` answers the embedding role locally instead of recording or
+replaying it. The CI smoke eval
+([#53](https://github.com/phongnd2802/trelis/issues/53)) uses it with
+`--mode replay`: embedding every Chunk of the 50-question subset would
+otherwise need thousands of committed fixtures, and the smoke gate measures
+BM25, where embeddings play no part. Dense retrieval against the fake vectors
+is meaningless and is not run.
+
+The fake embedding role answers every `POST /embedding/embeddings` with an
+OpenAI-compatible reply built from the request alone:
+
+- one vector per input, in request order, with the request's `model` echoed;
+- the vector depends only on the input text, never the model or the role, so
+  the same text gets the same vector in every call and every process;
+- the vector is unit-normalised and 64 floats long by default; `--fake-dimensions`
+  changes the length;
+- `usage.prompt_tokens` and `usage.total_tokens` count whitespace tokens.
+
+The fake embedding role writes no fixture and no miss; `--mode replay` still
+serves and misses every other role exactly as before. `--fake embedding` may
+be given once and embedding cannot also be an `--upstream`; any other role is
+rejected. A path that is not `/embeddings` under the fake embedding role is a
+`404`.
+
 ## Running the proxy
 
 ```sh
@@ -240,21 +266,26 @@ uv run --project eval trelis-eval proxy \
 `--upstream ROLE=URL` is repeatable. A role is `[a-z]+`, may be named once,
 and its URL must be an http(s) base with no query or fragment (the request
 path is appended to it; a query is also a place for a key to leak). `--mode`
-is required and is one of `record`, `replay`, `passthrough`. `--fixtures`
-defaults to `eval/fixtures/models` and `--listen` to `127.0.0.1:4100`.
+is required and is one of `record`, `replay`, `passthrough`. `--fake embedding`
+answers the embedding role locally; any other role is rejected, and
+`--fake-dimensions N` sets the vector length. `--fixtures` defaults to
+`eval/fixtures/models` and `--listen` to `127.0.0.1:4100`.
 
 After binding, the command prints the listen address and one
 `TRELIS_MODELS_<ROLE>_BASE_URL=...` line per role to copy into the shell that
 starts Trelis, then serves until Ctrl-C. In `replay` without `--upstream`, the
-roles are the ones already present in the fixture tree (or any role it is
-asked for). `eval/fixtures/` is gitignored for now; committed fixtures come
-with the CI smoke eval (#53).
+roles are the fake embedding role plus the ones already present in the fixture
+tree (or any role it is asked for). `eval/fixtures/` is gitignored; the CI
+smoke eval commits its chat and judge fixtures under `eval/smoke/fixtures/`,
+and its embedding role is fake, so it needs no embedding fixtures.
 
 `trelis-eval proxy fixtures --fixtures <dir>` prints the tree without
 starting the proxy: one line per role and request model with its fixture
-count, and `(no model)` for a fixture whose request names none. The model is
-part of the key, so this shows what a changed model would cost;
-`scripts/eval-stack.sh up` calls it before starting Trelis for that reason.
+count, and `(no model)` for a fixture whose request names none. `--json`
+prints a `{role, model, count}` array instead, which `scripts/eval-stack.sh`
+and `scripts/eval-smoke.sh` read with `jq`. The model is part of the key, so
+this shows what a changed model would cost; `scripts/eval-stack.sh up` calls
+it before starting Trelis for that reason.
 
 ### Worked example: the dense baseline
 

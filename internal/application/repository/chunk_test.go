@@ -782,6 +782,52 @@ func TestSearchBM25MatchesFoldedSyllablesAndSkipsUnreadableDocuments(t *testing.
 	})
 }
 
+// TestSearchBM25OrdersTiesByText pins #53: the random Chunk UUID must not
+// decide the order of equal BM25 scores. The CI smoke eval replays chat
+// prompts built in retrieval order, so two fresh ingests of the same
+// Documents have to agree; ordering by text makes them. The IDs below are
+// deliberately the opposite of the text order, so the old ID tie-break would
+// fail.
+func TestSearchBM25OrdersTiesByText(t *testing.T) {
+	ctx := context.Background()
+	single := singleConnPool(t)
+	s := db.NewStore(single)
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := document(t, s, owner.ID)
+	searcher := NewChunkSearcher(s)
+	stored := replaceChunks(t, s, doc, []chunkSeed{
+		{content: "aaa thue tncn"},
+		{content: "bbb thue tncn"},
+	})
+	for _, fixed := range []struct {
+		old uuid.UUID
+		new uuid.UUID
+	}{
+		{old: stored[0].ID, new: uuid.MustParse("ffffffff-ffff-4fff-8fff-ffffffffffff")},
+		{old: stored[1].ID, new: uuid.MustParse("00000000-0000-4000-8000-000000000001")},
+	} {
+		if _, err := single.Exec(ctx, "UPDATE chunks SET id = $1 WHERE id = $2", fixed.new, fixed.old); err != nil {
+			t.Fatalf("give a Chunk a fixed ID: %v", err)
+		}
+	}
+
+	got, err := searcher.SearchBM25(ctx, []uuid.UUID{doc.ID}, "thue tncn", 10)
+	if err != nil {
+		t.Fatalf("SearchBM25: %v", err)
+	}
+	if len(got) != 2 || got[0].Score != got[1].Score {
+		t.Fatalf("SearchBM25 = %+v, want two Chunks with the same score", got)
+	}
+	for i, want := range []string{"aaa thue tncn", "bbb thue tncn"} {
+		if got[i].Chunk.Content != want {
+			t.Errorf("tie %d = %q, want %q (text order, not Chunk ID)", i, got[i].Chunk.Content, want)
+		}
+	}
+}
+
 // preFixSearchQuery is the pre-#143 dense search: it parses the text query
 // vector once for every Chunk. The #143 test explains it as a control; the
 // #139 test runs it to force the bad qual order.

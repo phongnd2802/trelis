@@ -177,6 +177,13 @@ type Querier interface {
 	// matches exactly. It must also stay identical to the text ingest embeds,
 	// ContextHeader + "\n\n" + Content (chunkText in
 	// internal/application/service/ingest.go).
+	//
+	// Ties are ordered by the Chunk text with COLLATE "C", not by its random
+	// UUID, so two fresh ingests of the same Documents return the same order: the
+	// CI smoke eval's replayed prompts and metrics depend on it (#53). COLLATE
+	// "C" keeps the order byte-wise whatever the database's locale is. The ID is
+	// the last resort only when the text itself is identical, where either order
+	// shows the model the same prompt.
 	SearchBM25Chunks(ctx context.Context, arg SearchBM25ChunksParams) ([]SearchBM25ChunksRow, error)
 	// Dense retrieval: rank the Chunks of the readable Documents by cosine
 	// similarity to the query vector. Exact scan on purpose: no HNSW index yet,
