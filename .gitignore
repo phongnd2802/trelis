@@ -51,3 +51,6 @@ go.work.sum
 __pycache__/
 .venv/
 .pytest_cache/
+
+# Playwright MCP session files (browser checks)
+/.playwright-mcp/

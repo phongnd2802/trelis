@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 import {
   describeError,
@@ -6,10 +6,12 @@ import {
   isUnauthorized,
   streamAnswer,
 } from '../api/client';
-import { segmentAnswer } from '../answer';
-import type { Citation, SelectedSource } from '../types';
+import { useSources } from '../sources';
+import type { Citation, OpenSource, SelectedSource } from '../types';
 import { AppShell } from './AppShell';
 import { ChunkPanel } from './ChunkPanel';
+import { Markdown } from './Markdown';
+import { SourceCards } from './SourceCards';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { Textarea } from './ui/textarea';
@@ -49,6 +51,7 @@ export function AskScreen({
   const abortRef = useRef<AbortController | null>(null);
   const sourceButtonRef = useRef<HTMLButtonElement | null>(null);
   const nextId = useRef(0);
+  const sources = useSources(apiKey, onUnauthorized);
 
   useEffect(() => {
     if (selectedSource) return;
@@ -56,6 +59,11 @@ export function AskScreen({
       sourceButtonRef.current.focus();
     }
   }, [selectedSource]);
+
+  const openSource = useCallback<OpenSource>((source, trigger) => {
+    sourceButtonRef.current = trigger;
+    setSelectedSource(source);
+  }, []);
 
   function updateTurn(id: string, update: (turn: Turn) => Turn) {
     setTurns((current) =>
@@ -148,6 +156,7 @@ export function AskScreen({
           <ChunkPanel
             apiKey={apiKey}
             source={selectedSource}
+            sources={sources}
             onClose={() => setSelectedSource(null)}
             onUnauthorized={onUnauthorized}
           />
@@ -164,32 +173,20 @@ export function AskScreen({
           <article className="space-y-3 border-b pb-6 last:border-b-0" key={turn.id}>
             <h2 className="text-question font-semibold">{turn.question}</h2>
             {turn.answer && (
-              <div className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                {segmentAnswer(turn.answer, turn.citations).map((segment, index) =>
-                  segment.type === 'citation' ? (
-                    <Button
-                      key={`${turn.id}-${index}`}
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      className="mx-0.5 h-6 px-1.5 align-baseline font-normal"
-                      aria-label={`Source ${segment.marker}`}
-                      onClick={(event) => {
-                        sourceButtonRef.current = event.currentTarget;
-                        setSelectedSource({
-                          marker: segment.marker,
-                          chunkId: segment.chunkId,
-                          documentId: segment.documentId,
-                        });
-                      }}
-                    >
-                      {segment.text}
-                    </Button>
-                  ) : (
-                    <span key={`${turn.id}-${index}`}>{segment.text}</span>
-                  ),
-                )}
-              </div>
+              <Markdown
+                citations={turn.citations}
+                sources={sources}
+                onOpenSource={openSource}
+              >
+                {turn.answer}
+              </Markdown>
+            )}
+            {turn.citations.length > 0 && (
+              <SourceCards
+                citations={turn.citations}
+                sources={sources}
+                onOpenSource={openSource}
+              />
             )}
             {turn.status === 'streaming' && !turn.answer && (
               <p className="text-sm text-muted-foreground">Searching…</p>

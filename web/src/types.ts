@@ -33,6 +33,7 @@ export interface DocumentInfo {
   id: string;
   title: string;
   file_name: string;
+  file_type: string;
 }
 
 /** SelectedSource is the citation the source panel is showing. */
@@ -41,3 +42,6 @@ export interface SelectedSource {
   chunkId: string;
   documentId: string;
 }
+
+/** OpenSource opens the source panel for a source from the clicked control. */
+export type OpenSource = (source: SelectedSource, trigger: HTMLButtonElement) => void;

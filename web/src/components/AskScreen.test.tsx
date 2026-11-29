@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -107,6 +107,10 @@ async function renderAnsweredSources() {
   return user;
 }
 
+function sourceCards(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('[data-slot="source-card"]'));
+}
+
 describe('AskScreen', () => {
   it('shows a token while the stream is still open', async () => {
     const fetchMock = stubFetch();
@@ -124,6 +128,35 @@ describe('AskScreen', () => {
     });
 
     expect(await screen.findByText('Hello')).toBeInTheDocument();
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('shows a citation chip as soon as its citation streams in', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+    });
+
+    expect(screen.queryByRole('button', { name: 'Source 1' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+    });
+
+    expect(await screen.findByRole('button', { name: 'Source 1' })).toBeInTheDocument();
 
     await act(async () => {
       stream.close();
@@ -152,8 +185,8 @@ describe('AskScreen', () => {
       stream.send(sseFrame('done', { answer: 'Cleaned answer [1].', finish_reason: 'stop' }, 4));
     });
 
-    expect(await screen.findByText('Cleaned answer')).toBeInTheDocument();
-    expect(screen.queryByText('Streamed answer')).not.toBeInTheDocument();
+    expect(await screen.findByText(/Cleaned answer/)).toBeInTheDocument();
+    expect(screen.queryByText(/Streamed answer/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Source 1' })).toBeInTheDocument();
   });
 
@@ -188,7 +221,7 @@ describe('AskScreen', () => {
 
     expect(await screen.findByRole('button', { name: 'Source 1' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Source 3' })).toBeInTheDocument();
-    expect(screen.getByText('See [')).toBeInTheDocument();
+    expect(screen.getByText(/See \[/)).toBeInTheDocument();
   });
 
   it('shows the message of a JSON failure before the stream starts', async () => {
@@ -327,7 +360,8 @@ describe('AskScreen', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Source 1' }));
 
-    expect(await screen.findByText('Source not available.')).toBeInTheDocument();
+    const dialog = await screen.findByRole('dialog', { name: 'Source 1' });
+    expect(await within(dialog).findByText('Source not available.')).toBeInTheDocument();
   });
 
   it('reports a 401 from the answer to the app', async () => {
@@ -409,6 +443,153 @@ describe('AskScreen', () => {
     expect(screen.getByRole('button', { name: 'Source 2' })).toBeInTheDocument();
   });
 
+  it('shows one source card per cited source in marker order below the answer as citations stream in', async () => {
+    const { fetchMock, stream } = stubTwoSourceAnswer();
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What changed?');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [2, 1].' }, 2));
+      stream.send(
+        sseFrame('citation', { marker: 2, chunk_id: 'chunk-2', document_id: 'doc-2' }, 3),
+      );
+    });
+
+    await waitFor(() => expect(sourceCards()).toHaveLength(1));
+    expect(sourceCards()[0]).toHaveAttribute('data-marker', '2');
+
+    await act(async () => {
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 4),
+      );
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 5),
+      );
+      stream.send(sseFrame('done', { answer: 'See [2, 1].', finish_reason: 'stop' }, 6));
+    });
+
+    await waitFor(() => expect(sourceCards()).toHaveLength(2));
+    expect(sourceCards().map((card) => card.getAttribute('data-marker'))).toEqual([
+      '1',
+      '2',
+    ]);
+    expect(within(sourceCards()[0]).getByText('Tax Guide')).toBeInTheDocument();
+    expect(within(sourceCards()[0]).getByText('md')).toBeInTheDocument();
+    expect(within(sourceCards()[1]).getByText('Audit Notes')).toBeInTheDocument();
+    const answer = screen.getByText(/See \[/);
+    expect(
+      answer.compareDocumentPosition(sourceCards()[0]) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('says a source card whose Document is missing is not available', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 1003, message: 'missing' } },
+            404,
+          ),
+        );
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+    });
+
+    await waitFor(() => expect(sourceCards()).toHaveLength(1));
+    expect(
+      await within(sourceCards()[0]).findByText('Source not available.'),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('previews a cited source when its chip is hovered', async () => {
+    const user = await renderAnsweredSources();
+
+    await user.hover(await screen.findByRole('button', { name: 'Source 1' }));
+
+    const preview = await waitFor(() => {
+      const content = document.querySelector<HTMLElement>(
+        '[data-slot="hover-card-content"]',
+      );
+      expect(content).not.toBeNull();
+      return content as HTMLElement;
+    });
+
+    expect(within(preview).getByText('Tax Guide')).toBeInTheDocument();
+    expect(within(preview).getByText('md')).toBeInTheDocument();
+    expect(within(preview).getByText(/The chunk text/)).toBeInTheDocument();
+  });
+
+  it('does not show a hover preview from a phone chip', async () => {
+    stubMobileViewport();
+    const user = await renderAnsweredSources();
+
+    await user.hover(await screen.findByRole('button', { name: 'Source 1' }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+
+    expect(
+      document.querySelector('[data-slot="hover-card-content"]'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('closes the hover preview when a chip opens the source panel', async () => {
+    const user = await renderAnsweredSources();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+
+    await user.hover(chip);
+    expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+
+    await user.click(chip);
+
+    expect(await screen.findByRole('dialog', { name: 'Source 1' })).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-slot="hover-card-content"]'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('opens the panel from a source card without fetching the source again', async () => {
+    const user = await renderAnsweredSources();
+    const fetchMock = vi.mocked(fetch);
+
+    await user.hover(await screen.findByRole('button', { name: 'Source 2' }));
+    expect(await screen.findByText('The second chunk text.')).toBeInTheDocument();
+
+    await user.click(await screen.findByRole('button', { name: /Audit Notes/ }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Source 2' });
+    expect(within(dialog).getByText('The second chunk text.')).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/chunks/chunk-2'),
+    ).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/documents/doc-2'),
+    ).toHaveLength(1);
+  });
+
   it('focuses the clicked citation when two turns use the same marker', async () => {
     const fetchMock = stubFetch();
     const firstStream = sseResponse();
@@ -428,11 +609,13 @@ describe('AskScreen', () => {
       }
       return Promise.reject(new Error(`unexpected fetch: ${url}`));
     });
+    const answerRequestCount = () =>
+      fetchMock.mock.calls.filter(([url]) => url === '/api/answer').length;
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user, 'First question?');
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerRequestCount()).toBe(1));
     await act(async () => {
       firstStream.send(sseFrame('token', { text: 'First [1].' }, 2));
       firstStream.send(
@@ -442,7 +625,7 @@ describe('AskScreen', () => {
     });
 
     await ask(user, 'Second question?');
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(answerRequestCount()).toBe(2));
     await act(async () => {
       secondStream.send(sseFrame('token', { text: 'Second [1].' }, 2));
       secondStream.send(

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse, stubFetch } from '../test/http';
 import { stubMobileViewport } from '../test/ui';
 import { useIsMobile } from '../hooks/use-mobile';
+import { createSourceCache } from '../sources';
 import { ChunkPanel } from './ChunkPanel';
 
 const figureID = '3b0c6b3e-6a4b-5a4c-8c51-0f2a4f0b2c11';
@@ -20,6 +21,13 @@ const documentInfo = {
   updated_at: '2026-01-01T00:00:00Z',
 };
 
+const secondDocumentInfo = {
+  ...documentInfo,
+  id: 'doc-2',
+  title: 'Audit Notes',
+  file_name: 'audit.md',
+};
+
 function chunkWith(content: string) {
   return {
     id: 'chunk-1',
@@ -30,6 +38,15 @@ function chunkWith(content: string) {
     start_offset: 0,
     end_offset: content.length,
     created_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+function secondChunkWith(content: string) {
+  return {
+    ...chunkWith(content),
+    id: 'chunk-2',
+    document_id: 'doc-2',
+    seq: 4,
   };
 }
 
@@ -58,6 +75,7 @@ function renderPanel(onUnauthorized = vi.fn()) {
       <ChunkPanel
         apiKey="secret"
         source={{ marker: 1, chunkId: 'chunk-1', documentId: 'doc-1' }}
+        sources={createSourceCache('secret', onUnauthorized)}
         onClose={vi.fn()}
         onUnauthorized={onUnauthorized}
       />,
@@ -106,6 +124,27 @@ describe('ChunkPanel figures', () => {
     );
   });
 
+  it('renders the Chunk as Markdown and shows raw HTML as text', async () => {
+    figuresFetch(
+      [
+        '## Section',
+        '',
+        '| a | b |',
+        '| - | - |',
+        '| 1 | 2 |',
+        '',
+        '<script>alert("x")</script>',
+      ].join('\n'),
+      () => Promise.reject(new Error('unexpected figure')),
+    );
+    renderPanel();
+
+    expect(await screen.findByRole('heading', { name: 'Section' })).toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(document.body.querySelector('script')).toBeNull();
+    expect(document.body.textContent).toContain('<script>alert("x")</script>');
+  });
+
   it('says a Figure that answers 404 is not available', async () => {
     figuresFetch(`![Missing](figure:${figureID})`, () =>
       Promise.resolve(
@@ -130,6 +169,114 @@ describe('ChunkPanel figures', () => {
 
     await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Figure not available')).toBeInTheDocument();
+  });
+
+  it('shows an ingested Document titled by its file name once', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(
+          jsonResponse({ success: true, data: chunkWith('Chunk text.') }),
+        );
+      }
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: { ...documentInfo, title: 'tax.md' },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    renderPanel();
+
+    expect(await screen.findByText('tax.md')).toBeInTheDocument();
+    expect(screen.queryByText('tax.md (tax.md)')).not.toBeInTheDocument();
+  });
+
+  it('signs out on a 401 without showing an error alert', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/chunks/chunk-1' || url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ error: 'invalid API key' }, 401));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const onUnauthorized = vi.fn();
+    renderPanel(onUnauthorized);
+
+    await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('does not show one source’s Chunk or Figures after switching to another', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: chunkWith(`First chunk text. ![First chart](figure:${figureID})`),
+          }),
+        );
+      }
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      if (url === '/api/chunks/chunk-2') {
+        return Promise.resolve(
+          jsonResponse({ success: true, data: secondChunkWith('Second chunk text.') }),
+        );
+      }
+      if (url === '/api/documents/doc-2') {
+        return Promise.resolve(jsonResponse({ success: true, data: secondDocumentInfo }));
+      }
+      if (url === `/api/documents/doc-1/figures/${figureID}`) {
+        return Promise.resolve(
+          blobResponse(new Blob(['png'], { type: 'image/png' }), 'image/png'),
+        );
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const onUnauthorized = vi.fn();
+    const sources = createSourceCache('secret', onUnauthorized);
+    const panelProps = {
+      apiKey: 'secret',
+      sources,
+      onClose: vi.fn(),
+      onUnauthorized,
+    };
+    const { rerender } = render(
+      <ChunkPanel
+        {...panelProps}
+        source={{ marker: 1, chunkId: 'chunk-1', documentId: 'doc-1' }}
+      />,
+    );
+
+    expect(await screen.findByAltText('First chart')).toBeInTheDocument();
+    expect(screen.getByText(/First chunk text/)).toBeInTheDocument();
+
+    rerender(
+      <ChunkPanel
+        {...panelProps}
+        source={{ marker: 2, chunkId: 'chunk-2', documentId: 'doc-2' }}
+      />,
+    );
+
+    expect(screen.queryByText(/First chunk text/)).not.toBeInTheDocument();
+    expect(screen.queryByAltText('First chart')).not.toBeInTheDocument();
+    expect(await screen.findByText('Second chunk text.')).toBeInTheDocument();
+    expect(screen.queryByText(/First chunk text/)).not.toBeInTheDocument();
+    expect(screen.queryByAltText('First chart')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      `/api/documents/doc-2/figures/${figureID}`,
+      expect.anything(),
+    );
   });
 
   it('revokes the object URL when the panel unmounts', async () => {
@@ -160,6 +307,7 @@ describe('ChunkPanel figures', () => {
         <ChunkPanel
           apiKey="secret"
           source={{ marker: 1, chunkId: 'chunk-1', documentId: 'doc-1' }}
+          sources={createSourceCache('secret', vi.fn())}
           onClose={vi.fn()}
           onUnauthorized={vi.fn()}
         />
