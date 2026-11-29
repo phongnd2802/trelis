@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
 
-import {
-  describeError,
-  getChunk,
-  getDocument,
-  getFigure,
-  isNotFound,
-  isUnauthorized,
-} from '../api/client';
+import { getFigure, isUnauthorized } from '../api/client';
 import { displayChunkText, figuresInChunk } from '../figures';
+import {
+  documentLabel,
+  sourceErrorText,
+  useSourceChunk,
+  useSourceDocument,
+  type SourceCache,
+} from '../sources';
 import { useIsMobile } from '@/hooks/use-mobile';
-import type { Chunk, DocumentInfo, SelectedSource } from '../types';
+import type { DocumentInfo, SelectedSource } from '../types';
+import { Markdown } from './Markdown';
 import { Button } from './ui/button';
 import {
   Sheet,
@@ -23,6 +24,7 @@ import {
 interface ChunkPanelProps {
   apiKey: string;
   source: SelectedSource;
+  sources: SourceCache;
   onClose: () => void;
   onUnauthorized: () => void;
 }
@@ -35,70 +37,36 @@ interface FigureView {
   url?: string;
 }
 
+/** documentHeading is a Document's title, with its file name when they differ. */
+function documentHeading(document: DocumentInfo): string {
+  const label = documentLabel(document);
+  return label === document.file_name ? label : `${label} (${document.file_name})`;
+}
+
 /**
  * ChunkPanel shows one cited Chunk, its Document metadata and the Figures the
- * Chunk cites. A Figure is fetched with the API key and shown from an object
- * URL, never from a bucket URL; an <img src> cannot send the bearer key.
+ * Chunk cites. The Chunk's Markdown is rendered without raw HTML, and a Figure
+ * is fetched with the API key and shown from an object URL, never from a
+ * bucket URL; an <img src> cannot send the bearer key.
  */
-export function ChunkPanel({ apiKey, source, onClose, onUnauthorized }: ChunkPanelProps) {
-  const [chunk, setChunk] = useState<Chunk | null>(null);
-  const [sourceDocument, setSourceDocument] = useState<DocumentInfo | null>(null);
+export function ChunkPanel({
+  apiKey,
+  source,
+  sources,
+  onClose,
+  onUnauthorized,
+}: ChunkPanelProps) {
+  const chunk = useSourceChunk(sources, source.chunkId);
+  const sourceDocument = useSourceDocument(sources, source.documentId);
   const [figures, setFigures] = useState<FigureView[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
   const isMobile = useIsMobile();
 
   useEffect(() => {
-    let cancelled = false;
-    setChunk(null);
-    setSourceDocument(null);
-    setFigures([]);
-    setError('');
-    setLoading(true);
-
-    Promise.allSettled([
-      getChunk(apiKey, source.chunkId),
-      getDocument(apiKey, source.documentId),
-    ]).then(([chunkResult, documentResult]) => {
-      if (cancelled) return;
-
-      const unauthorized = [chunkResult, documentResult].find(
-        (result) => result.status === 'rejected' && isUnauthorized(result.reason),
-      );
-      if (unauthorized) {
-        setLoading(false);
-        onUnauthorized();
-        return;
-      }
-
-      if (chunkResult.status === 'rejected') {
-        setError(
-          isNotFound(chunkResult.reason)
-            ? 'Source not available.'
-            : describeError(chunkResult.reason),
-        );
-      } else {
-        setChunk(chunkResult.value);
-      }
-
-      if (documentResult.status === 'fulfilled') {
-        setSourceDocument(documentResult.value);
-      }
-
-      setLoading(false);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [apiKey, source, onUnauthorized]);
-
-  useEffect(() => {
-    if (!chunk) {
+    if (!chunk.data) {
       setFigures([]);
       return;
     }
-    const cited = figuresInChunk(chunk.content);
+    const cited = figuresInChunk(chunk.data.content);
     if (cited.length === 0) {
       setFigures([]);
       return;
@@ -133,7 +101,7 @@ export function ChunkPanel({ apiKey, source, onClose, onUnauthorized }: ChunkPan
       cancelled = true;
       for (const url of urls) URL.revokeObjectURL(url);
     };
-  }, [apiKey, chunk, onUnauthorized, source.documentId]);
+  }, [apiKey, chunk.data, onUnauthorized, source.documentId]);
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()} modal={isMobile}>
@@ -164,26 +132,32 @@ export function ChunkPanel({ apiKey, source, onClose, onUnauthorized }: ChunkPan
           </Button>
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6">
-          {loading && <p className="text-sm text-muted-foreground">Loading source…</p>}
-          {error && (
-            <p className="text-sm text-destructive" role="alert">
-              {error}
-            </p>
+          {chunk.loading && (
+            <p className="text-sm text-muted-foreground">Loading source…</p>
           )}
-          {chunk && (
+          {chunk.error && !isUnauthorized(chunk.error) ? (
+            <p className="text-sm text-destructive" role="alert">
+              {sourceErrorText(chunk.error)}
+            </p>
+          ) : null}
+          {chunk.data && (
             <div className="space-y-3">
               <p className="font-medium">
-                {sourceDocument
-                  ? `${sourceDocument.title} (${sourceDocument.file_name})`
-                  : 'Document details unavailable.'}
+                {sourceDocument.data
+                  ? documentHeading(sourceDocument.data)
+                  : sourceDocument.loading
+                    ? 'Loading Document…'
+                    : 'Document details unavailable.'}
               </p>
-              <p className="text-sm text-muted-foreground">Chunk {chunk.seq}</p>
-              {chunk.context_header && (
-                <p className="text-sm text-muted-foreground italic">{chunk.context_header}</p>
+              <p className="text-sm text-muted-foreground">Chunk {chunk.data.seq}</p>
+              {chunk.data.context_header && (
+                <p className="text-sm text-muted-foreground italic">
+                  {chunk.data.context_header}
+                </p>
               )}
-              <pre className="font-sans text-sm whitespace-pre-wrap break-words">
-                {displayChunkText(chunk.content)}
-              </pre>
+              <Markdown sources={sources}>
+                {displayChunkText(chunk.data.content)}
+              </Markdown>
               {figures.length > 0 && (
                 <div className="flex flex-wrap gap-3 pt-2">
                   {figures.map((figure) => (

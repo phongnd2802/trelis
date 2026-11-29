@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ArrowUp, Square, User } from 'lucide-react';
 
 import {
   describeError,
@@ -6,10 +7,12 @@ import {
   isUnauthorized,
   streamAnswer,
 } from '../api/client';
-import { segmentAnswer } from '../answer';
-import type { Citation, SelectedSource } from '../types';
+import { useSources } from '../sources';
+import type { Citation, OpenSource, SelectedSource } from '../types';
 import { AppShell } from './AppShell';
 import { ChunkPanel } from './ChunkPanel';
+import { Markdown } from './Markdown';
+import { SourceCards } from './SourceCards';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { Textarea } from './ui/textarea';
@@ -49,6 +52,7 @@ export function AskScreen({
   const abortRef = useRef<AbortController | null>(null);
   const sourceButtonRef = useRef<HTMLButtonElement | null>(null);
   const nextId = useRef(0);
+  const sources = useSources(apiKey, onUnauthorized);
 
   useEffect(() => {
     if (selectedSource) return;
@@ -57,14 +61,30 @@ export function AskScreen({
     }
   }, [selectedSource]);
 
+  const openSource = useCallback<OpenSource>((source, trigger) => {
+    sourceButtonRef.current = trigger;
+    setSelectedSource(source);
+  }, []);
+
   function updateTurn(id: string, update: (turn: Turn) => Turn) {
     setTurns((current) =>
       current.map((turn) => (turn.id === id ? update(turn) : turn)),
     );
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    submitQuestion();
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    submitQuestion();
+  }
+
+  async function submitQuestion() {
     const text = question.trim();
     if (!text || streaming) return;
 
@@ -148,6 +168,7 @@ export function AskScreen({
           <ChunkPanel
             apiKey={apiKey}
             source={selectedSource}
+            sources={sources}
             onClose={() => setSelectedSource(null)}
             onUnauthorized={onUnauthorized}
           />
@@ -161,71 +182,94 @@ export function AskScreen({
           </p>
         )}
         {turns.map((turn) => (
-          <article className="space-y-3 border-b pb-6 last:border-b-0" key={turn.id}>
-            <h2 className="text-question font-semibold">{turn.question}</h2>
-            {turn.answer && (
-              <div className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                {segmentAnswer(turn.answer, turn.citations).map((segment, index) =>
-                  segment.type === 'citation' ? (
-                    <Button
-                      key={`${turn.id}-${index}`}
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      className="mx-0.5 h-6 px-1.5 align-baseline font-normal"
-                      aria-label={`Source ${segment.marker}`}
-                      onClick={(event) => {
-                        sourceButtonRef.current = event.currentTarget;
-                        setSelectedSource({
-                          marker: segment.marker,
-                          chunkId: segment.chunkId,
-                          documentId: segment.documentId,
-                        });
-                      }}
-                    >
-                      {segment.text}
-                    </Button>
-                  ) : (
-                    <span key={`${turn.id}-${index}`}>{segment.text}</span>
-                  ),
+          <article className="space-y-4 border-b pb-6 last:border-b-0" key={turn.id}>
+            <div className="flex items-start gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
+              >
+                <User className="size-4" />
+              </span>
+              <h2 className="min-w-0 flex-1 text-question font-semibold">
+                {turn.question}
+              </h2>
+            </div>
+            <div className="flex items-start gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
+              >
+                T
+              </span>
+              <div className="min-w-0 flex-1 space-y-3">
+                {turn.answer && (
+                  <Markdown
+                    citations={turn.citations}
+                    sources={sources}
+                    onOpenSource={openSource}
+                  >
+                    {turn.answer}
+                  </Markdown>
+                )}
+                {turn.citations.length > 0 && (
+                  <SourceCards
+                    citations={turn.citations}
+                    sources={sources}
+                    onOpenSource={openSource}
+                  />
+                )}
+                {turn.status === 'streaming' && !turn.answer && (
+                  <p className="text-sm text-muted-foreground">Searching…</p>
+                )}
+                {turn.status === 'error' && (
+                  <p className="text-sm text-destructive" role="alert">
+                    {turn.error}
+                  </p>
+                )}
+                {turn.status === 'stopped' && (
+                  <p className="text-sm text-muted-foreground">Stopped.</p>
                 )}
               </div>
-            )}
-            {turn.status === 'streaming' && !turn.answer && (
-              <p className="text-sm text-muted-foreground">Searching…</p>
-            )}
-            {turn.status === 'error' && (
-              <p className="text-sm text-destructive" role="alert">
-                {turn.error}
-              </p>
-            )}
-            {turn.status === 'stopped' && (
-              <p className="text-sm text-muted-foreground">Stopped.</p>
-            )}
+            </div>
           </article>
         ))}
       </section>
 
       <div className="shrink-0 border-t bg-background">
-        <form className="mx-auto w-full max-w-3xl space-y-2 px-4 py-3" onSubmit={handleSubmit}>
+        <form className="mx-auto w-full max-w-3xl px-4 py-3" onSubmit={handleSubmit}>
           <Label htmlFor="question" className="sr-only">
             Question
           </Label>
-          <Textarea
-            id="question"
-            rows={3}
-            className="resize-none"
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-            placeholder="Ask about your Documents"
-          />
-          <div className="flex items-center gap-2">
-            <Button type="submit" disabled={streaming || !question.trim()}>
-              Ask
-            </Button>
-            {streaming && (
-              <Button type="button" variant="outline" onClick={handleStop}>
-                Stop
+          <div className="relative">
+            <Textarea
+              id="question"
+              rows={3}
+              className="max-h-40 min-h-20 resize-none overflow-y-auto pr-12 pb-12"
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask about your Documents"
+            />
+            {streaming ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                className="absolute right-2 bottom-2"
+                aria-label="Stop"
+                onClick={handleStop}
+              >
+                <Square />
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="icon-sm"
+                className="absolute right-2 bottom-2"
+                aria-label="Ask"
+                disabled={!question.trim()}
+              >
+                <ArrowUp />
               </Button>
             )}
           </div>

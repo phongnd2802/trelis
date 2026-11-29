@@ -12,6 +12,9 @@ pointing at `@/lib/utils`, an `overlay` prop added to `sheet.tsx`, and the
 phone-width initialiser in `hooks/use-mobile.ts`; the light and dark design
 tokens live in `src/index.css`.
 
+Answers and Chunks are rendered as GitHub-flavoured Markdown with
+`react-markdown`; raw HTML is shown as text, never as markup.
+
 ## Development
 
 `pnpm` provisions Node 22 from `devEngines`, so no system Node is needed. Run

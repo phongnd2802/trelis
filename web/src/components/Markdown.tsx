@@ -1,0 +1,98 @@
+import { useMemo, type ReactNode } from 'react';
+import ReactMarkdown, { type Components, type Options } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+
+import { CITATION_ATTRIBUTES, remarkCitations } from '../citations';
+import { cn } from '@/lib/utils';
+import type { SourceCache } from '../sources';
+import type { Citation, OpenSource, SelectedSource } from '../types';
+import { CitationChip } from './CitationChip';
+
+interface MarkdownProps {
+  children: string;
+  citations?: Citation[];
+  sources: SourceCache;
+  onOpenSource?: OpenSource;
+  className?: string;
+}
+
+interface CitationElementProps {
+  children?: ReactNode;
+  [CITATION_ATTRIBUTES.marker]?: string;
+  [CITATION_ATTRIBUTES.chunkId]?: string;
+  [CITATION_ATTRIBUTES.documentId]?: string;
+}
+
+/**
+ * Markdown renders GitHub-flavoured Markdown for an answer or a Chunk. Raw
+ * HTML stays text, every link opens in a new tab, and cited markers become
+ * source chips when citations are given.
+ */
+export function Markdown({
+  children,
+  citations,
+  sources,
+  onOpenSource,
+  className,
+}: MarkdownProps) {
+  const components = useMemo<Components>(
+    () => ({
+      a: ({ href, title, children: linkChildren }) => (
+        <a
+          href={href}
+          title={title}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {linkChildren}
+        </a>
+      ),
+      table: ({ children: tableChildren }) => (
+        <div className="overflow-x-auto">
+          <table className="min-w-[36rem]">{tableChildren}</table>
+        </div>
+      ),
+      cite: (props) => {
+        const attributes = props as unknown as CitationElementProps;
+        const source: SelectedSource = {
+          marker: Number(attributes[CITATION_ATTRIBUTES.marker]),
+          chunkId: attributes[CITATION_ATTRIBUTES.chunkId] ?? '',
+          documentId: attributes[CITATION_ATTRIBUTES.documentId] ?? '',
+        };
+        return (
+          <CitationChip
+            source={source}
+            label={typeof attributes.children === 'string' ? attributes.children : ''}
+            sources={sources}
+            onOpenSource={onOpenSource}
+          />
+        );
+      },
+    }),
+    [onOpenSource, sources],
+  );
+
+  const remarkPlugins = useMemo<NonNullable<Options['remarkPlugins']>>(() => {
+    const plugins: NonNullable<Options['remarkPlugins']> = [remarkGfm];
+    if (citations && citations.length > 0) {
+      plugins.push([remarkCitations, citations]);
+    }
+    return plugins;
+  }, [citations]);
+
+  return (
+    <div
+      className={cn(
+        'prose prose-sm dark:prose-invert max-w-none break-words',
+        'prose-headings:text-foreground prose-p:text-foreground prose-li:text-foreground',
+        'prose-strong:text-foreground prose-code:text-foreground prose-a:text-foreground',
+        'prose-th:text-foreground prose-td:text-foreground',
+        className,
+      )}
+    >
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+        {children}
+      </ReactMarkdown>
+    </div>
+  );
+}
