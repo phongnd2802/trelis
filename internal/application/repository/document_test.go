@@ -150,6 +150,46 @@ func TestEveryoneMakesADocumentReadableOnEveryReadPath(t *testing.T) {
 	}
 }
 
+func TestAnyRestrictedReportsWhetherAnyDocumentIsRestricted(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	docs := NewDocumentRepository(s)
+	open := documentGranted(t, s, ids["alice"], types.AccessGrants{Everyone: true})
+	openTwo := documentGranted(t, s, ids["alice"], types.AccessGrants{Everyone: true})
+	restricted := document(t, s, ids["alice"])
+	restrictedTwo := document(t, s, ids["alice"])
+	deleted := document(t, s, ids["alice"])
+	if _, err := docs.DeleteDocument(ctx, deleted.ID); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		ids  []uuid.UUID
+		want bool
+	}{
+		{name: "one everyone", ids: []uuid.UUID{open.ID}, want: false},
+		{name: "all everyone", ids: []uuid.UUID{open.ID, openTwo.ID}, want: false},
+		{name: "one restricted", ids: []uuid.UUID{open.ID, restricted.ID}, want: true},
+		{name: "all restricted", ids: []uuid.UUID{restricted.ID, restrictedTwo.ID}, want: true},
+		{name: "open and unknown", ids: []uuid.UUID{open.ID, uuid.New()}, want: true},
+		{name: "empty", ids: nil, want: false},
+		{name: "unknown", ids: []uuid.UUID{uuid.New()}, want: true},
+		{name: "deleted", ids: []uuid.UUID{deleted.ID}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := docs.AnyRestricted(ctx, tc.ids)
+			if err != nil {
+				t.Fatalf("AnyRestricted(%v): %v", tc.ids, err)
+			}
+			if got != tc.want {
+				t.Errorf("AnyRestricted(%v) = %v, want %v", tc.ids, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestListPendingDocumentsReturnsOnlyPendingDocumentsWithTheirUpload(t *testing.T) {
 	s, ids := seeded(t)
 	ctx := context.Background()

@@ -335,6 +335,22 @@ func (r *documentRepository) ReplaceAccessList(ctx context.Context, documentID u
 	return nil
 }
 
+// AnyRestricted reports whether any of documentIDs must count as Restricted.
+// documentIDs must be distinct. An ID that names no existing Document counts
+// as Restricted, because its content may already be in the answer, as does one
+// whose Access List does not include everyone. It is not an Access check: the
+// caller can already read these Documents.
+func (r *documentRepository) AnyRestricted(ctx context.Context, documentIDs []uuid.UUID) (bool, error) {
+	if len(documentIDs) == 0 {
+		return false, nil
+	}
+	restricted, err := r.store.Querier(ctx).AnyRestrictedDocument(ctx, documentIDs)
+	if err != nil {
+		return false, fmt.Errorf("any restricted document: %w", err)
+	}
+	return restricted, nil
+}
+
 // GetAccessList returns the names on a Document's Access List, sorted, and
 // whether it includes everyone. A missing Document is ErrDocumentNotFound.
 func (r *documentRepository) GetAccessList(ctx context.Context, id uuid.UUID) (*types.AccessList, error) {

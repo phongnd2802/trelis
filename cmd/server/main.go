@@ -412,7 +412,8 @@ func run(configPath string, args []string) (err error) {
 		defer closeExternalTools()
 		tools = append(tools, externalTools...)
 		registry := agent.NewRegistry(tools...)
-		agentEngine = agent.NewEngine(registry, chatRole, cfg.Agent.MaxSteps)
+		agentEngine = agent.NewEngine(registry, chatRole, cfg.Agent.MaxSteps,
+			agent.WithRestrictedDocumentChecker(docRepo))
 	}
 	retrieval := handler.NewRetrievalHandler(retrievalService)
 	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo,

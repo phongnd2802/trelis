@@ -583,6 +583,13 @@ definitions:
     - ToolApprovalExpired
   types.TraceStep:
     properties:
+      blocked:
+        description: |-
+          Blocked is why an Agent Answer refused this tool call, on its tool_call
+          step: "restricted_document" when the answer had read a Restricted
+          Document and External Tools were blocked for the rest of it. A call that
+          ran leaves it empty.
+        type: string
       candidates:
         description: |-
           Candidate count fields below keep their pointer shape so a step that
@@ -699,31 +706,38 @@ paths:
         offered asks for an answer from what was found, and finish_reason is "max_steps".
         Tools run as the caller, so they never return a Chunk they cannot read; document_read
         answers "document not found" for an unknown Document and one the caller cannot
-        read. debug adds the Chunks the answer used (exactly as POST /retrieve answers
-        them for pipeline mode, the tool sources for agent mode), the trace (pipeline:
-        retrieval steps and a final generate step; agent: a leading compact_history
-        step when history was compacted, an agent_step per chat call and a tool_call
-        step per tool call) and the token usage of every model call, including a history
-        compaction, query rewrite, decomposition, hypothetical answer or agent tool
-        retrieval. With conversation_id, the Conversation''s last conversation.history_max_turns
-        turns (default 50) are carried into retrieval for a pipeline answer or into
-        the agent''s chat messages for an agent answer, and this question and the
-        cleaned answer are recorded as its next turn; naming query_rewrite rewrites
-        a follow-up into one standalone query before any technique searches, and when
-        the turns kept verbatim would exceed conversation.history_budget runes (the
-        latest is always kept), it first compacts the older turns into one summary,
-        recorded as a compact_history step before rewrite_query; an agent answer compacts
-        the same history before its first chat call, and its compaction is the first
-        trace step; the raw question is still what the no-source answer and the recorded
-        turn keep. Naming query_decomposition splits the question into sub-questions
-        before any technique searches, with or without a conversation_id. Naming hyde
-        writes a hypothetical answer for dense retrieval to embed instead of the question,
-        with or without a conversation_id. The Conversation must belong to the caller:
-        an unknown or foreign id is 404 before any retrieval or model call. Without
-        conversation_id the answer has no history and records nothing. With Accept:
-        text/event-stream the answer streams Answer Events as Server-Sent Events instead:
-        id is the per-answer seq and event is started {"answer_id"}, then in pipeline
-        mode token {"text"} per model delta or in agent mode tool_call {"step","call_id","tool","arguments"},
+        read. After a streamed agent answer reads a Restricted Document, one whose
+        Access List does not include everyone, either from a tool''s sources or from
+        the Conversation History it carries, External Tools are blocked for the rest
+        of that answer: later chat calls do not offer them, a call the model still
+        makes is refused before any Tool Approval, its tool_result error says so,
+        and its tool_call trace step carries "blocked":"restricted_document"; Documents
+        open to everyone never block a call. debug adds the Chunks the answer used
+        (exactly as POST /retrieve answers them for pipeline mode, the tool sources
+        for agent mode), the trace (pipeline: retrieval steps and a final generate
+        step; agent: a leading compact_history step when history was compacted, an
+        agent_step per chat call and a tool_call step per tool call) and the token
+        usage of every model call, including a history compaction, query rewrite,
+        decomposition, hypothetical answer or agent tool retrieval. With conversation_id,
+        the Conversation''s last conversation.history_max_turns turns (default 50)
+        are carried into retrieval for a pipeline answer or into the agent''s chat
+        messages for an agent answer, and this question and the cleaned answer are
+        recorded as its next turn; naming query_rewrite rewrites a follow-up into
+        one standalone query before any technique searches, and when the turns kept
+        verbatim would exceed conversation.history_budget runes (the latest is always
+        kept), it first compacts the older turns into one summary, recorded as a compact_history
+        step before rewrite_query; an agent answer compacts the same history before
+        its first chat call, and its compaction is the first trace step; the raw question
+        is still what the no-source answer and the recorded turn keep. Naming query_decomposition
+        splits the question into sub-questions before any technique searches, with
+        or without a conversation_id. Naming hyde writes a hypothetical answer for
+        dense retrieval to embed instead of the question, with or without a conversation_id.
+        The Conversation must belong to the caller: an unknown or foreign id is 404
+        before any retrieval or model call. Without conversation_id the answer has
+        no history and records nothing. With Accept: text/event-stream the answer
+        streams Answer Events as Server-Sent Events instead: id is the per-answer
+        seq and event is started {"answer_id"}, then in pipeline mode token {"text"}
+        per model delta or in agent mode tool_call {"step","call_id","tool","arguments"},
         tool_approval {"approval_id","step","call_id","tool","arguments","expires_at"}
         and tool_approval_resolved {"approval_id","call_id","status"} when an External
         Tool call needs a Tool Approval, and tool_result {"step","call_id","tool","sources","error"?}

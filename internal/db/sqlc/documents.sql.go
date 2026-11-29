@@ -11,6 +11,26 @@ import (
 	"github.com/google/uuid"
 )
 
+const anyRestrictedDocument = `-- name: AnyRestrictedDocument :one
+SELECT count(*) <> cardinality($1::uuid[])
+FROM documents
+WHERE id = ANY($1::uuid[])
+  AND everyone
+`
+
+// Whether any of the given Documents must count as Restricted. The caller
+// passes distinct IDs, and the count is compared with their number: an ID that
+// names no existing Document counts as Restricted, because its content may
+// already be in the answer. So does one whose Access List does not include
+// everyone. It is not an Access check: the caller can already read every
+// Document it names.
+func (q *Queries) AnyRestrictedDocument(ctx context.Context, documentIds []uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, anyRestrictedDocument, documentIds)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countReadableDocuments = `-- name: CountReadableDocuments :one
 SELECT count(*) FROM documents WHERE can_read_document(id, $1::uuid)
 `
