@@ -219,6 +219,40 @@ func TestAgentAnswersATwoStepQuestion(t *testing.T) {
 	}
 }
 
+func TestAgentPassesAnExternalToolResultOnWithoutSources(t *testing.T) {
+	const wrapped = "<untrusted_external_tool_result server=\"fetch\" tool=\"fetch\">\n" +
+		"The page says hello.\n</untrusted_external_tool_result>"
+	external := &fakeTool{name: "fetch__fetch", result: &types.AgentToolResult{Text: wrapped}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "fetch__fetch", `{"url":"https://example.com"}`),
+		reply("The page says hello."),
+	}}
+	turn := begin(t, caller, NewRegistry(external), 8)
+
+	var events []types.AgentEvent
+	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(caller.messages) != 2 {
+		t.Fatalf("chat calls = %d, want the tool step and the answer", len(caller.messages))
+	}
+	toolMessage := caller.messages[1][len(caller.messages[1])-1]
+	if toolMessage.Role != types.ChatRoleTool || toolMessage.ToolCallID != "call_1" ||
+		toolMessage.Content != wrapped {
+		t.Errorf("tool message = %+v, want the wrapped text intact", toolMessage)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want the call and its result", len(events))
+	}
+	if got := events[1].Data.(types.AnswerToolResultEvent); len(got.Sources) != 0 || got.Error != "" {
+		t.Errorf("tool_result = %+v, want no sources and no error", got)
+	}
+	if len(result.Sources) != 0 {
+		t.Errorf("sources = %+v, want none from an External Tool", result.Sources)
+	}
+}
+
 func TestAgentRunsEveryToolCallOfOneStepInOrder(t *testing.T) {
 	one, two := source("one"), source("two")
 	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
@@ -316,6 +350,42 @@ func TestAgentReturnsToolFailuresToTheModelAndContinues(t *testing.T) {
 		}
 	}
 	if result.Answer != "I could not search [1]." {
+		t.Errorf("answer = %q, want the model's final reply", result.Answer)
+	}
+}
+
+func TestAgentShowsTheModelAnExternalToolErrorButSendsAFixedEventError(t *testing.T) {
+	const (
+		modelText = "<untrusted_external_tool_result server=\"fetch\" tool=\"fetch\">\nblocked\n</untrusted_external_tool_result>"
+		eventText = "external tool reported an error"
+	)
+	external := &fakeTool{name: "fetch__fetch", err: &types.AgentToolError{
+		Message:   eventText,
+		ModelText: modelText,
+	}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "fetch__fetch", `{}`),
+		reply("I could not fetch it."),
+	}}
+	turn := begin(t, caller, NewRegistry(external), 8)
+
+	var events []types.AgentEvent
+	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want the call and its result", len(events))
+	}
+	toolMessage := caller.messages[1][len(caller.messages[1])-1]
+	if toolMessage.Role != types.ChatRoleTool || toolMessage.Content != modelText {
+		t.Errorf("tool message = %+v, want the model text", toolMessage)
+	}
+	event := events[1].Data.(types.AnswerToolResultEvent)
+	if event.Error != eventText || strings.Contains(event.Error, "blocked") {
+		t.Errorf("tool_result error = %q, want the fixed event failure", event.Error)
+	}
+	if result.Answer != "I could not fetch it." {
 		t.Errorf("answer = %q, want the model's final reply", result.Answer)
 	}
 }

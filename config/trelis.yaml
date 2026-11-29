@@ -138,6 +138,26 @@ agent:
   # what was found, and the answer's finish_reason is max_steps.
   max_steps: 8
 
+# External Tools. An Agent Answer may call tools offered by MCP servers
+# outside Trelis, but only the servers listed here and only the tools named
+# under each: a server that is not listed is never contacted, and a tool the
+# server offers but its entry leaves out is never offered to the model. A
+# server that cannot be reached at startup is skipped with a warning. External
+# Tools run without Tool Approval until #72.
+mcp:
+  # Empty until a server is allow-listed. Each entry names one server:
+  # - name: fetch             # unique; <name>__<tool> must fit 64 characters
+  #   transport: stdio        # or http
+  #   command: uvx            # stdio only
+  #   args: [mcp-server-fetch]
+  #   tools: [fetch]          # the server-side tools this config allows
+  #   timeout: 30s            # bounds connecting and each call; default 30s
+  # - name: docs
+  #   transport: http
+  #   url: http://docs-mcp:8000/mcp
+  #   tools: [search]
+  servers: []
+
 # Reconciler. Every server process runs one pass just after start and then
 # once per interval. A pass restarts the ingest workflow of a Document left
 # pending because starting it failed (starting is not in the upload's

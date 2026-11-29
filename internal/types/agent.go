@@ -37,7 +37,12 @@ type AgentToolResult struct {
 // loop continues: bad arguments, an unknown tool, a Document that is not
 // readable and a retrieval validation error are all this kind of failure.
 type AgentToolError struct {
+	// Message is the failure the client sees in the tool_result event.
 	Message string
+	// ModelText, when set, is what the model reads in the tool message
+	// instead of Message. An External Tool sets it to its wrapped result so
+	// the model still sees the server's error while the event stays short.
+	ModelText string
 }
 
 // Error implements error.
