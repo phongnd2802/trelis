@@ -33,9 +33,10 @@ func NewPrincipalRepository(store db.Store) interfaces.PrincipalRepository {
 	return &principalRepository{store: store}
 }
 
-// ResolveNames looks every name up in ctx's transaction, if any.
+// ResolveNames looks every name up in ctx's transaction, if any, carrying
+// the everyone flag onto the grants.
 func (r *principalRepository) ResolveNames(ctx context.Context, list types.AccessList) (types.AccessGrants, error) {
-	var grants types.AccessGrants
+	grants := types.AccessGrants{Everyone: list.Everyone}
 	for _, name := range list.Principals {
 		p, err := r.GetPrincipalByName(ctx, name)
 		if err != nil {

@@ -456,7 +456,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Uploads one file as a new Document. \"principals\" and \"groups\" each name a comma-separated list added to the Access List; the uploader is always on it. Answers 409 when the caller already uploaded the same content.",
+                "description": "Uploads one file as a new Document. \"principals\" and \"groups\" each name a comma-separated list added to the Access List; the uploader is always on it. \"everyone\", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Answers 409 when the caller already uploaded the same content.",
                 "consumes": [
                     "multipart/form-data"
                 ],
@@ -486,6 +486,12 @@ const docTemplate = `{
                         "description": "Comma-separated Group names for the Access List",
                         "name": "groups",
                         "in": "formData"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "true makes the Document readable by every Principal, including ones created later; false when absent",
+                        "name": "everyone",
+                        "in": "formData"
                     }
                 ],
                 "responses": {
@@ -508,7 +514,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Malformed upload, unknown Principal or Group, or unsupported file type",
+                        "description": "Malformed upload, invalid everyone value, unknown Principal or Group, or unsupported file type",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }
@@ -669,7 +675,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Replaces the whole Access List with the named Principals and Groups. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.",
+                "description": "Replaces the whole Access List with the named Principals and Groups, and sets \"everyone\" (optional, false when absent) to make it readable by every Principal, including ones created later. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name or an invalid everyone value is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.",
                 "consumes": [
                     "application/json"
                 ],
@@ -690,7 +696,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "The whole Access List; both lists are required and may be empty",
+                        "description": "The whole Access List; both lists are required and may be empty, and everyone is optional",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -719,7 +725,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Invalid Document ID, malformed body, missing principals or groups list, or unknown Principal or Group",
+                        "description": "Invalid Document ID, malformed body, missing principals or groups list, an invalid everyone value, or an unknown Principal or Group",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }
@@ -1677,6 +1683,10 @@ const docTemplate = `{
         "types.AccessList": {
             "type": "object",
             "properties": {
+                "everyone": {
+                    "description": "Everyone includes every Principal, including ones created after the\nDocument was uploaded.",
+                    "type": "boolean"
+                },
                 "groups": {
                     "type": "array",
                     "items": {

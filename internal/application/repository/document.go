@@ -51,6 +51,7 @@ func (r *documentRepository) CreateDocument(ctx context.Context, doc *types.Docu
 		FileHash:  doc.FileHash,
 		UploadID:  doc.UploadID,
 		ObjectKey: doc.ObjectKey,
+		Everyone:  grants.Everyone,
 	})
 	if db.IsUniqueViolation(err) {
 		return ErrDuplicateDocument
@@ -298,11 +299,23 @@ func (r *documentRepository) ListDocumentUploads(ctx context.Context, ids []uuid
 	return uploads, nil
 }
 
-// ReplaceAccessList deletes every grant of doc and inserts grants. It starts
-// no transaction: the caller runs it in one, so a failed insert leaves the
-// previous Access List in place. Inserting a repeated id is a no-op.
+// ReplaceAccessList sets the Document's everyone flag to grants.Everyone and
+// replaces its grants with grants. It starts no transaction: the caller runs
+// it in one, so a failed insert leaves the previous Access List in place.
+// Inserting a repeated id is a no-op. A missing Document is
+// ErrDocumentNotFound.
 func (r *documentRepository) ReplaceAccessList(ctx context.Context, documentID uuid.UUID, grants types.AccessGrants) error {
 	q := r.store.Querier(ctx)
+	rows, err := q.SetDocumentEveryone(ctx, sqlc.SetDocumentEveryoneParams{
+		ID:       documentID,
+		Everyone: grants.Everyone,
+	})
+	if err != nil {
+		return fmt.Errorf("set everyone of document %s: %w", documentID, err)
+	}
+	if rows == 0 {
+		return ErrDocumentNotFound
+	}
 	if err := q.DeleteDocumentPrincipalGrants(ctx, documentID); err != nil {
 		return fmt.Errorf("clear principals of document %s: %w", documentID, err)
 	}
@@ -322,9 +335,17 @@ func (r *documentRepository) ReplaceAccessList(ctx context.Context, documentID u
 	return nil
 }
 
-// GetAccessList returns the names on a Document's Access List, sorted.
+// GetAccessList returns the names on a Document's Access List, sorted, and
+// whether it includes everyone. A missing Document is ErrDocumentNotFound.
 func (r *documentRepository) GetAccessList(ctx context.Context, id uuid.UUID) (*types.AccessList, error) {
 	q := r.store.Querier(ctx)
+	everyone, err := q.GetDocumentEveryone(ctx, id)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil, ErrDocumentNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("everyone flag of document %s: %w", id, err)
+	}
 	principals, err := q.ListDocumentPrincipals(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("access list of %s: %w", id, err)
@@ -333,7 +354,7 @@ func (r *documentRepository) GetAccessList(ctx context.Context, id uuid.UUID) (*
 	if err != nil {
 		return nil, fmt.Errorf("access list of %s: %w", id, err)
 	}
-	return &types.AccessList{Principals: nonNil(principals), Groups: nonNil(groups)}, nil
+	return &types.AccessList{Principals: nonNil(principals), Groups: nonNil(groups), Everyone: everyone}, nil
 }
 
 // nonNil makes an empty list encode as [] rather than null.

@@ -22,6 +22,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/application/service/file/filetest"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/handler"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
@@ -216,6 +217,7 @@ func principals(names ...string) form {
 	return form{field: "principals", value: strings.Join(names, ",")}
 }
 func groups(names ...string) form      { return form{field: "groups", value: strings.Join(names, ",")} }
+func everyone(value string) form       { return form{field: "everyone", value: value} }
 func (c *server) key(as string) string { return "Bearer " + c.keys[as] }
 
 // upload POSTs /documents as the named Principal.
@@ -302,6 +304,7 @@ type documentBody struct {
 	AccessList  *struct {
 		Principals []string `json:"principals"`
 		Groups     []string `json:"groups"`
+		Everyone   bool     `json:"everyone"`
 	} `json:"access_list"`
 }
 
@@ -430,6 +433,103 @@ func TestTheAccessListGrantsPrincipalsAndGroupMembers(t *testing.T) {
 	}
 	if got := c.list("alice"); len(got) != 2 {
 		t.Errorf("alice lists %v, want both of her uploads", got)
+	}
+}
+
+// addPrincipal creates one Principal with an API key after the server
+// started, so a test can be a Principal that did not exist at upload time.
+func (c *server) addPrincipal(name string) {
+	c.t.Helper()
+	if _, err := c.principals.CreatePrincipal(c.ctx, name, false); err != nil {
+		c.t.Fatal(err)
+	}
+	_, key, err := c.principals.CreateAPIKey(c.ctx, name)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.keys[name] = key
+}
+
+func TestAnUploadWithEveryoneIsReadableByEveryPrincipal(t *testing.T) {
+	c := newServer(t, "alice", "bob")
+	rec := c.upload("alice", upFile("luat.txt", "Điều 1. Phạm vi"), everyone("true"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload = %d %s, want 200", rec.Code, rec.Body)
+	}
+	doc := decodeDoc(t, rec)
+	if doc.AccessList == nil || !doc.AccessList.Everyone {
+		t.Errorf("owner's access list = %+v, want everyone true", doc.AccessList)
+	}
+	id := doc.ID
+
+	// Bob is on no list, and carol is created after the upload.
+	c.addPrincipal("carol")
+	for _, who := range []string{"bob", "carol"} {
+		got := get(t, c.h, "/documents/"+id, c.key(who))
+		if got.Code != http.StatusOK {
+			t.Errorf("%s GET = %d %s, want 200", who, got.Code, got.Body)
+			continue
+		}
+		if list := decodeDoc(t, got).AccessList; list != nil {
+			t.Errorf("%s sees access list %+v, want none", who, list)
+		}
+		if names := c.list(who); len(names) != 1 || names[0] != "luat.txt" {
+			t.Errorf("%s lists %v, want [luat.txt]", who, names)
+		}
+	}
+	if got := get(t, c.h, "/documents/"+id, c.key("alice")); got.Code != http.StatusOK {
+		t.Errorf("alice GET = %d %s, want 200", got.Code, got.Body)
+	} else if list := decodeDoc(t, got).AccessList; list == nil || !list.Everyone {
+		t.Errorf("owner's stored access list = %+v, want everyone true", list)
+	}
+}
+
+func TestTheUploadEveryoneFieldDefaultsToFalseAndRejectsInvalidValues(t *testing.T) {
+	c := newServer(t, "alice", "bob")
+	for _, tc := range []struct {
+		name     string
+		fields   []form
+		everyone bool
+	}{
+		{"true", []form{upFile("a.txt", "a"), everyone("true")}, true},
+		{"false", []form{upFile("b.txt", "b"), everyone("false")}, false},
+		{"absent", []form{upFile("c.txt", "c")}, false},
+		{"empty", []form{upFile("d.txt", "d"), everyone("")}, false},
+	} {
+		rec := c.upload("alice", tc.fields...)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: upload = %d %s, want 200", tc.name, rec.Code, rec.Body)
+			continue
+		}
+		doc := decodeDoc(t, rec)
+		if doc.AccessList == nil || doc.AccessList.Everyone != tc.everyone {
+			t.Errorf("%s: access list = %+v, want everyone %v", tc.name, doc.AccessList, tc.everyone)
+		}
+		want := http.StatusNotFound
+		if tc.everyone {
+			want = http.StatusOK
+		}
+		if got := get(t, c.h, "/documents/"+doc.ID, c.key("bob")); got.Code != want {
+			t.Errorf("%s: bob GET = %d, want %d", tc.name, got.Code, want)
+		}
+	}
+
+	for _, value := range []string{"sometimes", "1", "TRUE", "yes"} {
+		rec := c.upload("alice", upFile("e.txt", "e"), everyone(value))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("upload with everyone=%s = %d %s, want 400", value, rec.Code, rec.Body)
+			continue
+		}
+		if code := errorCode(t, rec); code != apperrors.ErrValidation {
+			t.Errorf("upload with everyone=%s code = %d, want ErrValidation", value, code)
+		}
+		e := decode(t, rec)
+		if e.Error == nil || !strings.Contains(strings.ToLower(e.Error.Message), "everyone") {
+			t.Errorf("upload with everyone=%s body = %s, want a message naming everyone", value, rec.Body)
+		}
+	}
+	if got := c.list("alice"); len(got) != 4 {
+		t.Errorf("alice lists %v after the invalid uploads, want the four valid Documents", got)
 	}
 }
 

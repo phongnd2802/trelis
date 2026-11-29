@@ -1,6 +1,6 @@
 -- name: CreateDocument :one
-INSERT INTO documents (id, owner_id, title, file_name, file_type, file_size, file_hash, upload_id, object_key)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+INSERT INTO documents (id, owner_id, title, file_name, file_type, file_size, file_hash, upload_id, object_key, everyone)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING *;
 
 -- name: GetDocumentByOwnerAndHash :one
@@ -68,6 +68,11 @@ ON CONFLICT DO NOTHING;
 -- name: LockDocument :one
 SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE;
 
+-- The everyone flag is part of the Access List, so a replacement sets it in
+-- the same transaction that replaces the grants.
+-- name: SetDocumentEveryone :execrows
+UPDATE documents SET everyone = @everyone WHERE id = @id;
+
 -- Replacing an Access List clears both grant tables first and inserts the new
 -- grants; the caller names the owner too, so it stays on the list.
 -- name: DeleteDocumentPrincipalGrants :exec
@@ -75,6 +80,11 @@ DELETE FROM document_principals WHERE document_id = $1;
 
 -- name: DeleteDocumentGroupGrants :exec
 DELETE FROM document_groups WHERE document_id = $1;
+
+-- Whether a Document's Access List includes everyone. It is read with the
+-- grant names so an owner's view of the Access List is complete.
+-- name: GetDocumentEveryone :one
+SELECT everyone FROM documents WHERE id = $1;
 
 -- A page of the Documents a Principal can read, newest first.
 -- name: ListReadableDocuments :many

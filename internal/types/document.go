@@ -75,17 +75,22 @@ type DocumentUpload struct {
 	ParseStatus string
 }
 
-// AccessList names the Principals and Groups allowed to read a Document.
+// AccessList names the Principals and Groups allowed to read a Document, or
+// everyone.
 type AccessList struct {
 	Principals []string `json:"principals"`
 	Groups     []string `json:"groups"`
+	// Everyone includes every Principal, including ones created after the
+	// Document was uploaded.
+	Everyone bool `json:"everyone"`
 }
 
 // AccessGrants is an Access List resolved to IDs, in the order its names
-// were given.
+// were given, with the everyone flag carried alongside them.
 type AccessGrants struct {
 	PrincipalIDs []uuid.UUID
 	GroupIDs     []uuid.UUID
+	Everyone     bool
 }
 
 // DuplicateDocumentError means the owner already uploaded a file with the
