@@ -2,6 +2,8 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { jsonResponse, stubFetch } from '../test/http';
+import { stubMobileViewport } from '../test/ui';
+import { useIsMobile } from '../hooks/use-mobile';
 import { ChunkPanel } from './ChunkPanel';
 
 const figureID = '3b0c6b3e-6a4b-5a4c-8c51-0f2a4f0b2c11';
@@ -140,5 +142,33 @@ describe('ChunkPanel figures', () => {
     unmount();
 
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:figure-1');
+  });
+
+  it('opens a modal bottom sheet at phone width from the first render', async () => {
+    stubMobileViewport();
+    figuresFetch('Phone chunk text.', () => Promise.reject(new Error('unexpected figure')));
+
+    const firstValues: boolean[] = [];
+    function MobileProbe() {
+      firstValues.push(useIsMobile());
+      return null;
+    }
+
+    render(
+      <>
+        <MobileProbe />
+        <ChunkPanel
+          apiKey="secret"
+          source={{ marker: 1, chunkId: 'chunk-1', documentId: 'doc-1' }}
+          onClose={vi.fn()}
+          onUnauthorized={vi.fn()}
+        />
+      </>,
+    );
+
+    expect(firstValues[0]).toBe(true);
+    expect(await screen.findByRole('dialog', { name: 'Source 1' })).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="sheet-overlay"]')).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="sheet-content"]')).toHaveClass('bottom-0');
   });
 });

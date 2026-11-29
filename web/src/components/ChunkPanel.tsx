@@ -9,7 +9,16 @@ import {
   isUnauthorized,
 } from '../api/client';
 import { displayChunkText, figuresInChunk } from '../figures';
+import { useIsMobile } from '@/hooks/use-mobile';
 import type { Chunk, DocumentInfo, SelectedSource } from '../types';
+import { Button } from './ui/button';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from './ui/sheet';
 
 interface ChunkPanelProps {
   apiKey: string;
@@ -37,6 +46,7 @@ export function ChunkPanel({ apiKey, source, onClose, onUnauthorized }: ChunkPan
   const [figures, setFigures] = useState<FigureView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const isMobile = useIsMobile();
 
   useEffect(() => {
     let cancelled = false;
@@ -126,47 +136,82 @@ export function ChunkPanel({ apiKey, source, onClose, onUnauthorized }: ChunkPan
   }, [apiKey, chunk, onUnauthorized, source.documentId]);
 
   return (
-    <aside className="chunk-panel" aria-label={`Source ${source.marker}`}>
-      <header className="chunk-panel-header">
-        <h2>Source {source.marker}</h2>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </header>
-      {loading && <p className="status">Loading source…</p>}
-      {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
-      )}
-      {chunk && (
-        <div className="chunk-body">
-          <p className="document-title">
-            {sourceDocument
-              ? `${sourceDocument.title} (${sourceDocument.file_name})`
-              : 'Document details unavailable.'}
-          </p>
-          <p className="chunk-seq">Chunk {chunk.seq}</p>
-          {chunk.context_header && <p className="context-header">{chunk.context_header}</p>}
-          <pre className="chunk-content">{displayChunkText(chunk.content)}</pre>
-          {figures.length > 0 && (
-            <div className="chunk-figures">
-              {figures.map((figure) => (
-                <figure className="chunk-figure" key={figure.id}>
-                  {figure.status === 'ready' && figure.url ? (
-                    <img src={figure.url} alt={figure.alt} />
-                  ) : figure.status === 'missing' ? (
-                    <p className="figure-unavailable">Figure not available</p>
-                  ) : (
-                    <p className="status">Loading Figure…</p>
-                  )}
-                  {figure.alt && <figcaption>{figure.alt}</figcaption>}
-                </figure>
-              ))}
+    <Sheet open onOpenChange={(open) => !open && onClose()} modal={isMobile}>
+      <SheetContent
+        side={isMobile ? 'bottom' : 'right'}
+        overlay={isMobile}
+        showCloseButton={false}
+        onInteractOutside={(event) => {
+          if (!isMobile) event.preventDefault();
+        }}
+        onOpenAutoFocus={(event) => {
+          if (!isMobile) event.preventDefault();
+        }}
+        onCloseAutoFocus={(event) => {
+          if (!isMobile) event.preventDefault();
+        }}
+        className={
+          isMobile ? 'max-h-[85vh]' : 'w-full md:w-(--source-panel-width) md:max-w-(--source-panel-width)'
+        }
+      >
+        <SheetHeader className="flex-row items-center justify-between gap-3 border-b">
+          <SheetTitle>Source {source.marker}</SheetTitle>
+          <SheetDescription className="sr-only">
+            The cited Chunk, its Document and its Figures.
+          </SheetDescription>
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            Close
+          </Button>
+        </SheetHeader>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6">
+          {loading && <p className="text-sm text-muted-foreground">Loading source…</p>}
+          {error && (
+            <p className="text-sm text-destructive" role="alert">
+              {error}
+            </p>
+          )}
+          {chunk && (
+            <div className="space-y-3">
+              <p className="font-medium">
+                {sourceDocument
+                  ? `${sourceDocument.title} (${sourceDocument.file_name})`
+                  : 'Document details unavailable.'}
+              </p>
+              <p className="text-sm text-muted-foreground">Chunk {chunk.seq}</p>
+              {chunk.context_header && (
+                <p className="text-sm text-muted-foreground italic">{chunk.context_header}</p>
+              )}
+              <pre className="font-sans text-sm whitespace-pre-wrap break-words">
+                {displayChunkText(chunk.content)}
+              </pre>
+              {figures.length > 0 && (
+                <div className="flex flex-wrap gap-3 pt-2">
+                  {figures.map((figure) => (
+                    <figure className="max-w-full" key={figure.id}>
+                      {figure.status === 'ready' && figure.url ? (
+                        <img
+                          className="max-h-64 max-w-full rounded-md border object-contain"
+                          src={figure.url}
+                          alt={figure.alt}
+                        />
+                      ) : figure.status === 'missing' ? (
+                        <p className="text-sm text-muted-foreground italic">Figure not available</p>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">Loading Figure…</p>
+                      )}
+                      {figure.alt && (
+                        <figcaption className="mt-1 text-xs text-muted-foreground">
+                          {figure.alt}
+                        </figcaption>
+                      )}
+                    </figure>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
-      )}
-    </aside>
+      </SheetContent>
+    </Sheet>
   );
 }

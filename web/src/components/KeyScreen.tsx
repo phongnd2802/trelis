@@ -3,6 +3,16 @@ import { useState, type FormEvent } from 'react';
 import { describeError, getMe } from '../api/client';
 import { saveApiKey } from '../storage';
 import type { Principal } from '../types';
+import { Button } from './ui/button';
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from './ui/card';
+import { Input } from './ui/input';
+import { Label } from './ui/label';
 
 interface KeyScreenProps {
   onAuthorized: (key: string, principal: Principal) => void;
@@ -41,29 +51,37 @@ export function KeyScreen({ onAuthorized, message = '' }: KeyScreenProps) {
   const shownMessage = error || message;
 
   return (
-    <main className="key-screen">
-      <section className="key-card">
-        <h1>Trelis</h1>
-        <p>Ask questions across the Documents you can read.</p>
-        <form onSubmit={handleSubmit}>
-          <label htmlFor="api-key">API key</label>
-          <input
-            id="api-key"
-            type="password"
-            value={key}
-            autoComplete="off"
-            onChange={(event) => setKey(event.target.value)}
-          />
-          <button type="submit" disabled={busy}>
-            {busy ? 'Checking…' : 'Continue'}
-          </button>
-        </form>
-        {shownMessage && (
-          <p className="error" role="alert">
-            {shownMessage}
-          </p>
-        )}
-      </section>
+    <main className="flex min-h-svh items-center justify-center bg-muted/30 p-6">
+      <Card className="w-full max-w-md">
+        <CardHeader>
+          <CardTitle>
+            <h1 className="text-2xl">Trelis</h1>
+          </CardTitle>
+          <CardDescription>Ask questions across the Documents you can read.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <form className="space-y-4" onSubmit={handleSubmit}>
+            <div className="space-y-2">
+              <Label htmlFor="api-key">API key</Label>
+              <Input
+                id="api-key"
+                type="password"
+                value={key}
+                autoComplete="off"
+                onChange={(event) => setKey(event.target.value)}
+              />
+            </div>
+            <Button type="submit" className="w-full" disabled={busy}>
+              {busy ? 'Checking…' : 'Continue'}
+            </Button>
+          </form>
+          {shownMessage && (
+            <p className="text-sm text-destructive" role="alert">
+              {shownMessage}
+            </p>
+          )}
+        </CardContent>
+      </Card>
     </main>
   );
 }

@@ -1,9 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 
 import { App } from './App';
 import { jsonResponse, stubFetch } from './test/http';
+import { stubSystemTheme } from './test/ui';
 
 const principal = { id: 'principal-1', name: 'alice', operator: false, groups: [] };
 
@@ -45,5 +46,17 @@ describe('App', () => {
       'Your API key is no longer valid. Enter it again.',
     );
     expect(localStorage.getItem('trelis.apiKey')).toBeNull();
+  });
+
+  it('follows the system theme on the key screen', () => {
+    const system = stubSystemTheme(false);
+    render(<App />);
+
+    expect(screen.getByLabelText('API key')).toBeInTheDocument();
+    expect(document.documentElement).not.toHaveClass('dark');
+
+    act(() => system.setDark(true));
+
+    expect(document.documentElement).toHaveClass('dark');
   });
 });

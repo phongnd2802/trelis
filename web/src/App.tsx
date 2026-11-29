@@ -4,6 +4,7 @@ import { describeError, getMe, isUnauthorized } from './api/client';
 import { AskScreen } from './components/AskScreen';
 import { KeyScreen } from './components/KeyScreen';
 import { clearApiKey, readApiKey } from './storage';
+import { useTheme } from './theme';
 import type { Principal } from './types';
 
 const EXPIRED_KEY = 'Your API key is no longer valid. Enter it again.';
@@ -13,6 +14,8 @@ const EXPIRED_KEY = 'Your API key is no longer valid. Enter it again.';
  * screen once the Principal is known.
  */
 export function App() {
+  // Keep the theme applied on every screen.
+  useTheme();
   const [apiKey, setApiKey] = useState<string | null>(() => readApiKey());
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [checking, setChecking] = useState(() => readApiKey() !== null);
@@ -69,7 +72,11 @@ export function App() {
   }, [signOut]);
 
   if (apiKey && checking) {
-    return <p className="loading">Checking your key…</p>;
+    return (
+      <p className="flex min-h-svh items-center justify-center text-muted-foreground">
+        Checking your key…
+      </p>
+    );
   }
   if (apiKey && principal) {
     return (
