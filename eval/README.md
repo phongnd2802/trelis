@@ -461,6 +461,26 @@ with the embedding role routed through the proxy, and keeps both running in
 the background. Add `--rerank` to route the rerank role too, so a
 `bm25+dense+rerank` run records and replays its rerank calls as well:
 
+For an answer run, add `--chat` to route Trelis's chat role (answers,
+agent steps, query rewrite, decomposition and HyDE) and `--judge` to route the
+harness's judge. Then every model call an answer run makes is paid once and
+replays for free:
+
+```sh
+set -a; . .local/eval.env; set +a          # the judge's provider and key
+scripts/eval-stack.sh up record --chat --judge
+export TRELIS_EVAL_JUDGE_BASE_URL=http://127.0.0.1:4100/judge   # `up` prints this line
+uv run --project eval trelis-eval answer run ... --model-mode record
+# Later: the same run from fixtures, no provider calls.
+scripts/eval-stack.sh down && scripts/eval-stack.sh up replay --chat --judge
+```
+
+With `--chat`, the chat provider is the one `TRELIS_MODELS_CHAT_BASE_URL`
+names, or `EVAL_CHAT_UPSTREAM`. With `--judge`, it is
+`TRELIS_EVAL_JUDGE_BASE_URL`'s provider, or `EVAL_JUDGE_UPSTREAM`, read before
+`up` repoints it. Without `--chat`, `up` warns that chat calls reach the
+provider unrecorded.
+
 ```sh
 # First run of a new question set: pay each query embedding once. With
 # --rerank, each rerank call is paid once too.

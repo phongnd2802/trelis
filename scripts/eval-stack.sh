@@ -3,7 +3,9 @@
 # with its embedding role routed through the record/replay model proxy (#41),
 # so a paid embedding is made once and every later run replays it for free.
 # `--rerank` routes the rerank role the same way (#157), so a rerank call is
-# paid once and replayed after that.
+# paid once and replayed after that. `--chat` routes the chat role (answers,
+# agent steps, query rewrite, decomposition, HyDE), and `--judge` routes the
+# harness's judge, so an answer run is paid once and replays for free.
 # It serves the dev database (the ingested Benchmark Corpus) on :8080, in
 # place of `make dev`, and runs in the background until `down`.
 #
@@ -15,8 +17,8 @@
 # model will be paid (record) or miss (replay).
 #
 # Usage:
-#   scripts/eval-stack.sh up record [--rerank]   # paid calls go upstream once and are stored
-#   scripts/eval-stack.sh up replay [--rerank]   # fixtures only: a missing one is an error, no key needed
+#   scripts/eval-stack.sh up record [--rerank] [--chat] [--judge]   # paid calls go upstream once and are stored
+#   scripts/eval-stack.sh up replay [--rerank] [--chat] [--judge]   # fixtures only: a missing one is an error
 #   scripts/eval-stack.sh down
 #   scripts/eval-stack.sh status
 #
@@ -37,6 +39,15 @@
 #                            Trelis sends and the proxy forwards
 #   TRELIS_MODELS_RERANK_API_KEY     record mode with --rerank: the same for
 #                            the rerank provider
+#   EVAL_CHAT_UPSTREAM       record mode's chat provider, read with --chat
+#                            (default TRELIS_MODELS_CHAT_BASE_URL)
+#   TRELIS_MODELS_CHAT_API_KEY       record mode with --chat: the chat key
+#   EVAL_JUDGE_UPSTREAM      record mode's judge provider, read with --judge
+#                            (default TRELIS_EVAL_JUDGE_BASE_URL: export
+#                            .local/eval.env before `up`). `up` then prints the
+#                            TRELIS_EVAL_JUDGE_BASE_URL the harness must use;
+#                            the harness still sends TRELIS_EVAL_JUDGE_API_KEY.
+#   TRELIS_EVAL_JUDGE_MODEL  the judge model `up` reports for --judge
 #   TRELIS_MODELS_<ROLE>_MODEL  the model Trelis will send for a routed role;
 #                            `up` reports it, falling back to that role's
 #                            `model:` under `models:` in config/trelis.yaml
@@ -103,6 +114,11 @@ wait_for() {
 # role's `model:` under `models:` in config/trelis.yaml, otherwise nothing.
 role_model() {
   local name value
+  if [ "$1" = judge ]; then
+    # The harness's judge, not the service's models.judge role.
+    printf '%s\n' "${TRELIS_EVAL_JUDGE_MODEL:-}"
+    return
+  fi
   name="TRELIS_MODELS_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_MODEL"
   value=${!name:-}
   if [ -n "$value" ]; then
@@ -194,16 +210,21 @@ role_models() {
 cmd=${1:-}
 case "$cmd" in
   up)
-    [ $# -ge 2 ] && [ $# -le 3 ] || usage
+    [ $# -ge 2 ] || usage
     mode=$2
     rerank=false
+    chat=false
+    judge=false
     case "$mode" in record|replay) ;; *) usage ;; esac
-    if [ $# -eq 3 ]; then
-      case "$3" in
+    shift 2
+    for flag in "$@"; do
+      case "$flag" in
         --rerank) rerank=true ;;
+        --chat) chat=true ;;
+        --judge) judge=true ;;
         *) usage ;;
       esac
-    fi
+    done
     # Export .local/models.env for `up`: a variable already in the environment
     # wins over the file, unlike `make dev`. A `bash -e` child does the source
     # because errexit is ignored in a command substitution tested by `||`, and
@@ -245,6 +266,35 @@ case "$cmd" in
         echo "eval-stack.sh: warning: rerank is configured but not routed through the proxy, so rerank calls reach the provider unrecorded; pass --rerank" >&2
       fi
     fi
+    # The chat role's and the harness judge's real providers are read before
+    # the proxy URLs replace them. A base URL that already points at the proxy
+    # (left exported by an earlier `up`) would make the proxy call itself.
+    chat_upstream=${EVAL_CHAT_UPSTREAM:-${TRELIS_MODELS_CHAT_BASE_URL:-}}
+    judge_upstream=${EVAL_JUDGE_UPSTREAM:-${TRELIS_EVAL_JUDGE_BASE_URL:-}}
+    if [ "$chat" = true ] && [ "$mode" = record ]; then
+      if [ -z "$chat_upstream" ]; then
+        echo "eval-stack.sh: record mode with --chat needs the chat provider in EVAL_CHAT_UPSTREAM or TRELIS_MODELS_CHAT_BASE_URL" >&2; exit 1
+      fi
+      case "$chat_upstream" in
+        "http://$proxy_addr"*) echo "eval-stack.sh: the chat upstream $chat_upstream is the proxy itself; set EVAL_CHAT_UPSTREAM to the provider" >&2; exit 1 ;;
+      esac
+      if [ -z "${TRELIS_MODELS_CHAT_API_KEY:-}" ]; then
+        echo "eval-stack.sh: record mode with --chat needs TRELIS_MODELS_CHAT_API_KEY for the upstream provider" >&2; exit 1
+      fi
+    fi
+    if [ "$judge" = true ] && [ "$mode" = record ]; then
+      if [ -z "$judge_upstream" ]; then
+        echo "eval-stack.sh: record mode with --judge needs the judge provider in EVAL_JUDGE_UPSTREAM or TRELIS_EVAL_JUDGE_BASE_URL (export .local/eval.env first)" >&2; exit 1
+      fi
+      case "$judge_upstream" in
+        "http://$proxy_addr"*) echo "eval-stack.sh: the judge upstream $judge_upstream is the proxy itself; set EVAL_JUDGE_UPSTREAM to the provider" >&2; exit 1 ;;
+      esac
+    fi
+    if [ "$chat" = false ]; then
+      if [ -n "${TRELIS_MODELS_CHAT_BASE_URL:-}" ] || grep -Eq '^[[:space:]]+chat:' config/trelis.yaml; then
+        echo "eval-stack.sh: warning: chat is configured but not routed through the proxy, so answer and query-rewrite calls reach the provider unrecorded and every re-run pays for them; pass --chat" >&2
+      fi
+    fi
     mkdir -p "$state" "$fixtures"
 
     uv sync --project eval -q
@@ -258,6 +308,12 @@ case "$cmd" in
     routed_roles=(embedding)
     if [ "$rerank" = true ]; then
       routed_roles+=(rerank)
+    fi
+    if [ "$chat" = true ]; then
+      routed_roles+=(chat)
+    fi
+    if [ "$judge" = true ]; then
+      routed_roles+=(judge)
     fi
     echo "model and recorded fixtures per routed role:" >&2
     for role in "${routed_roles[@]}"; do
@@ -288,6 +344,12 @@ case "$cmd" in
       if [ "$rerank" = true ]; then
         proxy_args+=(--upstream "rerank=$rerank_upstream")
       fi
+      if [ "$chat" = true ]; then
+        proxy_args+=(--upstream "chat=$chat_upstream")
+      fi
+      if [ "$judge" = true ]; then
+        proxy_args+=(--upstream "judge=$judge_upstream")
+      fi
     fi
     nohup eval/.venv/bin/trelis-eval "${proxy_args[@]}" > "$state/proxy.log" 2>&1 &
     echo $! > "$state/proxy.pid"
@@ -299,6 +361,9 @@ case "$cmd" in
     if [ "$rerank" = true ]; then
       export TRELIS_MODELS_RERANK_BASE_URL="http://$proxy_addr/rerank"
     fi
+    if [ "$chat" = true ]; then
+      export TRELIS_MODELS_CHAT_BASE_URL="http://$proxy_addr/chat"
+    fi
     nohup "$state/trelis" -config config/trelis.yaml > "$state/trelis.log" 2>&1 &
     echo $! > "$state/trelis.pid"
     wait_for 90 "Trelis at $trelis_url/readyz" curl -fsS -m 2 "$trelis_url/readyz"
@@ -307,12 +372,20 @@ case "$cmd" in
     if [ "$rerank" = true ]; then
       routes="$routes, rerank via http://$proxy_addr/rerank"
     fi
+    if [ "$chat" = true ]; then
+      routes="$routes, chat via http://$proxy_addr/chat"
+    fi
     cat >&2 <<EOF
 eval stack up ($mode): Trelis $trelis_url, $routes
 fixtures: $fixtures ($(find "$fixtures" -type f -name '*.json' | wc -l) recorded)
 for trelis-eval runs: export TRELIS_EVAL_MODEL_MODE=$mode
 logs: $state/trelis.log, $state/proxy.log; stop with scripts/eval-stack.sh down
 EOF
+    if [ "$judge" = true ]; then
+      # The judge is the harness's model, not a Trelis role, so the shell that
+      # runs trelis-eval points it at the proxy.
+      echo "for the harness's judge: export TRELIS_EVAL_JUDGE_BASE_URL=http://$proxy_addr/judge" >&2
+    fi
     ;;
   down)
     [ $# -eq 1 ] || usage

@@ -24,7 +24,7 @@ from trelis_eval.ablation_run import (
     load_manifest,
     run_answer_ablation,
 )
-from trelis_eval.access import load_access_set
+from trelis_eval.access import load_access_set, principal_keys
 from trelis_eval.adversarial import load_adversarial_set
 from trelis_eval.cli import main
 from trelis_eval.client import TrelisClient
@@ -548,6 +548,55 @@ def test_the_setup_script_writes_private_keys_without_printing_them_and_reruns(t
     removals = (Path(str(fake) + ".state") / "removals").read_text(encoding="utf-8")
     assert "finance\teve" in removals
     assert "finance\talice" not in removals
+
+
+def test_the_harness_reads_every_key_the_setup_script_writes(tmp_path):
+    """The script's .env and the harness's key lookup agree on the variable names.
+
+    Each half has its own tests, and both passed while the script wrote
+    TRELIS_EVAL_KEY_TRELIS_EVAL_KEY_<NAME>: this one feeds the script's file,
+    exported by a shell as the README says, straight into principal_keys.
+    """
+    set_dir = write_set(tmp_path)
+    fake = write_fake_admin(tmp_path)
+    env_out = tmp_path / "eval-access.env"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        subprocess.run(
+            [
+                "bash",
+                "scripts/eval-access-setup.sh",
+                "--set",
+                str(set_dir),
+                "--env-out",
+                str(env_out),
+            ],
+            cwd=REPO_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "TRELIS_BIN": str(fake),
+                "TRELIS_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+            },
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    exported = subprocess.run(
+        ["bash", "-c", 'set -a; . "$1"; set +a; env -0', "bash", str(env_out)],
+        check=True,
+        capture_output=True,
+        env={"PATH": os.environ["PATH"]},
+    ).stdout.decode()
+    environment = dict(item.split("=", 1) for item in exported.split("\0") if "=" in item)
+    names = [principal.name for principal in load_access_set(set_dir).principals]
+
+    assert principal_keys(names, environment) == {name: f"SECRET-{name}" for name in names}
 
 
 def test_the_setup_script_fails_loudly_when_it_cannot_read_membership(tmp_path):
