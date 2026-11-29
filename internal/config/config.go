@@ -37,6 +37,7 @@ type Config struct {
 	Figures      Figures      `mapstructure:"figures"`
 	Conversation Conversation `mapstructure:"conversation"`
 	Agent        Agent        `mapstructure:"agent"`
+	MCP          MCP          `mapstructure:"mcp"`
 	Reconciler   Reconciler   `mapstructure:"reconciler"`
 	Log          Log          `mapstructure:"log"`
 }
@@ -234,6 +235,7 @@ func (c *Config) validate() error {
 	errs = append(errs, c.Figures.validate()...)
 	errs = append(errs, c.Conversation.validate()...)
 	errs = append(errs, c.Agent.validate()...)
+	errs = append(errs, c.MCP.validate()...)
 	errs = append(errs, c.Reconciler.validate()...)
 	errs = append(errs, c.Log.validate()...)
 

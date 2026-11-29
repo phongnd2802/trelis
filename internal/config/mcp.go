@@ -1,0 +1,158 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// DefaultMCPTimeout bounds connecting to an MCP server and each External Tool
+// call when a server leaves timeout out.
+const DefaultMCPTimeout = 30 * time.Second
+
+// The transports an MCP server entry may name.
+const (
+	// MCPTransportStdio spawns command with args and speaks MCP over its
+	// standard input and output.
+	MCPTransportStdio = "stdio"
+	// MCPTransportHTTP speaks streamable HTTP at url.
+	MCPTransportHTTP = "http"
+)
+
+// maxMCPToolNameLength is the chat API's limit on a function name, which the
+// agent-facing <server>__<tool> name must fit.
+const maxMCPToolNameLength = 64
+
+// mcpNamePattern is what a server and tool name may contain. The
+// agent-facing name joins a server and a tool with two underscores, so a name
+// containing "__" is rejected separately and the two can never collide.
+var mcpNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// MCP is the allow-list of MCP servers whose tools an Agent Answer may call.
+// A server that is not listed is never contacted, and only the tools named
+// under a listed server are offered.
+type MCP struct {
+	Servers []MCPServer `mapstructure:"servers"`
+}
+
+// MCPServer is one allow-listed MCP server and the tools its Agent Answer may
+// call.
+type MCPServer struct {
+	// Name identifies the server in config and prefixes every External
+	// Tool's agent-facing name: <name>__<tool>.
+	Name string `mapstructure:"name"`
+	// Transport is stdio or http.
+	Transport string `mapstructure:"transport"`
+	// Command and Args start the stdio server. They are not used by http.
+	Command string   `mapstructure:"command"`
+	Args    []string `mapstructure:"args"`
+	// URL is the streamable HTTP endpoint of an http server.
+	URL string `mapstructure:"url"`
+	// Tools are the server-side tool names this config allows. A tool the
+	// server offers but this list leaves out is never offered to the model.
+	Tools []string `mapstructure:"tools"`
+	// Timeout bounds connecting to the server and each External Tool call.
+	// Nil means DefaultMCPTimeout; a set value must be greater than zero.
+	Timeout *time.Duration `mapstructure:"timeout"`
+}
+
+// TimeoutOrDefault is how long connecting to the server and each External
+// Tool call may take.
+func (s MCPServer) TimeoutOrDefault() time.Duration {
+	if s.Timeout == nil {
+		return DefaultMCPTimeout
+	}
+	return *s.Timeout
+}
+
+func init() {
+	defaults["mcp.servers"] = []any{}
+}
+
+// validate reports why the MCP allow-list cannot run as written. Every error
+// names the server's position and the offending key, since a list has no
+// stable key of its own.
+func (m MCP) validate() []error {
+	var errs []error
+	firstIndex := make(map[string]int, len(m.Servers))
+	for i, server := range m.Servers {
+		key := fmt.Sprintf("mcp.servers[%d]", i)
+		errs = append(errs, server.validate(key)...)
+		if server.Name == "" {
+			continue
+		}
+		if first, duplicate := firstIndex[server.Name]; duplicate {
+			errs = append(errs, fmt.Errorf("%s.name %q is already used by mcp.servers[%d]", key, server.Name, first))
+			continue
+		}
+		firstIndex[server.Name] = i
+	}
+	return errs
+}
+
+func (s MCPServer) validate(key string) []error {
+	var errs []error
+	switch {
+	case strings.TrimSpace(s.Name) == "":
+		errs = append(errs, fmt.Errorf("%s.name is required", key))
+	case !mcpNamePattern.MatchString(s.Name):
+		errs = append(errs, fmt.Errorf("%s.name %q must match %s", key, s.Name, mcpNamePattern))
+	case strings.Contains(s.Name, "__"):
+		errs = append(errs, fmt.Errorf("%s.name %q must not contain \"__\"", key, s.Name))
+	}
+
+	switch s.Transport {
+	case MCPTransportStdio:
+		if strings.TrimSpace(s.Command) == "" {
+			errs = append(errs, fmt.Errorf("%s.command is required for a stdio server", key))
+		}
+		if s.URL != "" {
+			errs = append(errs, fmt.Errorf("%s.url must not be set for a stdio server", key))
+		}
+	case MCPTransportHTTP:
+		if strings.TrimSpace(s.URL) == "" {
+			errs = append(errs, fmt.Errorf("%s.url is required for an http server", key))
+		} else if u, err := url.Parse(s.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("%s.url %q must be an absolute http(s) URL", key, s.URL))
+		}
+		if s.Command != "" {
+			errs = append(errs, fmt.Errorf("%s.command must not be set for an http server", key))
+		}
+		if len(s.Args) > 0 {
+			errs = append(errs, fmt.Errorf("%s.args must not be set for an http server", key))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("%s.transport must be %q or %q, got %q",
+			key, MCPTransportStdio, MCPTransportHTTP, s.Transport))
+	}
+
+	if len(s.Tools) == 0 {
+		errs = append(errs, fmt.Errorf("%s.tools must list at least one tool", key))
+	}
+	seen := make(map[string]struct{}, len(s.Tools))
+	for i, tool := range s.Tools {
+		toolKey := fmt.Sprintf("%s.tools[%d]", key, i)
+		if !mcpNamePattern.MatchString(tool) {
+			errs = append(errs, fmt.Errorf("%s %q must match %s", toolKey, tool, mcpNamePattern))
+		}
+		if strings.Contains(tool, "__") {
+			errs = append(errs, fmt.Errorf("%s %q must not contain \"__\"", toolKey, tool))
+		}
+		if _, duplicate := seen[tool]; duplicate {
+			errs = append(errs, fmt.Errorf("%s %q is listed twice", toolKey, tool))
+			continue
+		}
+		seen[tool] = struct{}{}
+		if len(s.Name)+len("__")+len(tool) > maxMCPToolNameLength {
+			errs = append(errs, fmt.Errorf("%s %q makes the External Tool name %q longer than %d characters",
+				toolKey, tool, s.Name+"__"+tool, maxMCPToolNameLength))
+		}
+	}
+
+	if s.Timeout != nil && *s.Timeout <= 0 {
+		errs = append(errs, fmt.Errorf("%s.timeout must be greater than 0, got %v", key, *s.Timeout))
+	}
+	return errs
+}

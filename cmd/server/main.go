@@ -45,6 +45,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/handler"
 	"github.com/phongnd2802/trelis/internal/ingest"
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/mcpclient"
 	"github.com/phongnd2802/trelis/internal/models/chat"
 	"github.com/phongnd2802/trelis/internal/models/embedding"
 	"github.com/phongnd2802/trelis/internal/models/rerank"
@@ -163,6 +164,53 @@ func startReconciler(ctx context.Context, svc interfaces.ReconcileService, inter
 		cancel()
 		<-stopped
 	}
+}
+
+// dialExternalTools connects to each allow-listed MCP server and returns the
+// External Tools to register after the built-in tools, plus a function that
+// closes the sessions. A server that cannot be reached, and a configured tool
+// the server does not offer, are skipped with a warning.
+func dialExternalTools(ctx context.Context, servers []config.MCPServer) ([]interfaces.AgentTool, func()) {
+	var (
+		tools    []interfaces.AgentTool
+		sessions []*mcpclient.Session
+	)
+	for _, server := range servers {
+		session, err := mcpclient.Dial(ctx, server)
+		if err != nil {
+			logMCPFailure(ctx, "mcp: server skipped", server.Name, err)
+			continue
+		}
+		sessions = append(sessions, session)
+		for _, toolName := range session.MissingTools() {
+			logger.Ctx(ctx).Warn("mcp: configured tool not offered",
+				zap.String("server", server.Name), zap.String("tool", toolName))
+		}
+		tools = append(tools, session.Tools()...)
+		logger.Ctx(ctx).Info("mcp: server connected",
+			zap.String("server", server.Name), zap.Int("tools", len(session.Tools())))
+	}
+	return tools, func() {
+		for _, session := range sessions {
+			if err := session.Close(); err != nil {
+				logMCPFailure(ctx, "mcp: closing server session failed", session.Name(), err)
+			}
+		}
+	}
+}
+
+// logMCPFailure logs a fixed cause for an MCP connection failure. The server's
+// error message can carry content, so it is never logged.
+func logMCPFailure(ctx context.Context, message, server string, err error) {
+	failure := mcpclient.Classify(err)
+	fields := []zap.Field{
+		zap.String("server", server),
+		zap.String("cause", failure.Cause),
+	}
+	if failure.Cause == mcpclient.CauseServerError {
+		fields = append(fields, zap.Int64("code", failure.Code))
+	}
+	logger.Ctx(ctx).Warn(message, fields...)
 }
 
 // readyTimeout bounds each dependency probe behind /readyz.
@@ -350,13 +398,18 @@ func run(configPath string, args []string) (err error) {
 		service.WithHistoryBudget(cfg.Conversation.HistoryBudget))
 	chunkReader := repository.NewChunkReader(dbStore)
 	// The Agent Answer registry is built from the same retrieval service and
-	// Chunk reader the routes use; later tickets add their tools here.
+	// Chunk reader the routes use, plus the External Tools of every reachable
+	// MCP server the config allow-lists.
 	var agentEngine interfaces.AgentEngine
 	if chatRole != nil {
-		registry := agent.NewRegistry(
+		tools := []interfaces.AgentTool{
 			agent.NewChunkSearchTool(retrievalService),
 			agent.NewDocumentReadTool(chunkReader),
-		)
+		}
+		externalTools, closeExternalTools := dialExternalTools(ctx, cfg.MCP.Servers)
+		defer closeExternalTools()
+		tools = append(tools, externalTools...)
+		registry := agent.NewRegistry(tools...)
 		agentEngine = agent.NewEngine(registry, chatRole, cfg.Agent.MaxSteps)
 	}
 	retrieval := handler.NewRetrievalHandler(retrievalService)

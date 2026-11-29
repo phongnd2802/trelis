@@ -252,6 +252,29 @@ func start(t *testing.T) *trelis {
 // harness's own.
 func startWith(t *testing.T, extraEnv ...string) *trelis {
 	t.Helper()
+	return startWithConfig(t, deps.config, extraEnv...)
+}
+
+// startWithMCP starts Trelis with an mcp block appended to the harness
+// config. A list of servers cannot be set through TRELIS_* env, so the block
+// goes into a copy of the config file in the test's temporary directory.
+func startWithMCP(t *testing.T, mcpBlock string, extraEnv ...string) *trelis {
+	t.Helper()
+	base, err := os.ReadFile(deps.config)
+	if err != nil {
+		t.Fatalf("read harness config: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "trelis.yaml")
+	if err := os.WriteFile(path, append(base, []byte("\n"+mcpBlock)...), 0o600); err != nil {
+		t.Fatalf("write config with mcp block: %v", err)
+	}
+	return startWithConfig(t, path, extraEnv...)
+}
+
+// startWithConfig is startWith with the config file path chosen by the
+// caller.
+func startWithConfig(t *testing.T, configPath string, extraEnv ...string) *trelis {
+	t.Helper()
 	tr := &trelis{provider: modeltest.NewFakeProvider(t)}
 	dbname := freshDatabase(t)
 	tr.bucket = strings.ReplaceAll(dbname, "_", "-")
@@ -259,7 +282,7 @@ func startWith(t *testing.T, extraEnv ...string) *trelis {
 	tr.taskQueue = dbname
 	tr.env = append(trelisEnv(dbname, tr.bucket, tr.provider.URL()), extraEnv...)
 
-	cmd := exec.Command(deps.binary, "-config", deps.config)
+	cmd := exec.Command(deps.binary, "-config", configPath)
 	cmd.Env = tr.env
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

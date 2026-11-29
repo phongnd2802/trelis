@@ -959,3 +959,241 @@ func TestLoadRejectsInvalidAgentMaxSteps(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPDefaultsToNoServers(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 0 {
+		t.Errorf("MCP.Servers = %+v, want no servers", cfg.MCP.Servers)
+	}
+}
+
+func TestMCPBlockLoadsFromYAML(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML+`
+mcp:
+  servers:
+    - name: fetch
+      transport: stdio
+      command: uvx
+      args: [mcp-server-fetch]
+      tools: [fetch]
+    - name: docs
+      transport: http
+      url: http://docs-mcp:8000/mcp
+      tools: [search]
+      timeout: 5s
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 2 {
+		t.Fatalf("MCP.Servers = %+v, want two servers", cfg.MCP.Servers)
+	}
+	fetch := cfg.MCP.Servers[0]
+	if fetch.Name != "fetch" || fetch.Transport != MCPTransportStdio || fetch.Command != "uvx" ||
+		len(fetch.Args) != 1 || fetch.Args[0] != "mcp-server-fetch" ||
+		len(fetch.Tools) != 1 || fetch.Tools[0] != "fetch" {
+		t.Errorf("fetch server = %+v, want the stdio entry from YAML", fetch)
+	}
+	if got := fetch.TimeoutOrDefault(); got != DefaultMCPTimeout {
+		t.Errorf("fetch timeout = %v, want the %v default", got, DefaultMCPTimeout)
+	}
+	docs := cfg.MCP.Servers[1]
+	if docs.Name != "docs" || docs.Transport != MCPTransportHTTP ||
+		docs.URL != "http://docs-mcp:8000/mcp" || docs.TimeoutOrDefault() != 5*time.Second {
+		t.Errorf("docs server = %+v, want the http entry from YAML", docs)
+	}
+}
+
+func TestLoadRejectsInvalidMCPConfig(t *testing.T) {
+	block := func(server string) string {
+		return validYAML + "mcp:\n  servers:\n" + server
+	}
+	cases := []struct {
+		name    string
+		yaml    string
+		wantMsg string
+	}{
+		{
+			name: "missing name",
+			yaml: block(`    - transport: stdio
+      command: uvx
+      tools: [fetch]
+`),
+			wantMsg: "mcp.servers[0].name",
+		},
+		{
+			name: "invalid name",
+			yaml: block(`    - name: "bad name"
+      transport: stdio
+      command: uvx
+      tools: [fetch]
+`),
+			wantMsg: "mcp.servers[0].name",
+		},
+		{
+			name: "server name contains a double underscore",
+			yaml: block(`    - name: "a__b"
+      transport: stdio
+      command: uvx
+      tools: [c]
+`),
+			wantMsg: "mcp.servers[0].name",
+		},
+		{
+			name: "duplicate name",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: [fetch]
+    - name: fetch
+      transport: http
+      url: http://docs-mcp:8000/mcp
+      tools: [search]
+`),
+			wantMsg: "mcp.servers[1].name",
+		},
+		{
+			name: "unknown transport",
+			yaml: block(`    - name: fetch
+      transport: grpc
+      command: uvx
+      tools: [fetch]
+`),
+			wantMsg: "mcp.servers[0].transport",
+		},
+		{
+			name: "stdio without command",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      tools: [fetch]
+`),
+			wantMsg: "mcp.servers[0].command",
+		},
+		{
+			name: "stdio with url",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      url: http://docs-mcp:8000/mcp
+      tools: [fetch]
+`),
+			wantMsg: "mcp.servers[0].url",
+		},
+		{
+			name: "http without url",
+			yaml: block(`    - name: docs
+      transport: http
+      tools: [search]
+`),
+			wantMsg: "mcp.servers[0].url",
+		},
+		{
+			name: "http with relative url",
+			yaml: block(`    - name: docs
+      transport: http
+      url: /mcp
+      tools: [search]
+`),
+			wantMsg: "mcp.servers[0].url",
+		},
+		{
+			name: "http with command",
+			yaml: block(`    - name: docs
+      transport: http
+      url: http://docs-mcp:8000/mcp
+      command: uvx
+      tools: [search]
+`),
+			wantMsg: "mcp.servers[0].command",
+		},
+		{
+			name: "http with args",
+			yaml: block(`    - name: docs
+      transport: http
+      url: http://docs-mcp:8000/mcp
+      args: [mcp-server-fetch]
+      tools: [search]
+`),
+			wantMsg: "mcp.servers[0].args",
+		},
+		{
+			name: "no tools",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: []
+`),
+			wantMsg: "mcp.servers[0].tools",
+		},
+		{
+			name: "duplicate tool",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: [fetch, fetch]
+`),
+			wantMsg: "mcp.servers[0].tools[1]",
+		},
+		{
+			name: "invalid tool name",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: ["bad tool"]
+`),
+			wantMsg: "mcp.servers[0].tools[0]",
+		},
+		{
+			name: "tool name contains a double underscore",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: ["b__c"]
+`),
+			wantMsg: "mcp.servers[0].tools[0]",
+		},
+		{
+			name: "agent-facing name too long",
+			yaml: block(`    - name: server
+      transport: stdio
+      command: uvx
+      tools: [a-very-long-tool-name-that-pushes-the-joined-name-over-the-limit]
+`),
+			wantMsg: "mcp.servers[0].tools[0]",
+		},
+		{
+			name: "zero timeout",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: [fetch]
+      timeout: 0s
+`),
+			wantMsg: "mcp.servers[0].timeout",
+		},
+		{
+			name: "negative timeout",
+			yaml: block(`    - name: fetch
+      transport: stdio
+      command: uvx
+      tools: [fetch]
+      timeout: -1s
+`),
+			wantMsg: "mcp.servers[0].timeout",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.yaml))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error %q does not mention %q", err, tc.wantMsg)
+			}
+		})
+	}
+}

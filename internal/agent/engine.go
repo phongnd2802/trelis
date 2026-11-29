@@ -207,15 +207,20 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall, observe func
 
 // toolOutcome turns a tool call's result or failure into the tool message,
 // the sources for its event and the failure text. A *types.AgentToolError and
-// any *errors.AppError with a 4xx code go back to the model; any other error
-// is returned and ends the answer.
+// any *errors.AppError with a 4xx code go back to the model; a tool error's
+// ModelText, when set, is the message the model reads and its Message is the
+// client-facing failure. Any other error is returned and ends the answer.
 func (t *turn) toolOutcome(result *types.AgentToolResult, callErr error) (
 	message string, sources []types.Citation, failure string, err error,
 ) {
 	if callErr != nil {
 		var toolErr *types.AgentToolError
 		if errors.As(callErr, &toolErr) {
-			return toolErr.Message, []types.Citation{}, toolErr.Message, nil
+			message = toolErr.Message
+			if toolErr.ModelText != "" {
+				message = toolErr.ModelText
+			}
+			return message, []types.Citation{}, toolErr.Message, nil
 		}
 		var appErr *apperrors.AppError
 		if errors.As(callErr, &appErr) && appErr.HTTPCode >= 400 && appErr.HTTPCode < 500 {
