@@ -124,6 +124,24 @@ export function getDocument(key: string, documentId: string): Promise<DocumentIn
   return getJSON<DocumentInfo>(`/api/documents/${encodeURIComponent(documentId)}`, key);
 }
 
+/**
+ * Returns the bytes of one Figure of a readable Document, or throws a 404
+ * ApiError. An <img src> cannot send the bearer key, so the panel fetches the
+ * blob and shows it through an object URL.
+ */
+export async function getFigure(
+  key: string,
+  documentId: string,
+  figureId: string,
+): Promise<Blob> {
+  const response = await fetch(
+    `/api/documents/${encodeURIComponent(documentId)}/figures/${encodeURIComponent(figureId)}`,
+    { headers: { Authorization: `Bearer ${key}` } },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+  return response.blob();
+}
+
 /** AnswerHandlers receives the Answer Events of one streamed Pipeline Answer. */
 export interface AnswerHandlers {
   /** onToken receives one raw model delta to append to the answer. */

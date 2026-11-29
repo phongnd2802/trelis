@@ -21,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/phongnd2802/trelis/internal/application/repository"
+	"github.com/phongnd2802/trelis/internal/application/service/file"
+	"github.com/phongnd2802/trelis/internal/application/service/file/filetest"
 	"github.com/phongnd2802/trelis/internal/chunker"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
@@ -80,23 +82,57 @@ func (f *fakeIngestDocuments) GetDocumentUploadID(context.Context, uuid.UUID) (u
 	return f.doc.UploadID, nil
 }
 
-// fakeSourceFile serves one Source File from memory.
+// fakeSourceFile serves one Source File from memory and records the objects
+// ingest writes.
 type fakeSourceFile struct {
 	interfaces.FileService
 	content []byte
+	written map[string][]byte
+	// writtenTypes records the content type each object was written with.
+	writtenTypes map[string]string
 }
 
 func (f *fakeSourceFile) GetFile(context.Context, string) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(f.content)), nil
 }
 
-// fakeDocumentParser returns a fixed Markdown body.
+func (f *fakeSourceFile) PutObject(_ context.Context, key string, data []byte, contentType string) error {
+	if f.written == nil {
+		f.written = map[string][]byte{}
+		f.writtenTypes = map[string]string{}
+	}
+	f.written[key] = bytes.Clone(data)
+	f.writtenTypes[key] = contentType
+	return nil
+}
+
+// fakeDocumentParser returns a fixed Markdown body and image refs.
 type fakeDocumentParser struct {
-	markdown string
+	markdown  string
+	imageRefs []types.ImageRef
 }
 
 func (f *fakeDocumentParser) Parse(context.Context, *types.ParseRequest) (*types.ParseResult, error) {
-	return &types.ParseResult{MarkdownContent: f.markdown}, nil
+	return &types.ParseResult{MarkdownContent: f.markdown, ImageRefs: f.imageRefs}, nil
+}
+
+// figureReplace is one ReplaceFigures call.
+type figureReplace struct {
+	documentID, uploadID uuid.UUID
+	figures              []*types.Figure
+}
+
+// fakeIngestFigures records the Figure sets the service replaces.
+type fakeIngestFigures struct {
+	interfaces.FigureRepository
+	replaced []figureReplace
+}
+
+func (f *fakeIngestFigures) ReplaceFigures(_ context.Context, documentID, uploadID uuid.UUID,
+	figures []*types.Figure,
+) error {
+	f.replaced = append(f.replaced, figureReplace{documentID: documentID, uploadID: uploadID, figures: figures})
+	return nil
 }
 
 // fakeIngestChunks records the Chunk sets the service replaces.
@@ -661,6 +697,260 @@ func TestEmbedBatchAndDocumentDeleteDoNotDeadlock(t *testing.T) {
 		if rows != 0 {
 			t.Errorf("%s holds %d rows for the deleted Document, want 0 by cascade", table, rows)
 		}
+	}
+}
+
+func TestParseAndChunkStoresKeptFiguresAndCitesThemInTheChunks(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		UploadID:  uploadID,
+		Title:     "report.docx",
+		FileName:  "report.docx",
+		FileType:  "docx",
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	image := pngBytes(t, 70, 70)
+	const markdown = "Quarterly report\n\n![Shipping chart](images/image-1.png)\n\nClosing words.\n"
+	documents := &fakeIngestDocuments{doc: doc}
+	chunks := &fakeIngestChunks{}
+	figures := &fakeIngestFigures{}
+	files := &fakeSourceFile{content: []byte("the file's bytes")}
+	svc := NewIngestService(fakeIngestStore{}, documents, chunks, &fakeIngestEvents{}, files,
+		&fakeDocumentParser{
+			markdown: markdown,
+			imageRefs: []types.ImageRef{
+				figureRef("image-1.png", "image/png", image),
+			},
+		}, nil, chunker.DefaultConfig(),
+		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
+
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+		t.Fatalf("ParseAndChunk: %v", err)
+	}
+
+	wantID := uuid.NewSHA1(uploadID, []byte("1"))
+	key := file.FigureKey(documentID, uploadID, 1, "png")
+	if got := files.written[key]; !bytes.Equal(got, image) {
+		t.Errorf("object at %s = %v, want the image bytes", key, got)
+	}
+	if got := files.writtenTypes[key]; got != "image/png" {
+		t.Errorf("object content type = %q, want image/png", got)
+	}
+
+	if len(figures.replaced) != 1 {
+		t.Fatalf("ReplaceFigures ran %d times, want once", len(figures.replaced))
+	}
+	replaced := figures.replaced[0]
+	if replaced.documentID != documentID || replaced.uploadID != uploadID {
+		t.Errorf("ReplaceFigures = %s/%s, want %s/%s", replaced.documentID, replaced.uploadID, documentID, uploadID)
+	}
+	if len(replaced.figures) != 1 {
+		t.Fatalf("ReplaceFigures got %d Figures, want 1", len(replaced.figures))
+	}
+	figure := replaced.figures[0]
+	if figure.ID != wantID || figure.Seq != 1 || figure.DocumentID != documentID || figure.UploadID != uploadID ||
+		figure.MediaType != "image/png" || figure.ObjectKey != key || figure.Alt != "chart" ||
+		figure.Section != "Results" || figure.SizeBytes != int64(len(image)) {
+		t.Errorf("stored Figure = %+v, want the kept image of seq 1", figure)
+	}
+
+	if len(chunks.sets) != 1 {
+		t.Fatalf("ReplaceChunks ran %d times, want once", len(chunks.sets))
+	}
+	var text strings.Builder
+	for _, chunk := range chunks.sets[0].Chunks {
+		text.WriteString(chunk.Content)
+		text.WriteString("\n")
+	}
+	if want := "![Shipping chart](figure:" + wantID.String() + ")"; !strings.Contains(text.String(), want) {
+		t.Errorf("Chunk text = %q, want it to cite %q", text.String(), want)
+	}
+	if strings.Contains(text.String(), "images/") {
+		t.Errorf("Chunk text = %q, want no parser image path left", text.String())
+	}
+}
+
+func TestParseAndChunkWritesTheSameFiguresOnEveryAttempt(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.Migrated(t)
+	store := db.NewStore(pool)
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(doc.ObjectKey, []byte("the file's bytes"), time.Now())
+	image := pngBytes(t, 70, 70)
+	parser := &fakeDocumentParser{
+		markdown:  "Before\n\n![Chart](images/image-1.png)\n\nAfter.\n",
+		imageRefs: []types.ImageRef{figureRef("image-1.png", "image/png", image)},
+	}
+	figures := repository.NewFigureRepository(store)
+	svc := NewIngestService(store, repository.NewDocumentRepository(store),
+		repository.NewChunkRepository(store), repository.NewIngestEventRepository(store),
+		files, parser, nil, chunker.DefaultConfig(),
+		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, attempt); err != nil {
+			t.Fatalf("attempt %d: ParseAndChunk: %v", attempt, err)
+		}
+		figure, err := figures.GetFigure(ctx, doc.ID, uuid.NewSHA1(doc.UploadID, []byte("1")))
+		if err != nil {
+			t.Fatalf("attempt %d: GetFigure: %v", attempt, err)
+		}
+		if figure.Seq != 1 || figure.SizeBytes != int64(len(image)) {
+			t.Errorf("attempt %d: Figure = %+v, want the same seq 1 image", attempt, figure)
+		}
+	}
+
+	// One row, one object: a retry overwrites rather than duplicating.
+	var rows int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM figures WHERE document_id = $1", doc.ID).Scan(&rows); err != nil {
+		t.Fatalf("count figures: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("figures holds %d rows after two attempts, want 1", rows)
+	}
+	key := file.FigureKey(doc.ID, doc.UploadID, 1, "png")
+	var figureKeys int
+	for _, stored := range files.Keys() {
+		if strings.HasPrefix(stored, file.UploadPrefix(doc.ID, doc.UploadID)+"figures/") {
+			figureKeys++
+		}
+	}
+	if figureKeys != 1 {
+		t.Errorf("stored %d Figure objects after two attempts, want 1", figureKeys)
+	}
+	body, err := files.GetFile(ctx, key)
+	if err != nil {
+		t.Fatalf("GetFile(%s): %v", key, err)
+	}
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, image) {
+		t.Errorf("stored object = %v, want the image bytes", got)
+	}
+	chunks, err := repository.NewChunkRepository(store).ListUnembeddedChunks(ctx, doc.ID, 0, 100)
+	if err != nil || len(chunks) == 0 {
+		t.Fatalf("ListUnembeddedChunks = %+v, %v; want the stored Chunks", chunks, err)
+	}
+	var text strings.Builder
+	for _, chunk := range chunks {
+		text.WriteString(chunk.Content)
+		text.WriteString("\n")
+	}
+	if want := "![Chart](figure:" + uuid.NewSHA1(doc.UploadID, []byte("1")).String() + ")"; !strings.Contains(text.String(), want) {
+		t.Errorf("Chunk content = %q, want it to cite %q", text.String(), want)
+	}
+}
+
+func TestParseAndChunkStoresNoFiguresWhenTheyAreOff(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		UploadID:  uploadID,
+		Title:     "report.docx",
+		FileName:  "report.docx",
+		FileType:  "docx",
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	figures := &fakeIngestFigures{}
+	files := &fakeSourceFile{content: []byte("the file's bytes")}
+	svc := NewIngestService(fakeIngestStore{}, &fakeIngestDocuments{doc: doc}, &fakeIngestChunks{},
+		&fakeIngestEvents{}, files,
+		&fakeDocumentParser{
+			markdown:  "![Chart](images/image-1.png)\n",
+			imageRefs: []types.ImageRef{figureRef("image-1.png", "image/png", pngBytes(t, 70, 70))},
+		}, nil, chunker.DefaultConfig(),
+		WithFigures(figures, FigureSettings{Enabled: false}))
+
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+		t.Fatalf("ParseAndChunk: %v", err)
+	}
+	if len(figures.replaced) != 0 {
+		t.Errorf("ReplaceFigures ran %d times with figures off, want never", len(figures.replaced))
+	}
+	if len(files.written) != 0 {
+		t.Errorf("wrote objects %v with figures off, want none", files.written)
+	}
+}
+
+func TestParseAndChunkWritesNoFigureObjectWhenTheMarkdownHasNoChunks(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		UploadID:  uploadID,
+		Title:     "report.docx",
+		FileName:  "report.docx",
+		FileType:  "docx",
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	figures := &fakeIngestFigures{}
+	files := &fakeSourceFile{content: []byte("the file's bytes")}
+	chunks := &fakeIngestChunks{}
+	svc := NewIngestService(fakeIngestStore{}, &fakeIngestDocuments{doc: doc}, chunks,
+		&fakeIngestEvents{}, files,
+		&fakeDocumentParser{
+			markdown:  "\n \n",
+			imageRefs: []types.ImageRef{figureRef("image-1.png", "image/png", pngBytes(t, 70, 70))},
+		}, nil, chunker.DefaultConfig(),
+		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
+
+	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1)
+	var unparseable *types.UnparseableError
+	if !errors.As(err, &unparseable) {
+		t.Fatalf("ParseAndChunk = %v, want *types.UnparseableError for Markdown with no Chunks", err)
+	}
+	if len(files.written) != 0 {
+		t.Errorf("wrote objects %v for a parse that stored no Chunks, want none", files.written)
+	}
+	if len(figures.replaced) != 0 || len(chunks.sets) != 0 {
+		t.Errorf("figured rows or Chunks were replaced for a parse that failed, want neither")
+	}
+}
+
+func TestAFailedChunkWriteLeavesNoFigureRows(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.Migrated(t)
+	store := db.NewStore(pool)
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(doc.ObjectKey, []byte("the file's bytes"), time.Now())
+	svc := NewIngestService(store, repository.NewDocumentRepository(store),
+		&failingChunks{err: errors.New("insert chunk 0: connection reset")},
+		repository.NewIngestEventRepository(store), files,
+		&fakeDocumentParser{
+			markdown:  "![Chart](images/image-1.png)\n",
+			imageRefs: []types.ImageRef{figureRef("image-1.png", "image/png", pngBytes(t, 70, 70))},
+		}, nil, chunker.DefaultConfig(),
+		WithFigures(repository.NewFigureRepository(store), FigureSettings{Enabled: true, MaxPerDocument: 100}))
+
+	if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, 1); err == nil {
+		t.Fatal("ParseAndChunk = nil, want the Chunk insert error")
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM figures WHERE document_id = $1", doc.ID).Scan(&rows); err != nil {
+		t.Fatalf("count figures: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("figures holds %d rows after the rolled-back transaction, want 0", rows)
+	}
+	// The object is written before the transaction on purpose: the retry
+	// overwrites the same key.
+	if _, err := files.GetFile(ctx, file.FigureKey(doc.ID, doc.UploadID, 1, "png")); err != nil {
+		t.Errorf("the Figure object is missing after the failed attempt: %v", err)
 	}
 }
 

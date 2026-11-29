@@ -1255,6 +1255,54 @@ paths:
       summary: Stream a Document's ingest progress
       tags:
       - documents
+  /documents/{id}/figures/{figure_id}:
+    get:
+      description: Streams one Figure of a Document the caller can read. png, jpeg,
+        webp and gif are served inline; anything else, SVG included, is an attachment.
+        Every response is nosniff, sandboxed and not cached. A caller who cannot read
+        the Document, an unknown Figure and a malformed ID answer the same 404.
+      parameters:
+      - description: Document ID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Figure ID
+        format: uuid
+        in: path
+        name: figure_id
+        required: true
+        type: string
+      produces:
+      - image/png
+      - image/jpeg
+      - image/gif
+      - image/webp
+      - application/octet-stream
+      responses:
+        "200":
+          description: The Figure
+          schema:
+            type: file
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: No readable Figure with that ID
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Get a Document's Figure
+      tags:
+      - documents
   /documents/{id}/file:
     get:
       description: Streams the file as an attachment, never rendered in the API's

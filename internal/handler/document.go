@@ -16,6 +16,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -414,6 +415,70 @@ func (h *DocumentHandler) DownloadDocumentFile(w http.ResponseWriter, r *http.Re
 	if _, err := io.Copy(w, body); err != nil {
 		// The status is already sent; the client sees a short body.
 		logger.Ctx(r.Context()).Error("stream source file", zap.Stringer("document", doc.ID), zap.Error(err))
+	}
+}
+
+// GetDocumentFigure streams one Figure of a Document the caller can read.
+// png, jpeg, webp and gif are served inline; anything else, SVG included, as
+// an attachment, so a Figure can never run in the API's origin (ADR-0006).
+// An unreadable Document, a Figure of another Document or of a superseded
+// upload, an unknown Figure ID and a malformed one all answer the same 404.
+//
+//	@Summary		Get a Document's Figure
+//	@Description	Streams one Figure of a Document the caller can read. png, jpeg, webp and gif are served inline; anything else, SVG included, is an attachment. Every response is nosniff, sandboxed and not cached. A caller who cannot read the Document, an unknown Figure and a malformed ID answer the same 404.
+//	@Tags			documents
+//	@Produce		image/png,image/jpeg,image/gif,image/webp,application/octet-stream
+//	@Security		bearerAuth
+//	@Param			id			path	string	true	"Document ID"	format(uuid)
+//	@Param			figure_id	path	string	true	"Figure ID"	format(uuid)
+//	@Success		200			{file}	file	"The Figure"
+//	@Failure		401			{object}	router.ErrorResponse	"Missing or invalid API key"
+//	@Failure		404			{object}	handler.ErrorResponse	"No readable Figure with that ID"
+//	@Failure		500			{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
+//	@Router			/documents/{id}/figures/{figure_id} [get]
+func (h *DocumentHandler) GetDocumentFigure(w http.ResponseWriter, r *http.Request) {
+	documentID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, r, errors.NewFigureNotFoundError())
+		return
+	}
+	figureID, err := uuid.Parse(chi.URLParam(r, "figure_id"))
+	if err != nil {
+		writeError(w, r, errors.NewFigureNotFoundError())
+		return
+	}
+	figure, body, err := h.service.GetFigure(r.Context(), documentID, figureID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	defer func() { _ = body.Close() }()
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", figure.MediaType)
+	if types.IsRasterMediaType(figure.MediaType) {
+		hdr.Set("Content-Disposition", "inline")
+	} else {
+		ext := strings.TrimPrefix(path.Ext(figure.ObjectKey), ".")
+		if ext == "" {
+			ext = "bin"
+		}
+		filename := fmt.Sprintf("figure-%d.%s", figure.Seq, ext)
+		disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+		if disposition == "" {
+			disposition = "attachment" // a name FormatMediaType cannot encode
+		}
+		hdr.Set("Content-Disposition", disposition)
+	}
+	hdr.Set("Content-Length", strconv.FormatInt(figure.SizeBytes, 10))
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Security-Policy", "sandbox")
+	hdr.Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, body); err != nil {
+		// The status is already sent; the client sees a short body.
+		logger.Ctx(r.Context()).Error("stream figure",
+			zap.Stringer("document", documentID), zap.Stringer("figure", figureID), zap.Error(err))
 	}
 }
 

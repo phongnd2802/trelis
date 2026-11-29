@@ -15,8 +15,10 @@ type span struct {
 // linkOrImage matches a Markdown link or image on one line. The text and
 // destination are bounded and may not hold a line break (CommonMark
 // forbids one across a blank line), so a stray "[" left by OCR cannot pair
-// with a "](" paragraphs later and swallow everything in between.
-var linkOrImage = regexp.MustCompile(`!?\[[^\]\n]{0,200}\]\([^)\n]{1,500}\)`)
+// with a "](" paragraphs later and swallow everything in between. The
+// destination may be empty: a skipped Figure leaves ![alt]() in the text,
+// and a Chunk boundary must not fall inside it either.
+var linkOrImage = regexp.MustCompile(`!?\[[^\]\n]{0,200}\]\([^)\n]{0,500}\)`)
 
 // protectedSpans finds the parts of Markdown text no Chunk boundary may
 // fall inside, sorted and non-overlapping:

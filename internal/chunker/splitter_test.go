@@ -198,6 +198,7 @@ func TestProtectedSpansAreNeverSplit(t *testing.T) {
 		{"inline code", "`go test ./internal/chunker/... -run TestSplit -count 1`"},
 		{"link", "[Luật Thuế thu nhập cá nhân](https://thuvienphapluat.vn/van-ban/Thue-Phi-Le-Phi/Luat-thue-thu-nhap-ca-nhan-2007.aspx)"},
 		{"image", "![Biểu thuế lũy tiến từng phần](images/bieu-thue-luy-tien-tung-phan.png)"},
+		{"skipped image with an empty destination", "![Biểu thuế lũy tiến từng phần áp dụng cho cá nhân cư trú và không cư trú]()"},
 	}
 	for _, tt := range tests {
 		for _, size := range []int{60, 150, 400} {
@@ -245,6 +246,7 @@ func TestProtectedSpanDetection(t *testing.T) {
 		{"an unclosed fence protects nothing", "```\nkhông đóng\n\nđoạn sau", nil},
 		{"an unclosed math block protects nothing", "giá $$5 và hơn thế", nil},
 		{"a link may not span lines", "[liên kết\nxuống dòng](http://example.com)", nil},
+		{"a skipped image with an empty destination", "![mô tả]() và chữ", []string{"![mô tả]()"}},
 		{"a stray bracket does not swallow paragraphs", "[công văn】\n\nđoạn một.\n\nđoạn hai (Hà Nội)", nil},
 	}
 	for _, tt := range tests {

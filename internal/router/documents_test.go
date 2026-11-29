@@ -178,6 +178,7 @@ func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, princi
 	docs := service.NewDocumentService(store,
 		repository.NewDocumentRepository(store), principalRepo,
 		repository.NewIngestEventRepository(store), repository.NewChunkRepository(store),
+		repository.NewFigureRepository(store),
 		c.files, c.ingest, c.ingest)
 	c.docs = handler.NewDocumentHandler(docs, testMaxFileSize, docOpts...)
 	c.h = New(Readiness{}, authn, handler.NewPrincipalHandler(principalSvc),

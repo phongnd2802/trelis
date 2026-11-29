@@ -78,6 +78,14 @@ func (m *Memory) GetFile(_ context.Context, key string) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(bytes.Clone(obj.data))), nil
 }
 
+// PutObject stores data at key, replacing any object already there.
+func (m *Memory) PutObject(_ context.Context, key string, data []byte, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objects[key] = object{data: bytes.Clone(data), modTime: time.Now()}
+	return nil
+}
+
 // DeleteFile removes the object at key, if any.
 func (m *Memory) DeleteFile(_ context.Context, key string) error {
 	m.mu.Lock()
@@ -111,10 +119,10 @@ func (m *Memory) DeletePrefix(_ context.Context, prefix string) error {
 	return nil
 }
 
-// PutObject stores data at key with the given last-modified time, so a test
+// SeedObject stores data at key with the given last-modified time, so a test
 // can create an object the normal upload path would not, such as one under a
 // key that does not parse.
-func (m *Memory) PutObject(key string, data []byte, modTime time.Time) {
+func (m *Memory) SeedObject(key string, data []byte, modTime time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.objects[key] = object{data: bytes.Clone(data), modTime: modTime}

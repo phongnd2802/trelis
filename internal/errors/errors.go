@@ -5,8 +5,8 @@
 // and the constructors Trelis does not call are dropped,
 // ErrRequestEntityTooLarge, ErrModelProvider and ErrPreconditionFailed are
 // added, along with NewForbiddenError, NewPreconditionFailedError,
-// NewModelProviderError and the AppError cause/Unwrap, and IsAppError
-// unwraps. See NOTICE.
+// NewModelProviderError, NewFigureNotFoundError and the AppError
+// cause/Unwrap, and IsAppError unwraps. See NOTICE.
 
 // Package errors is the application error a handler answers with: a stable
 // numeric code, a message fit for the client, and the HTTP status.
@@ -94,6 +94,14 @@ func NewNotFoundError(message string) *AppError {
 		Message:  message,
 		HTTPCode: http.StatusNotFound,
 	}
+}
+
+// NewFigureNotFoundError is the one not-found answer a Figure read gives: the
+// Document is unreadable, the Figure is missing, it belongs to an upload the
+// Document no longer points at, or either ID is malformed. The handler and
+// the service share it so those bodies cannot drift apart.
+func NewFigureNotFoundError() *AppError {
+	return NewNotFoundError("Figure not found")
 }
 
 // NewForbiddenError creates a forbidden error: the caller may read the

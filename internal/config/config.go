@@ -34,6 +34,7 @@ type Config struct {
 	Storage      Storage      `mapstructure:"storage"`
 	Models       Models       `mapstructure:"models"`
 	Chunking     Chunking     `mapstructure:"chunking"`
+	Figures      Figures      `mapstructure:"figures"`
 	Conversation Conversation `mapstructure:"conversation"`
 	Agent        Agent        `mapstructure:"agent"`
 	Reconciler   Reconciler   `mapstructure:"reconciler"`
@@ -230,6 +231,7 @@ func (c *Config) validate() error {
 	errs = append(errs, c.Storage.S3.validate()...)
 	errs = append(errs, c.Models.validate()...)
 	errs = append(errs, c.Chunking.validate()...)
+	errs = append(errs, c.Figures.validate()...)
 	errs = append(errs, c.Conversation.validate()...)
 	errs = append(errs, c.Agent.validate()...)
 	errs = append(errs, c.Reconciler.validate()...)

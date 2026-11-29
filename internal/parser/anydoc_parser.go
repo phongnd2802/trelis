@@ -73,6 +73,8 @@ func imageRefsFromAssets(assets []anydoc.Asset) []types.ImageRef {
 			OriginalRef: ref,
 			MimeType:    asset.MediaType,
 			ImageData:   asset.Data,
+			Alt:         asset.Alt,
+			Section:     asset.Section,
 		})
 	}
 

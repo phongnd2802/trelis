@@ -18,6 +18,14 @@ func SourceKey(documentID, uploadID uuid.UUID) string {
 	return UploadPrefix(documentID, uploadID) + "source"
 }
 
+// FigureKey is the object key of one Figure of an upload. seq is the
+// Figure's 1-based position in document order among the kept Figures, so a
+// retried ingest builds the same key and overwrites the earlier attempt's
+// object.
+func FigureKey(documentID, uploadID uuid.UUID, seq int, ext string) string {
+	return fmt.Sprintf("%sfigures/%d.%s", UploadPrefix(documentID, uploadID), seq, ext)
+}
+
 // DocumentPrefix is the object key prefix of every upload of a Document.
 func DocumentPrefix(documentID uuid.UUID) string {
 	return fmt.Sprintf("%s%s/", DocumentsPrefix, documentID)

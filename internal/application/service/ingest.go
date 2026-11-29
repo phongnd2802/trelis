@@ -36,6 +36,23 @@ type ingestService struct {
 	// embedder is nil when models.embedding is not configured, which makes
 	// EmbedBatch fail with a *types.EmbeddingUnconfiguredError.
 	embedder interfaces.Embedder
+	// figures is the repository the parse stores Figures through; figureSettings
+	// says whether a parse selects Figures at all and with which limits.
+	figures        interfaces.FigureRepository
+	figureSettings FigureSettings
+}
+
+// IngestOption configures the ingest service.
+type IngestOption func(*ingestService)
+
+// WithFigures makes the parse activity store the images it keeps as Figures
+// and replace the Document's Figure rows in the transaction that commits its
+// Chunks (ADR-0006).
+func WithFigures(figures interfaces.FigureRepository, settings FigureSettings) IngestOption {
+	return func(s *ingestService) {
+		s.figures = figures
+		s.figureSettings = settings
+	}
 }
 
 // NewIngestService returns the use cases the ingest activities run. embedder
@@ -46,9 +63,14 @@ func NewIngestService(store db.Store, documents interfaces.DocumentRepository,
 	chunks interfaces.ChunkRepository, events interfaces.IngestEventRepository,
 	files interfaces.FileService, parser interfaces.DocumentParser,
 	embedder interfaces.Embedder, splitter chunker.SplitterConfig,
+	opts ...IngestOption,
 ) interfaces.IngestService {
-	return &ingestService{store: store, documents: documents, chunks: chunks, events: events,
+	s := &ingestService{store: store, documents: documents, chunks: chunks, events: events,
 		files: files, parser: parser, embedder: embedder, splitter: splitter}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // ParseAndChunk parses one upload of a Document's Source File, splits the
@@ -65,6 +87,14 @@ func NewIngestService(store db.Store, documents interfaces.DocumentRepository,
 // and a *types.SupersededUploadError means a newer upload owns it; none can
 // be fixed by retrying. A storage or database failure is not, so the activity
 // retries it.
+//
+// With Figures on, the images the parser kept become Figures: their links
+// are rewritten before the split, their objects are written once it has
+// Chunks, and then their rows are replaced in the same transaction as the
+// Chunks. The workflow and its activity list do not change, so no
+// workflow.GetVersion is needed. A retry rebuilds the same keys and IDs and
+// overwrites them, and a replaced upload's objects go with its prefix, in
+// DeleteSupersededUploads and the Document delete cleanup alike.
 func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID uuid.UUID, attempt int) (types.ChunkingResult, error) {
 	doc, err := s.documents.GetDocumentByID(ctx, documentID)
 	if err != nil {
@@ -109,11 +139,18 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 	if err != nil {
 		return types.ChunkingResult{}, types.NewUnparseableError("the Source File could not be parsed", err)
 	}
+	figures := s.selectFiguresForParse(documentID, uploadID, result)
 	split, diag := chunker.SplitParentChildWithDiagnostics(result.MarkdownContent, s.splitter)
 	if len(split.Children) == 0 {
 		// The splitter has no Chunks only when the Markdown is blank, which no
 		// retry can change.
 		return types.ChunkingResult{}, types.NewUnparseableError("the Source File has no extractable text", nil)
+	}
+	// Write the objects only once the split has Chunks: a parse that stores
+	// nothing must not leave Figure objects under the upload, where no
+	// reconcile pass would find them.
+	if err := s.storeFigures(ctx, figures); err != nil {
+		return types.ChunkingResult{}, err
 	}
 	withParents := s.splitter.ParentChunkSize > 0
 	set := chunkSet(documentID, split, withParents)
@@ -123,12 +160,64 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 			types.ParseFinishedDetail{Chunks: len(set.Chunks)}); err != nil {
 			return err
 		}
+		if err := s.replaceFigures(ctx, documentID, uploadID, figures); err != nil {
+			return err
+		}
 		return s.chunks.ReplaceChunks(ctx, documentID, set)
 	})
 	if err != nil {
 		return types.ChunkingResult{}, err
 	}
 	return chunkingResult(split, diag, withParents), nil
+}
+
+// selectFiguresForParse selects the Figures of one parse and rewrites their
+// links in result.MarkdownContent. With Figures off it does nothing. The
+// bytes are written later, once the Markdown is known to split into Chunks.
+func (s *ingestService) selectFiguresForParse(documentID, uploadID uuid.UUID,
+	result *types.ParseResult,
+) []selectedFigure {
+	if !s.figureSettings.Enabled {
+		return nil
+	}
+	kept, rewritten := selectFigures(result.MarkdownContent, result.ImageRefs, figureSelection{
+		DocumentID:     documentID,
+		UploadID:       uploadID,
+		FigureSettings: s.figureSettings,
+	})
+	result.MarkdownContent = rewritten
+	return kept
+}
+
+// storeFigures writes each kept Figure's object. It runs before the
+// transaction that commits the rows, so a failed attempt leaves objects the
+// retry overwrites at the same deterministic keys.
+func (s *ingestService) storeFigures(ctx context.Context, figures []selectedFigure) error {
+	for _, figure := range figures {
+		if err := s.files.PutObject(ctx, figure.Figure.ObjectKey, figure.Data, figure.Figure.MediaType); err != nil {
+			return fmt.Errorf("store figure %d of document %s: %w",
+				figure.Figure.Seq, figure.Figure.DocumentID, err)
+		}
+	}
+	return nil
+}
+
+// replaceFigures replaces the Document's Figure rows in the caller's
+// transaction, so a Figure row is committed only with the Chunks of the same
+// parse. With Figures off it does nothing. A nil repository while Figures are
+// on is a wiring bug, reported rather than silently storing nothing.
+func (s *ingestService) replaceFigures(ctx context.Context, documentID, uploadID uuid.UUID, kept []selectedFigure) error {
+	if !s.figureSettings.Enabled {
+		return nil
+	}
+	if s.figures == nil {
+		return fmt.Errorf("replace figures of document %s: no Figure repository", documentID)
+	}
+	figures := make([]*types.Figure, len(kept))
+	for i, figure := range kept {
+		figures[i] = figure.Figure
+	}
+	return s.figures.ReplaceFigures(ctx, documentID, uploadID, figures)
 }
 
 // chunkSet converts a parent-child split into the Chunk set to store. When

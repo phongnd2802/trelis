@@ -32,6 +32,7 @@ type documentService struct {
 	principals interfaces.PrincipalRepository
 	events     interfaces.IngestEventRepository
 	chunks     interfaces.ChunkRepository
+	figures    interfaces.FigureRepository
 	fileSvc    interfaces.FileService
 	ingest     interfaces.IngestStarter
 	cleanup    interfaces.DocumentDeleteStarter
@@ -40,11 +41,12 @@ type documentService struct {
 // NewDocumentService returns the Document use cases.
 func NewDocumentService(store db.Store, repo interfaces.DocumentRepository,
 	principals interfaces.PrincipalRepository, events interfaces.IngestEventRepository,
-	chunks interfaces.ChunkRepository, fileSvc interfaces.FileService,
+	chunks interfaces.ChunkRepository, figures interfaces.FigureRepository,
+	fileSvc interfaces.FileService,
 	ingest interfaces.IngestStarter, cleanup interfaces.DocumentDeleteStarter,
 ) interfaces.DocumentUseCases {
 	return &documentService{store: store, repo: repo, principals: principals, events: events,
-		chunks: chunks, fileSvc: fileSvc, ingest: ingest, cleanup: cleanup}
+		chunks: chunks, figures: figures, fileSvc: fileSvc, ingest: ingest, cleanup: cleanup}
 }
 
 // CreateDocumentFromFile creates a pending Document from an uploaded file and
@@ -397,6 +399,41 @@ func (s *documentService) GetDocumentFile(ctx context.Context, id uuid.UUID) (*t
 		return nil, nil, fmt.Errorf("open source file of document %s: %w", doc.ID, err)
 	}
 	return doc, body, nil
+}
+
+// GetFigure opens the bytes of one Figure of a Document the caller can read.
+// Every miss answers the same "Figure not found" error: a Document they
+// cannot read, a Figure of another Document or of an upload the Document no
+// longer points at, an unknown Figure ID, and a row whose object is gone, so
+// no answer reveals whether the Figure exists. The caller closes the reader.
+func (s *documentService) GetFigure(ctx context.Context, documentID, figureID uuid.UUID) (*types.Figure, io.ReadCloser, error) {
+	p, err := caller(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := s.repo.GetReadableDocumentByID(ctx, p.ID, documentID); err != nil {
+		if errors.Is(err, repository.ErrDocumentNotFound) {
+			return nil, nil, werrors.NewFigureNotFoundError()
+		}
+		return nil, nil, err
+	}
+	figure, err := s.figures.GetFigure(ctx, documentID, figureID)
+	if errors.Is(err, repository.ErrFigureNotFound) {
+		return nil, nil, werrors.NewFigureNotFoundError()
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err := s.fileSvc.GetFile(ctx, figure.ObjectKey)
+	if errors.Is(err, interfaces.ErrFileNotFound) {
+		logger.Ctx(ctx).Error("figure missing from object storage",
+			zap.Stringer("document", documentID), zap.Stringer("figure", figureID))
+		return nil, nil, werrors.NewFigureNotFoundError()
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("open figure %s of document %s: %w", figureID, documentID, err)
+	}
+	return figure, body, nil
 }
 
 // DeleteDocument removes a Document the caller owns; its Chunks, Parent

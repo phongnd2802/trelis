@@ -29,10 +29,16 @@ type Querier interface {
 	// Replacing an Access List clears both grant tables first and inserts the new
 	// grants; the caller names the owner too, so it stays on the list.
 	DeleteDocumentPrincipalGrants(ctx context.Context, documentID uuid.UUID) error
+	DeleteFiguresByDocument(ctx context.Context, documentID uuid.UUID) error
 	DeleteParentChunksByDocument(ctx context.Context, documentID uuid.UUID) error
 	// A Conversation is visible only to the Principal who owns it, so a foreign
 	// id matches no row and is the repository's not-found error.
 	GetConversation(ctx context.Context, arg GetConversationParams) (Conversation, error)
+	// One Figure by ID, only while its upload is the Document's current upload.
+	// A Figure of a replaced upload and one that never existed answer the same
+	// no-row result, so a client cannot tell a superseded Figure from a missing
+	// one. The Access List check is the service's, before this query runs.
+	GetCurrentUploadFigure(ctx context.Context, arg GetCurrentUploadFigureParams) (Figure, error)
 	// The system view of one Document, with no access check: the ingest
 	// activities run with no Principal.
 	GetDocumentByID(ctx context.Context, id uuid.UUID) (Document, error)
@@ -70,6 +76,7 @@ type Querier interface {
 	// history answers it was rewritten from. It is empty for a no-sources answer
 	// that did not rewrite.
 	InsertConversationTurn(ctx context.Context, arg InsertConversationTurnParams) (ConversationTurn, error)
+	InsertFigure(ctx context.Context, arg InsertFigureParams) error
 	// Appends one Ingest Event to its Document's stream and returns it with the
 	// per-Document seq and created_at Postgres assigned, and the upload the
 	// event belongs to. The UPDATE advances the Document's counter under its row

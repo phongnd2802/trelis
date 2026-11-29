@@ -23,4 +23,10 @@ type ImageRef struct {
 	StorageKey  string
 	ImageData   []byte
 	IsOriginal  bool
+	// Alt is the image's alternative text as the document author wrote it,
+	// empty when the document carries none.
+	Alt string
+	// Section is the text of the nearest heading above the image, empty when
+	// the image sits before the first heading.
+	Section string
 }

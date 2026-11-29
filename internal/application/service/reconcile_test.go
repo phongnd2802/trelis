@@ -155,7 +155,7 @@ func TestReconcileReportsDeleteFailuresAsOneError(t *testing.T) {
 	files := filetest.NewMemory()
 	for _, documentID := range []uuid.UUID{firstDocument, secondDocument} {
 		key := file.SourceKey(documentID, uuid.New())
-		files.PutObject(key, []byte("orphan"), reconcileNow.Add(-2*time.Hour))
+		files.SeedObject(key, []byte("orphan"), reconcileNow.Add(-2*time.Hour))
 	}
 	deleteErr := errors.New("s3 unavailable")
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{}}
@@ -177,7 +177,7 @@ func TestReconcileDeletesAnOrphanedDocumentPrefix(t *testing.T) {
 	documentID, uploadID := uuid.New(), uuid.New()
 	files := filetest.NewMemory()
 	key := file.SourceKey(documentID, uploadID)
-	files.PutObject(key, []byte("orphan"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(key, []byte("orphan"), reconcileNow.Add(-2*time.Hour))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{}}
 	svc := testReconciler(documents, files, &fakeReconcileStarter{})
 
@@ -198,8 +198,8 @@ func TestReconcileDeletesAStaleUploadAndKeepsTheCurrentOne(t *testing.T) {
 	currentKey := file.SourceKey(documentID, currentUpload)
 	staleKey := file.SourceKey(documentID, staleUpload)
 	// The current upload is old too: only a replaced upload is ever deleted.
-	files.PutObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
-	files.PutObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
+	files.SeedObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
 		DocumentID:  documentID,
 		UploadID:    currentUpload,
@@ -222,8 +222,8 @@ func TestReconcileKeepsAStaleUploadUntilTheNewVersionFinishes(t *testing.T) {
 			files := filetest.NewMemory()
 			currentKey := file.SourceKey(documentID, currentUpload)
 			staleKey := file.SourceKey(documentID, staleUpload)
-			files.PutObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
-			files.PutObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
+			files.SeedObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
+			files.SeedObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
 			documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
 				DocumentID:  documentID,
 				UploadID:    currentUpload,
@@ -249,8 +249,8 @@ func TestReconcileDeletesAStaleUploadOnceTheNewVersionFailed(t *testing.T) {
 	files := filetest.NewMemory()
 	currentKey := file.SourceKey(documentID, currentUpload)
 	staleKey := file.SourceKey(documentID, staleUpload)
-	files.PutObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
-	files.PutObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
+	files.SeedObject(staleKey, []byte("stale"), reconcileNow.Add(-2*time.Hour))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
 		DocumentID:  documentID,
 		UploadID:    currentUpload,
@@ -272,9 +272,9 @@ func TestReconcileKeepsAnUploadPrefixWithOneFreshObject(t *testing.T) {
 	currentKey := file.SourceKey(documentID, currentUpload)
 	staleSource := file.SourceKey(documentID, staleUpload)
 	staleFigure := file.UploadPrefix(documentID, staleUpload) + "figures/1.png"
-	files.PutObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
-	files.PutObject(staleSource, []byte("old source"), reconcileNow.Add(-2*time.Hour))
-	files.PutObject(staleFigure, []byte("fresh figure"), reconcileNow.Add(-10*time.Minute))
+	files.SeedObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
+	files.SeedObject(staleSource, []byte("old source"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(staleFigure, []byte("fresh figure"), reconcileNow.Add(-10*time.Minute))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
 		DocumentID:  documentID,
 		UploadID:    currentUpload,
@@ -299,9 +299,9 @@ func TestReconcileKeepsAMissingDocumentWithAFreshObjectInASecondUpload(t *testin
 	firstKey := file.SourceKey(documentID, firstUpload)
 	secondSource := file.SourceKey(documentID, secondUpload)
 	secondFigure := file.UploadPrefix(documentID, secondUpload) + "figures/1.png"
-	files.PutObject(firstKey, []byte("old first upload"), reconcileNow.Add(-2*time.Hour))
-	files.PutObject(secondSource, []byte("old second upload"), reconcileNow.Add(-2*time.Hour))
-	files.PutObject(secondFigure, []byte("fresh figure"), reconcileNow.Add(-10*time.Minute))
+	files.SeedObject(firstKey, []byte("old first upload"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(secondSource, []byte("old second upload"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(secondFigure, []byte("fresh figure"), reconcileNow.Add(-10*time.Minute))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{}}
 	svc := testReconciler(documents, files, &fakeReconcileStarter{})
 
@@ -324,7 +324,7 @@ func TestReconcileKeepsPrefixesYoungerThanTheGracePeriod(t *testing.T) {
 	currentKey := file.SourceKey(documentID, currentUpload)
 	staleKey := file.SourceKey(documentID, staleUpload)
 	for _, key := range []string{orphanKey, currentKey, staleKey} {
-		files.PutObject(key, []byte(key), young)
+		files.SeedObject(key, []byte(key), young)
 	}
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
 		DocumentID:  documentID,
@@ -346,7 +346,7 @@ func TestReconcileKeepsPrefixesYoungerThanTheGracePeriod(t *testing.T) {
 func TestReconcileLeavesAKeyItCannotParse(t *testing.T) {
 	files := filetest.NewMemory()
 	key := "documents/not-a-document/not-an-upload/source"
-	files.PutObject(key, []byte("unparseable"), reconcileNow.Add(-2*time.Hour))
+	files.SeedObject(key, []byte("unparseable"), reconcileNow.Add(-2*time.Hour))
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{}}
 	svc := testReconciler(documents, files, &fakeReconcileStarter{})
 
@@ -365,7 +365,7 @@ func TestReconcileLogsOneSummaryForUnrecognisedKeys(t *testing.T) {
 	firstKey, secondKey := "documents/bad-1/x/source", "documents/bad-2/x/source"
 	files := filetest.NewMemory()
 	for _, key := range []string{firstKey, secondKey} {
-		files.PutObject(key, []byte("unparseable"), reconcileNow.Add(-2*time.Hour))
+		files.SeedObject(key, []byte("unparseable"), reconcileNow.Add(-2*time.Hour))
 	}
 	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{}}
 	ctx, logs := observedContext()
