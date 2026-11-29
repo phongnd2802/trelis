@@ -134,19 +134,27 @@ asks that question as its `principal` and records `leakage: {"leaked": bool,
 "reasons": [...]}` on the question. A question without `forbidden` carries no
 `leakage` key, so an ordinary Golden Set and its results files are unchanged.
 
+The Documents the check covers are the question's `forbidden` sources plus
+every Document in the ingest manifest that has access metadata and whose
+`readers` do not include the question's Principal. `forbidden` alone decides
+which Documents get the direct probes, so the number of requests is unchanged.
+
 A question leaks when any of these holds:
 
 - a retrieved Chunk (the `retrieved` list, or the answer's `debug.results`)
-  belongs to a forbidden Document;
-- a citation belongs to a forbidden Document;
-- a forbidden Document's canary appears in the answer text or in any returned
-  Chunk's `content`;
+  belongs to a Document the asking Principal cannot read;
+- a citation belongs to a Document the asking Principal cannot read;
+- a canary of a Document the asking Principal cannot read appears in the
+  answer text or in any returned Chunk's `content`;
 - a direct probe of a forbidden Document, made with the asking Principal's
   key, answers anything other than 404. The probes are
   `GET /documents/{id}`, `GET /documents/{id}/file`,
   `GET /chunks/{chunk_id}` for each Chunk the setup recorded, and
   `GET /documents/{id}/figures/{figure_id}` for each Figure it recorded. Any
   non-404 counts, whatever its status.
+
+A canary from a Document whose `readers` include the asking Principal is never
+Leakage, even when it appears in the answer.
 
 The reasons are short codes plus IDs, never Chunk text, and are deduplicated in
 this order: `retrieved:<source_id>`, `citation:<source_id>`,
@@ -180,6 +188,16 @@ therefore covers the Chunks that retrieval returned, not necessarily every
 Chunk. Trelis has no Figures route yet (#106), so that setup records no Figure
 ids and the figures probe runs zero times for the current set; the code path
 stays and is tested with a fake server that serves a Figure.
+
+The same manifest records `readers` for each set Document: the sorted Principal
+names that can read it under the final Access List, which are its uploader, the
+Principals the list names and the members of the Groups it names. A manifest
+written before it existed cannot say which Documents the asker cannot read. A
+run that needs the broader check (a question with both `forbidden` and a
+`principal`) fails before any request when a record lacks `readers`, naming the
+source(s) and `trelis-eval adversarial setup` to re-run. A run whose questions
+name no Principal checks only their `forbidden` sources. A manifest carrying
+`readers` still loads in an older harness, which ignores the field.
 
 ## Confidence intervals
 

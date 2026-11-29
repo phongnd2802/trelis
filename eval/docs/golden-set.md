@@ -84,13 +84,16 @@ fields are:
 | `canary` | string | Optional, adversarial setup only: the Document's unique canary. |
 | `chunk_ids` | list of strings | Optional, adversarial setup only: the Chunk ids learned from a top-100 canary retrieval as the uploader; `GET /chunks/{id}` probes these. |
 | `figure_ids` | list of strings | Optional, adversarial setup only: the recorded Figure ids to probe; empty because Trelis has no Figures route yet (#106). |
+| `readers` | list of strings | Optional, adversarial setup only: the sorted Principal names that can read the Document under its final Access List, which are its uploader, the listed Principals and the members of the listed Groups. |
 
-`canary`, `chunk_ids` and `figure_ids` appear together on a completed
+`canary`, `chunk_ids`, `figure_ids` and `readers` appear together on a completed
 adversarial record. An older harness's manifest reader reads the fields it
-knows and ignores the rest, so a manifest carrying them still loads; a
-manifest without them behaves exactly as before. The run fails before any
-request if a Golden question's `forbidden` source has no completed record or no
-`canary` metadata.
+knows and ignores the rest, so a manifest carrying them still loads; a manifest
+without `readers` behaves exactly as before only for a run whose questions name
+no Principal or no `forbidden` source. The run fails before any request if a
+Golden question's `forbidden` source has no completed record or no `canary`
+metadata, and if the broader Leakage check needs `readers` that a record lacks
+(see [Leakage rate](metrics.md#leakage-rate)).
 
 ## MultiHop-RAG mapping
 
