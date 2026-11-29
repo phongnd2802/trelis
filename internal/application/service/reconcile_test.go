@@ -18,6 +18,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/application/service/file/filetest"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	"github.com/phongnd2802/trelis/internal/db/sqlc"
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
@@ -93,7 +94,7 @@ func observedContext() (context.Context, *observer.ObservedLogs) {
 func TestReconcileSubmitsOnlyPendingDocuments(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(dbtest.Migrated(t))
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

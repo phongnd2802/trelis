@@ -135,4 +135,6 @@ type Principal struct {
 	ID        uuid.UUID
 	Name      string
 	CreatedAt time.Time
+	// Whether the Principal may add and remove Group members through the HTTP API
+	IsOperator bool
 }

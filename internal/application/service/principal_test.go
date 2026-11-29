@@ -3,19 +3,32 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/phongnd2802/trelis/internal/application/repository"
 	"github.com/phongnd2802/trelis/internal/application/service"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	werrors "github.com/phongnd2802/trelis/internal/errors"
+	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
+
+// observedContext is a context whose logs a test can read.
+func observedContext() (context.Context, *observer.ObservedLogs) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	return logger.WithContext(context.Background(), zap.New(core)), logs
+}
 
 // services is the Principal and Auth services on one database, so a test can
 // issue a key and then authenticate with it.
@@ -41,7 +54,7 @@ func newServices(t *testing.T) services {
 func TestAKeyAuthenticatesAsItsPrincipal(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	alice, err := s.CreatePrincipal(ctx, "alice")
+	alice, err := s.CreatePrincipal(ctx, "alice", false)
 	if err != nil {
 		t.Fatalf("CreatePrincipal: %v", err)
 	}
@@ -62,7 +75,7 @@ func TestAKeyAuthenticatesAsItsPrincipal(t *testing.T) {
 func TestAnUnknownKeyIsUnauthenticated(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	_, key, err := s.CreateAPIKey(ctx, "alice")
@@ -81,7 +94,7 @@ func TestAuthenticateReturnsThePrincipalsGroups(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
 	for _, name := range []string{"alice", "bob"} {
-		if _, err := s.CreatePrincipal(ctx, name); err != nil {
+		if _, err := s.CreatePrincipal(ctx, name, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -112,7 +125,7 @@ func TestAuthenticateReturnsThePrincipalsGroups(t *testing.T) {
 func TestAPrincipalWithNoGroupsHasAnEmptyList(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "carol"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "carol", false); err != nil {
 		t.Fatal(err)
 	}
 	_, key, err := s.CreateAPIKey(ctx, "carol")
@@ -128,23 +141,212 @@ func TestAPrincipalWithNoGroupsHasAnEmptyList(t *testing.T) {
 	}
 }
 
-func TestAddMemberRejectsUnknownNames(t *testing.T) {
+func TestAddAndRemoveMemberRejectUnknownNames(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.CreateGroup(ctx, "tax"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddMember(ctx, "nope", "alice"); !errors.Is(err, repository.ErrGroupNotFound) {
-		t.Errorf("unknown group: err = %v, want ErrGroupNotFound", err)
+	for _, op := range []struct {
+		name string
+		call func() error
+	}{
+		{"AddMember", func() error { return s.AddMember(ctx, "nope", "alice") }},
+		{"RemoveMember", func() error { return s.RemoveMember(ctx, "nope", "alice") }},
+	} {
+		if err := op.call(); !errors.Is(err, repository.ErrGroupNotFound) {
+			t.Errorf("%s with an unknown group: err = %v, want ErrGroupNotFound", op.name, err)
+		}
 	}
-	if err := s.AddMember(ctx, "tax", "nope"); !errors.Is(err, repository.ErrPrincipalNotFound) {
-		t.Errorf("unknown principal: err = %v, want ErrPrincipalNotFound", err)
+	for _, op := range []struct {
+		name string
+		call func() error
+	}{
+		{"AddMember", func() error { return s.AddMember(ctx, "tax", "nope") }},
+		{"RemoveMember", func() error { return s.RemoveMember(ctx, "tax", "nope") }},
+	} {
+		if err := op.call(); !errors.Is(err, repository.ErrPrincipalNotFound) {
+			t.Errorf("%s with an unknown principal: err = %v, want ErrPrincipalNotFound", op.name, err)
+		}
 	}
 	if _, _, err := s.CreateAPIKey(ctx, "nope"); !errors.Is(err, repository.ErrPrincipalNotFound) {
 		t.Errorf("key for unknown principal: err = %v, want ErrPrincipalNotFound", err)
+	}
+}
+
+func TestOnlyAnOperatorChangesGroupMembership(t *testing.T) {
+	s := newServices(t)
+	ctx := context.Background()
+	operator, err := s.CreatePrincipal(ctx, "root", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := s.CreatePrincipal(ctx, "alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateGroup(ctx, "tax"); err != nil {
+		t.Fatal(err)
+	}
+	_, aliceKey, err := s.CreateAPIKey(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operatorCtx := types.WithPrincipal(ctx, operator)
+	aliceCtx := types.WithPrincipal(ctx, alice)
+
+	if err := s.EnsureOperator(operatorCtx); err != nil {
+		t.Errorf("EnsureOperator(operator) = %v, want nil", err)
+	}
+	if err := s.EnsureOperator(aliceCtx); !isForbidden(err) {
+		t.Errorf("EnsureOperator(non-operator) = %v, want 403", err)
+	}
+
+	// A non-operator learns nothing about which Groups exist: the 403 comes
+	// before either name is looked up.
+	err = s.AddGroupMember(aliceCtx, "nope", "ghost")
+	appErr, ok := werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrForbidden || appErr.HTTPCode != 403 {
+		t.Errorf("non-operator AddGroupMember = %v, want 403", err)
+	}
+	err = s.RemoveGroupMember(aliceCtx, "nope", "ghost")
+	appErr, ok = werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrForbidden || appErr.HTTPCode != 403 {
+		t.Errorf("non-operator RemoveGroupMember = %v, want 403", err)
+	}
+
+	// For an operator, an unknown name is a 404 naming which one.
+	for _, tc := range []struct {
+		call func() error
+		name string
+	}{
+		{func() error { return s.AddGroupMember(operatorCtx, "nope", "alice") }, "nope"},
+		{func() error { return s.AddGroupMember(operatorCtx, "tax", "ghost") }, "ghost"},
+		{func() error { return s.RemoveGroupMember(operatorCtx, "nope", "alice") }, "nope"},
+		{func() error { return s.RemoveGroupMember(operatorCtx, "tax", "ghost") }, "ghost"},
+	} {
+		err := tc.call()
+		appErr, ok := werrors.IsAppError(err)
+		if !ok || appErr.Code != werrors.ErrNotFound || appErr.HTTPCode != 404 {
+			t.Errorf("operator membership call = %v, want 404", err)
+			continue
+		}
+		if !strings.Contains(appErr.Message, tc.name) {
+			t.Errorf("404 message = %q, want it to name %q", appErr.Message, tc.name)
+		}
+	}
+
+	if err := s.AddGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Fatalf("operator AddGroupMember: %v", err)
+	}
+	if err := s.AddGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Errorf("adding the same member again = %v, want a no-op", err)
+	}
+	if p, err := s.Authenticate(ctx, aliceKey); err != nil || !slices.Equal(groupNames(p), []string{"tax"}) {
+		t.Errorf("alice after the add = %+v, %v; want tax", p, err)
+	}
+	if err := s.RemoveGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Fatalf("operator RemoveGroupMember: %v", err)
+	}
+	if err := s.RemoveGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Errorf("removing an absent member = %v, want a no-op", err)
+	}
+	if p, err := s.Authenticate(ctx, aliceKey); err != nil || len(p.Groups) != 0 {
+		t.Errorf("alice after the remove = %+v, %v; want no Groups", p, err)
+	}
+}
+
+// isForbidden reports whether err is the HTTP API's 403.
+func isForbidden(err error) bool {
+	appErr, ok := werrors.IsAppError(err)
+	return ok && appErr.Code == werrors.ErrForbidden && appErr.HTTPCode == 403
+}
+
+func TestMembershipChangesLogIDsWithoutNames(t *testing.T) {
+	ctx, logs := observedContext()
+	s := newServices(t)
+	operator, err := s.CreatePrincipal(ctx, "root", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := s.CreatePrincipal(ctx, "alice", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := s.CreateGroup(ctx, "tax")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operatorCtx := types.WithPrincipal(ctx, operator)
+
+	if err := s.AddGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Fatalf("AddGroupMember: %v", err)
+	}
+	assertMembershipLog(t, logs, "group member added", group.ID, alice.ID, operator.ID)
+	if err := s.RemoveGroupMember(operatorCtx, "tax", "alice"); err != nil {
+		t.Fatalf("RemoveGroupMember: %v", err)
+	}
+	assertMembershipLog(t, logs, "group member removed", group.ID, alice.ID, operator.ID)
+}
+
+// assertMembershipLog checks one membership log line and that it names no
+// Principal, Group or Document.
+func assertMembershipLog(t *testing.T, logs *observer.ObservedLogs, message string,
+	groupID, principalID, operatorID uuid.UUID,
+) {
+	t.Helper()
+	entries := logs.FilterMessage(message).All()
+	if len(entries) != 1 {
+		t.Fatalf("logger saw %d %q lines, want 1", len(entries), message)
+	}
+	entry := entries[0]
+	fields := entry.ContextMap()
+	want := map[string]any{
+		"group":     groupID.String(),
+		"principal": principalID.String(),
+		"operator":  operatorID.String(),
+	}
+	for k, v := range want {
+		if fields[k] != v {
+			t.Errorf("%s = %v, want %v", k, fields[k], v)
+		}
+	}
+	record := fmt.Sprintf("%s %v", entry.Message, fields)
+	for _, name := range []string{"root", "alice", "tax"} {
+		if strings.Contains(record, name) {
+			t.Errorf("the log record names %q: %s", name, record)
+		}
+	}
+}
+
+func TestSetOperatorChangesWhatTheKeyAuthenticatesAs(t *testing.T) {
+	s := newServices(t)
+	ctx := context.Background()
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := s.CreateAPIKey(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOperator(ctx, "alice", true); err != nil {
+		t.Fatalf("SetOperator(on): %v", err)
+	}
+	p, err := s.Authenticate(ctx, key)
+	if err != nil || !p.Operator {
+		t.Errorf("Authenticate after SetOperator(on) = %+v, %v; want operator true", p, err)
+	}
+	if err := s.SetOperator(ctx, "alice", false); err != nil {
+		t.Fatalf("SetOperator(off): %v", err)
+	}
+	if p, err = s.Authenticate(ctx, key); err != nil || p.Operator {
+		t.Errorf("Authenticate after SetOperator(off) = %+v, %v; want operator false", p, err)
+	}
+	if err := s.SetOperator(ctx, "ghost", true); !errors.Is(err, repository.ErrPrincipalNotFound) {
+		t.Errorf("SetOperator(ghost) = %v, want ErrPrincipalNotFound", err)
 	}
 }
 
@@ -160,7 +362,7 @@ func TestKeysAreStoredHashed(t *testing.T) {
 	pool := dbtest.Migrated(t)
 	s := newServicesOn(pool)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	_, key, err := s.CreateAPIKey(ctx, "alice")
@@ -187,10 +389,10 @@ func TestKeysAreStoredHashed(t *testing.T) {
 func TestNamesAreUnique(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreatePrincipal(ctx, "alice"); !errors.Is(err, repository.ErrPrincipalExists) {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); !errors.Is(err, repository.ErrPrincipalExists) {
 		t.Errorf("second principal alice: err = %v, want ErrPrincipalExists", err)
 	}
 	if _, err := s.CreateGroup(ctx, "tax"); err != nil {
@@ -204,7 +406,7 @@ func TestNamesAreUnique(t *testing.T) {
 func TestARevokedKeyNoLongerAuthenticates(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	leaked, leakedKey, err := s.CreateAPIKey(ctx, "alice")
@@ -231,7 +433,7 @@ func TestListKeysShowsEachKeyAndWhetherItIsRevoked(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
 	for _, name := range []string{"alice", "bob"} {
-		if _, err := s.CreatePrincipal(ctx, name); err != nil {
+		if _, err := s.CreatePrincipal(ctx, name, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,7 +474,7 @@ func TestListKeysShowsEachKeyAndWhetherItIsRevoked(t *testing.T) {
 func TestRevokingTwiceKeepsTheFirstRevocation(t *testing.T) {
 	s := newServices(t)
 	ctx := context.Background()
-	if _, err := s.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	k, _, err := s.CreateAPIKey(ctx, "alice")

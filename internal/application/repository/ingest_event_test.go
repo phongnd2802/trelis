@@ -11,6 +11,7 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	"github.com/phongnd2802/trelis/internal/db/sqlc"
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -120,7 +121,7 @@ func TestIngestEventsAreListedAfterASeqInSeqOrder(t *testing.T) {
 func TestIngestEventsTakeTheirSeqsInCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	s := db.NewStore(dbtest.Migrated(t))
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestADeletedDocumentTakesItsIngestEventsWithIt(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

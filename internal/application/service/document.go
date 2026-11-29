@@ -224,11 +224,20 @@ func (s *documentService) ReplaceDocumentFile(ctx context.Context, id uuid.UUID,
 	return updated, nil
 }
 
+// accessListErr maps an unknown Principal or Group name to the bad request
+// both the upload and ReplaceAccessList answer. Other errors pass through.
+func accessListErr(err error) error {
+	if errors.Is(err, repository.ErrPrincipalNotFound) || errors.Is(err, repository.ErrGroupNotFound) {
+		return werrors.NewBadRequestError("Invalid access list: " + err.Error())
+	}
+	return err
+}
+
 // uploadErr maps a failed upload transaction to what the client should see.
 func (s *documentService) uploadErr(ctx context.Context, owner uuid.UUID, hash string, err error) error {
 	switch {
 	case errors.Is(err, repository.ErrPrincipalNotFound), errors.Is(err, repository.ErrGroupNotFound):
-		return werrors.NewBadRequestError("Invalid access list: " + err.Error())
+		return accessListErr(err)
 	case errors.Is(err, repository.ErrDuplicateDocument):
 		// A concurrent upload of the same content won the race.
 		existing, getErr := s.repo.GetDocumentByOwnerAndHash(ctx, owner, hash)
@@ -293,6 +302,66 @@ func (s *documentService) readableDocument(ctx context.Context, id uuid.UUID) (t
 		return types.Principal{}, nil, err
 	}
 	return p, doc, nil
+}
+
+// EnsureCanChangeAccessList checks that the caller can read the Document and
+// owns it, with the same not-found and forbidden errors ReplaceAccessList
+// answers. A handler calls it before reading a body it would have to reject.
+func (s *documentService) EnsureCanChangeAccessList(ctx context.Context, id uuid.UUID) error {
+	_, _, err := s.accessListDocument(ctx, id)
+	return err
+}
+
+// accessListDocument returns the caller and the Document when the caller can
+// read it and owns it, with the errors ReplaceAccessList answers.
+func (s *documentService) accessListDocument(ctx context.Context, id uuid.UUID) (types.Principal, *types.Document, error) {
+	p, doc, err := s.readableDocument(ctx, id)
+	if err != nil {
+		return types.Principal{}, nil, err
+	}
+	if doc.OwnerID != p.ID {
+		return types.Principal{}, nil, werrors.NewForbiddenError("Only the owner can change the Access List")
+	}
+	return p, doc, nil
+}
+
+// ReplaceAccessList replaces a Document's whole Access List. Only the owner
+// may change it: a reader who is not the owner gets a forbidden error, and a
+// caller who cannot read it gets the same not-found error as for a missing
+// one. The owner stays on the list whether or not list names them. The names
+// resolve in the same transaction that replaces the grants, so an unknown
+// Principal or Group is a bad request and leaves the previous list in place.
+func (s *documentService) ReplaceAccessList(ctx context.Context, id uuid.UUID, list types.AccessList) (*types.Document, error) {
+	p, doc, err := s.accessListDocument(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	err = s.store.ExecTx(ctx, func(ctx context.Context) error {
+		if err := s.repo.LockDocument(ctx, doc.ID); err != nil {
+			if errors.Is(err, repository.ErrDocumentNotFound) {
+				return errDocumentNotFound()
+			}
+			return err
+		}
+		grants, err := s.principals.ResolveNames(ctx, list)
+		if err != nil {
+			return err
+		}
+		grants.PrincipalIDs = append(grants.PrincipalIDs, doc.OwnerID)
+		return s.repo.ReplaceAccessList(ctx, doc.ID, grants)
+	})
+	if err != nil {
+		return nil, accessListErr(err)
+	}
+	if doc.AccessList, err = s.repo.GetAccessList(ctx, doc.ID); err != nil {
+		return nil, err
+	}
+	logger.Ctx(ctx).Info("document access list replaced",
+		zap.Stringer("document", doc.ID),
+		zap.Stringer("principal", p.ID),
+		zap.Int("principals", len(doc.AccessList.Principals)),
+		zap.Int("groups", len(doc.AccessList.Groups)))
+	return doc, nil
 }
 
 // GetDocumentByID returns a Document the caller can read, with its Access

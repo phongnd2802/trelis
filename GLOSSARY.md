@@ -38,6 +38,10 @@ _Avoid_: Parent document, context chunk
 The identity a question is asked as; it belongs to zero or more Groups.
 _Avoid_: User (when meaning the asking identity), account, tenant
 
+**Operator**:
+A Principal flagged by the admin CLI to manage Group membership through the HTTP API; it is how the person who runs Trelis acts through the API.
+_Avoid_: Superuser
+
 **Group**:
 A named set of Principals that access can be granted to at once.
 _Avoid_: Role, team

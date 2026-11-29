@@ -65,5 +65,5 @@ func (r *apiKeyRepository) GetPrincipalByKeyHash(ctx context.Context, keyHash []
 	if err != nil {
 		return types.Principal{}, fmt.Errorf("principal by key: %w", err)
 	}
-	return types.Principal{ID: row.ID, Name: row.Name}, nil
+	return types.Principal{ID: row.ID, Name: row.Name, Operator: row.IsOperator}, nil
 }

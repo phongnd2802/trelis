@@ -18,13 +18,17 @@ type Querier interface {
 	CreateConversation(ctx context.Context, principalID uuid.UUID) (Conversation, error)
 	CreateDocument(ctx context.Context, arg CreateDocumentParams) (Document, error)
 	CreateGroup(ctx context.Context, name string) (CreateGroupRow, error)
-	CreatePrincipal(ctx context.Context, name string) (CreatePrincipalRow, error)
+	CreatePrincipal(ctx context.Context, arg CreatePrincipalParams) (CreatePrincipalRow, error)
 	DeleteChunksByDocument(ctx context.Context, documentID uuid.UUID) error
 	// Deleting a Document removes its Chunks, Parent Chunks and Access List by
 	// ON DELETE CASCADE and returns the upload the row pointed at when it was
 	// deleted, so the cleanup cancels that upload's ingest even when a re-upload
 	// won the race with the caller's read. Zero rows means it was already deleted.
 	DeleteDocument(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
+	DeleteDocumentGroupGrants(ctx context.Context, documentID uuid.UUID) error
+	// Replacing an Access List clears both grant tables first and inserts the new
+	// grants; the caller names the owner too, so it stays on the list.
+	DeleteDocumentPrincipalGrants(ctx context.Context, documentID uuid.UUID) error
 	DeleteParentChunksByDocument(ctx context.Context, documentID uuid.UUID) error
 	// A Conversation is visible only to the Principal who owns it, so a foreign
 	// id matches no row and is the repository's not-found error.
@@ -126,11 +130,17 @@ type Querier interface {
 	// activity has not written a vector for yet. Re-running a range, as a retry
 	// does, skips the Chunks already done.
 	ListUnembeddedChunksByDocument(ctx context.Context, arg ListUnembeddedChunksByDocumentParams) ([]ListUnembeddedChunksByDocumentRow, error)
+	// Locking the Document row serializes an Access List replacement with a
+	// concurrent re-upload or delete, and with another replacement: the row is
+	// still there or the caller answers not-found, and two grant replacements
+	// cannot interleave.
+	LockDocument(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	// The Document's current upload ID, locking the row so a concurrent re-upload
 	// waits. FOR NO KEY UPDATE keeps the lock a Chunk insert's foreign-key check
 	// (FOR KEY SHARE) can still take, the same row-lock mode the Ingest Event
 	// insert uses.
 	LockDocumentUploadID(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
+	RemoveGroupMember(ctx context.Context, arg RemoveGroupMemberParams) error
 	// Replacing a Document's Source File applies the new upload's metadata in
 	// place and puts the Document back to pending. The upload_id predicate makes
 	// the update conditional on the version the caller read: a concurrent
@@ -185,6 +195,7 @@ type Querier interface {
 	// Document carries none, so the reason can neither go stale nor be set on a
 	// Document that did not fail. execrows lets the caller notice a missing row.
 	SetDocumentParseStatus(ctx context.Context, arg SetDocumentParseStatusParams) (int64, error)
+	SetPrincipalOperator(ctx context.Context, arg SetPrincipalOperatorParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

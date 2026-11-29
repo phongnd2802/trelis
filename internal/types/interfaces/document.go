@@ -34,6 +34,18 @@ type DocumentService interface {
 	// Document. The Document is pending again and its old Chunks are gone
 	// before this returns.
 	ReplaceDocumentFile(ctx context.Context, id uuid.UUID, file *multipart.FileHeader) (*types.Document, error)
+	// EnsureCanChangeAccessList checks that the caller can read the Document and
+	// owns it, with the same not-found and forbidden errors ReplaceAccessList
+	// answers. A handler calls it before reading a body it would have to
+	// reject.
+	EnsureCanChangeAccessList(ctx context.Context, id uuid.UUID) error
+	// ReplaceAccessList replaces a Document's Access List with list, keeping
+	// its owner on it. Only the owner may change it: a caller who can read it
+	// but is not its owner gets a forbidden error, and one who cannot read it
+	// gets the same not-found error as for a missing Document. An unknown
+	// Principal or Group name is a bad request. The Document is returned as
+	// GET /documents/{id} answers it for its owner.
+	ReplaceAccessList(ctx context.Context, id uuid.UUID, list types.AccessList) (*types.Document, error)
 	// GetDocumentByID returns a Document the caller can read; one that does
 	// not exist and one they cannot read are the same not-found error.
 	GetDocumentByID(ctx context.Context, id uuid.UUID) (*types.Document, error)
@@ -99,6 +111,10 @@ type DocumentRepository interface {
 	// It is the system view the ingest activities use, which run with no
 	// Principal; it returns ErrDocumentNotFound when no row matches.
 	GetDocumentByID(ctx context.Context, id uuid.UUID) (*types.Document, error)
+	// LockDocument locks the Document row until the surrounding transaction
+	// ends, so an Access List replacement cannot interleave with a delete,
+	// re-upload or another replacement. A missing row is ErrDocumentNotFound.
+	LockDocument(ctx context.Context, id uuid.UUID) error
 	// GetDocumentUploadID returns the Document's current upload ID without
 	// locking. An ingest activity calls it after its Ingest Event insert,
 	// which already holds the Document row lock, to notice that the upload it
@@ -131,6 +147,10 @@ type DocumentRepository interface {
 	ListReadableDocumentIDs(ctx context.Context, principalID uuid.UUID) ([]uuid.UUID, error)
 	// GetAccessList returns the names on a Document's Access List.
 	GetAccessList(ctx context.Context, id uuid.UUID) (*types.AccessList, error)
+	// ReplaceAccessList deletes every grant of the Document and inserts
+	// grants. It starts no transaction: the caller runs it in one so a failed
+	// insert leaves the previous Access List in place.
+	ReplaceAccessList(ctx context.Context, documentID uuid.UUID, grants types.AccessGrants) error
 	// ListPendingDocuments returns the current upload of every Document with
 	// parse_status pending, ordered by Document ID. That includes a Document
 	// whose workflow is queued but has not set processing yet; starting it

@@ -14,7 +14,7 @@ import (
 func TestARevokedKeyGets401OnTheNextRequest(t *testing.T) {
 	authn, store := realAuth(db.NewStore(dbtest.Migrated(t)))
 	ctx := context.Background()
-	if _, err := store.CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := store.CreatePrincipal(ctx, "alice", false); err != nil {
 		t.Fatal(err)
 	}
 	leaked, leakedKey, err := store.CreateAPIKey(ctx, "alice")

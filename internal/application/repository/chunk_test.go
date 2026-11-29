@@ -16,6 +16,7 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	"github.com/phongnd2802/trelis/internal/db/sqlc"
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -189,7 +190,7 @@ func TestReplaceChunksStoresParentChunksAndLinksChunksToThem(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +276,7 @@ func TestChunkSearchesReturnTheParentID(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +367,7 @@ func TestListParentChunksReturnsOnlyReadableDocumentsParents(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +441,7 @@ func TestSetChunkEmbeddingStoresTheVectorAndModel(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +804,7 @@ func TestSearchDenseSkipsChunksOfAnotherModelAtAnotherDimension(t *testing.T) {
 	single := singleConnPool(t)
 
 	s := db.NewStore(single)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

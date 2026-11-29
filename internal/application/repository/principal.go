@@ -53,15 +53,30 @@ func (r *principalRepository) ResolveNames(ctx context.Context, list types.Acces
 	return grants, nil
 }
 
-func (r *principalRepository) CreatePrincipal(ctx context.Context, name string) (types.Principal, error) {
-	row, err := r.store.Querier(ctx).CreatePrincipal(ctx, name)
+func (r *principalRepository) CreatePrincipal(ctx context.Context, name string, operator bool) (types.Principal, error) {
+	row, err := r.store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: name, IsOperator: operator})
 	if db.IsUniqueViolation(err) {
 		return types.Principal{}, fmt.Errorf("%w: %s", ErrPrincipalExists, name)
 	}
 	if err != nil {
 		return types.Principal{}, fmt.Errorf("create principal %q: %w", name, err)
 	}
-	return types.Principal{ID: row.ID, Name: row.Name, Groups: []types.Group{}}, nil
+	return types.Principal{ID: row.ID, Name: row.Name, Operator: row.IsOperator, Groups: []types.Group{}}, nil
+}
+
+// SetOperator sets the Principal's operator flag; an unknown ID is
+// ErrPrincipalNotFound.
+func (r *principalRepository) SetOperator(ctx context.Context, principalID uuid.UUID, operator bool) error {
+	n, err := r.store.Querier(ctx).SetPrincipalOperator(ctx, sqlc.SetPrincipalOperatorParams{
+		ID: principalID, IsOperator: operator,
+	})
+	if err != nil {
+		return fmt.Errorf("set operator of principal %s: %w", principalID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrPrincipalNotFound, principalID)
+	}
+	return nil
 }
 
 func (r *principalRepository) CreateGroup(ctx context.Context, name string) (types.Group, error) {
@@ -83,7 +98,7 @@ func (r *principalRepository) GetPrincipalByName(ctx context.Context, name strin
 	if err != nil {
 		return types.Principal{}, fmt.Errorf("principal %q: %w", name, err)
 	}
-	return types.Principal{ID: row.ID, Name: row.Name}, nil
+	return types.Principal{ID: row.ID, Name: row.Name, Operator: row.IsOperator}, nil
 }
 
 func (r *principalRepository) GetGroupByName(ctx context.Context, name string) (types.Group, error) {
@@ -101,6 +116,15 @@ func (r *principalRepository) AddMember(ctx context.Context, groupID, principalI
 	err := r.store.Querier(ctx).AddGroupMember(ctx, sqlc.AddGroupMemberParams{GroupID: groupID, PrincipalID: principalID})
 	if err != nil {
 		return fmt.Errorf("add principal %s to group %s: %w", principalID, groupID, err)
+	}
+	return nil
+}
+
+// RemoveMember deletes one membership; an absent one is a no-op.
+func (r *principalRepository) RemoveMember(ctx context.Context, groupID, principalID uuid.UUID) error {
+	err := r.store.Querier(ctx).RemoveGroupMember(ctx, sqlc.RemoveGroupMemberParams{GroupID: groupID, PrincipalID: principalID})
+	if err != nil {
+		return fmt.Errorf("remove principal %s from group %s: %w", principalID, groupID, err)
 	}
 	return nil
 }

@@ -78,7 +78,13 @@ func TestAdminRejectsBadUsage(t *testing.T) {
 		{"principal"},
 		{"principal", "create"},
 		{"principal", "create", "a", "b"},
+		{"principal", "create", "--operator"},
+		{"principal", "create", "--operator", "a", "b"},
+		{"principal", "set-operator", "alice"},
+		{"principal", "set-operator", "alice", "--maybe"},
+		{"principal", "set-operator", "alice", "--on", "x"},
 		{"group", "add-member", "tax"},
+		{"group", "remove-member", "tax"},
 		{"key", "delete", "alice"},
 		{"key", "list"},
 		{"key", "revoke"},
@@ -88,6 +94,65 @@ func TestAdminRejectsBadUsage(t *testing.T) {
 		if _, err := runAdmin(t, s, args...); !errors.Is(err, errUsage) {
 			t.Errorf("admin %q: err = %v, want a usage error", args, err)
 		}
+	}
+}
+
+func TestAdminCreatesAndChangesAnOperator(t *testing.T) {
+	s := newServices(t)
+	ctx := context.Background()
+	if _, err := runAdmin(t, s, "principal", "create", "--operator", "root"); err != nil {
+		t.Fatalf("principal create --operator: %v", err)
+	}
+	out, err := runAdmin(t, s, "key", "create", "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key := createdKey(t, out)
+	if p, err := s.Authenticate(ctx, key); err != nil || !p.Operator {
+		t.Fatalf("created operator authenticates as %+v, %v; want operator true", p, err)
+	}
+	if _, err := runAdmin(t, s, "principal", "set-operator", "root", "--off"); err != nil {
+		t.Fatalf("principal set-operator --off: %v", err)
+	}
+	if p, err := s.Authenticate(ctx, key); err != nil || p.Operator {
+		t.Errorf("after set-operator --off = %+v, %v; want operator false", p, err)
+	}
+	if _, err := runAdmin(t, s, "principal", "set-operator", "root", "--on"); err != nil {
+		t.Fatalf("principal set-operator --on: %v", err)
+	}
+	if p, err := s.Authenticate(ctx, key); err != nil || !p.Operator {
+		t.Errorf("after set-operator --on = %+v, %v; want operator true", p, err)
+	}
+}
+
+func TestAdminRemovesAGroupMember(t *testing.T) {
+	s := newServices(t)
+	ctx := context.Background()
+	for _, args := range [][]string{
+		{"principal", "create", "alice"},
+		{"group", "create", "tax"},
+		{"group", "add-member", "tax", "alice"},
+	} {
+		if _, err := runAdmin(t, s, args...); err != nil {
+			t.Fatalf("admin %v: %v", args, err)
+		}
+	}
+	out, err := runAdmin(t, s, "key", "create", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key := createdKey(t, out)
+	if p, err := s.Authenticate(ctx, key); err != nil || len(p.Groups) != 1 {
+		t.Fatalf("alice before the removal = %+v, %v; want tax", p, err)
+	}
+	if _, err := runAdmin(t, s, "group", "remove-member", "tax", "alice"); err != nil {
+		t.Fatalf("group remove-member: %v", err)
+	}
+	if p, err := s.Authenticate(ctx, key); err != nil || len(p.Groups) != 0 {
+		t.Errorf("alice after the removal = %+v, %v; want no Groups", p, err)
+	}
+	if _, err := runAdmin(t, s, "group", "remove-member", "tax", "alice"); err != nil {
+		t.Errorf("removing an absent member = %v, want a no-op", err)
 	}
 }
 
@@ -176,9 +241,13 @@ func TestAdminErrorsKeepTheirWording(t *testing.T) {
 		want string
 	}{
 		{[]string{"principal", "create", "alice"}, `auth: already exists: principal "alice"`},
+		{[]string{"principal", "create", "--operator", "alice"}, `auth: already exists: principal "alice"`},
+		{[]string{"principal", "set-operator", "ghost", "--on"}, `auth: not found: principal "ghost"`},
 		{[]string{"group", "create", "tax"}, `auth: already exists: group "tax"`},
 		{[]string{"group", "add-member", "nope", "alice"}, `auth: not found: group "nope"`},
 		{[]string{"group", "add-member", "tax", "ghost"}, `auth: not found: principal "ghost"`},
+		{[]string{"group", "remove-member", "nope", "alice"}, `auth: not found: group "nope"`},
+		{[]string{"group", "remove-member", "tax", "ghost"}, `auth: not found: principal "ghost"`},
 		{[]string{"key", "create", "ghost"}, `auth: not found: principal "ghost"`},
 		{[]string{"key", "list", "ghost"}, `auth: not found: principal "ghost"`},
 		{[]string{"key", "revoke", "0190d2a8-0000-7000-8000-000000000001"}, "auth: not found: key 0190d2a8-0000-7000-8000-000000000001"},
