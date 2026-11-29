@@ -103,6 +103,19 @@ jobs:
       - name: Test eval harness
         run: cd eval && uv run pytest
 
+  # The Vite app (web/): ESLint, tsc, vitest and a production build.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+      - name: Lint and test web
+        run: make web-lint web-test
+      - name: Build web
+        run: cd web && pnpm build
+
   # The whole compose stack on a fresh runner (the clean-checkout case), then
   # again over the same volumes to prove every init step is idempotent.
   compose-smoke:
@@ -124,10 +137,24 @@ jobs:
           set: |
             trelis.cache-from=type=gha,scope=trelis
             trelis.cache-to=type=gha,scope=trelis,mode=max
+      - name: Build web image (GitHub Actions cache)
+        uses: docker/bake-action@v6
+        with:
+          source: .
+          files: compose.yaml
+          targets: web
+          load: true
+          set: |
+            web.cache-from=type=gha,scope=web
+            web.cache-to=type=gha,scope=web,mode=max
       - name: First boot (empty volumes)
         run: BUILD=0 WAIT_TIMEOUT=600 make stack-up
       - name: Ready
         run: curl -fsS --retry 15 --retry-delay 2 --retry-all-errors localhost:8080/readyz
+      - name: Web UI and API proxy
+        run: |
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors localhost:3000/ | grep -q '<div id="root">'
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors localhost:3000/api/healthz
       - name: Second boot (same volumes)
         run: |
           docker compose down

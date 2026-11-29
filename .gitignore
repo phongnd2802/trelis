@@ -40,6 +40,10 @@ go.work.sum
 .qwen/skills/
 /skills-lock.json
 
+# Frontend (web/)
+/web/node_modules/
+/web/dist/
+
 # Eval harness (eval/, external Python per ADR-0001)
 /eval/data/
 /eval/runs/

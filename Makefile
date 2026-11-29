@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test stack-up dev-up dev-down clean
+.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test web-lint web-test web-dev stack-up dev-up dev-down clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -17,6 +17,9 @@ help:
 	@echo "  test-linked  full tests against the linked anydoc archive"
 	@echo "  eval-lint    ruff lint and format check of the eval harness (needs uv)"
 	@echo "  eval-test    eval harness tests (cd eval && uv run pytest; needs uv)"
+	@echo "  web-lint     install, eslint and tsc in web/ (needs pnpm)"
+	@echo "  web-test     vitest run in web/ (needs pnpm)"
+	@echo "  web-dev      Vite dev server on http://localhost:5173 (needs \`make dev\`)"
 	@echo "  test-integration  HTTP API tests against Postgres, Neo4j, silo (S3) and Temporal in testcontainers (needs Docker)"
 	@echo "  test-integration-linked  the same with the anydoc engine linked (needs anydoc-lib)"
 	@echo "  vet          go vet both build variants (vet-lite / vet-linked for one)"
@@ -66,6 +69,16 @@ eval-lint:
 
 eval-test:
 	cd eval && uv run pytest
+
+# The Vite app (web/); kept out of lint/test so the Go jobs need no pnpm.
+web-lint:
+	cd web && pnpm install --frozen-lockfile && pnpm lint && pnpm typecheck
+
+web-test:
+	cd web && pnpm install --frozen-lockfile && pnpm test
+
+web-dev:
+	cd web && pnpm dev
 
 # Behind the integration build tag so `make test` needs no Docker; see
 # internal/integration. -count=1 because the cache cannot see the containers.

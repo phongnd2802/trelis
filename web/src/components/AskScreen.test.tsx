@@ -1,0 +1,306 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+
+import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
+import { AskScreen } from './AskScreen';
+
+const chunk = {
+  id: 'chunk-1',
+  document_id: 'doc-1',
+  seq: 3,
+  content: 'The chunk text.\nSecond line.',
+  context_header: 'Section A',
+  start_offset: 0,
+  end_offset: 33,
+  created_at: '2026-01-01T00:00:00Z',
+};
+
+const documentInfo = {
+  id: 'doc-1',
+  title: 'Tax Guide',
+  file_name: 'tax.md',
+  file_type: 'md',
+  file_size: 10,
+  file_hash: 'hash',
+  parse_status: 'completed',
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+};
+
+function renderAsk() {
+  return render(
+    <AskScreen
+      apiKey="secret"
+      principalName="alice"
+      onSignOut={vi.fn()}
+      onUnauthorized={vi.fn()}
+    />,
+  );
+}
+
+async function ask(user: ReturnType<typeof userEvent.setup>, question = 'What is the rate?') {
+  await user.type(screen.getByLabelText('Question'), question);
+  await user.click(screen.getByRole('button', { name: 'Ask' }));
+}
+
+describe('AskScreen', () => {
+  it('shows a token while the stream is still open', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('started', { answer_id: 'answer-1' }));
+      stream.send(sseFrame('token', { text: 'Hello' }, 2));
+    });
+
+    expect(await screen.findByText('Hello')).toBeInTheDocument();
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('replaces the streamed text with the cleaned answer on done', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'Streamed answer [1].' }, 2));
+      stream.send(
+        sseFrame(
+          'citation',
+          { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+          3,
+        ),
+      );
+      stream.send(sseFrame('done', { answer: 'Cleaned answer [1].', finish_reason: 'stop' }, 4));
+    });
+
+    expect(await screen.findByText('Cleaned answer')).toBeInTheDocument();
+    expect(screen.queryByText('Streamed answer')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Source 1' })).toBeInTheDocument();
+  });
+
+  it('renders each cited number in a list as its own source button', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1, 3].' }, 2));
+      stream.send(
+        sseFrame(
+          'citation',
+          { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+          3,
+        ),
+      );
+      stream.send(
+        sseFrame(
+          'citation',
+          { marker: 3, chunk_id: 'chunk-3', document_id: 'doc-3' },
+          4,
+        ),
+      );
+      stream.send(sseFrame('done', { answer: 'See [1, 3].', finish_reason: 'stop' }, 5));
+    });
+
+    expect(await screen.findByRole('button', { name: 'Source 1' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Source 3' })).toBeInTheDocument();
+    expect(screen.getByText('See [')).toBeInTheDocument();
+  });
+
+  it('shows the message of a JSON failure before the stream starts', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1006, message: 'model provider rejected the call' } },
+        502,
+      ),
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'model provider rejected the call',
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/answer',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer secret',
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+        }),
+      }),
+    );
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: 'What is the rate?',
+      debug: false,
+    });
+  });
+
+  it('shows an error frame and keeps the text streamed so far', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'Partial answer' }, 2));
+      stream.send(sseFrame('error', { message: 'generation failed' }, 3));
+    });
+
+    expect(await screen.findByText('Partial answer')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('generation failed');
+  });
+
+  it('opens the cited Chunk and its Document when a source is clicked', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: chunk }));
+      }
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+      stream.send(
+        sseFrame(
+          'citation',
+          { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+          3,
+        ),
+      );
+      stream.send(sseFrame('done', { answer: 'See [1].', finish_reason: 'stop' }, 4));
+    });
+
+    const source = await screen.findByRole('button', { name: 'Source 1' });
+    await user.click(source);
+
+    expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+    expect(screen.getByText('Section A')).toBeInTheDocument();
+    expect(screen.getByText('Chunk 3')).toBeInTheDocument();
+    expect(screen.getByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/chunks/chunk-1',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('says a missing source is not available', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/chunks/chunk-1' || url === '/api/documents/doc-1') {
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 1004, message: 'chunk not found' } },
+            404,
+          ),
+        );
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+      stream.send(
+        sseFrame(
+          'citation',
+          { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+          3,
+        ),
+      );
+      stream.send(sseFrame('done', { answer: 'See [1].', finish_reason: 'stop' }, 4));
+    });
+
+    await user.click(await screen.findByRole('button', { name: 'Source 1' }));
+
+    expect(await screen.findByText('Source not available.')).toBeInTheDocument();
+  });
+
+  it('reports a 401 from the answer to the app', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ error: 'invalid API key' }, 401));
+    const onUnauthorized = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <AskScreen
+        apiKey="secret"
+        principalName="alice"
+        onSignOut={vi.fn()}
+        onUnauthorized={onUnauthorized}
+      />,
+    );
+
+    await ask(user);
+
+    await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
+  });
+
+  it('signs out from the header', async () => {
+    stubFetch();
+    const onSignOut = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <AskScreen
+        apiKey="secret"
+        principalName="alice"
+        onSignOut={onSignOut}
+        onUnauthorized={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+  });
+});
