@@ -8,6 +8,34 @@ class ResizeObserverStub {
   disconnect() {}
 }
 
+// Timers a test started that have neither run nor been cleared. Radix
+// HoverCard starts an open timer on every pointerenter and every focus but
+// keeps only the latest id, so a click (which fires both) leaves a timer that
+// unmounting cannot clear. Left alone it fires after the test, and after a
+// file's last test jsdom is already gone, so React throws "window is not
+// defined" as an unhandled error that fails the run.
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+globalThis.setTimeout = ((handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+  const id = realSetTimeout(
+    (...callbackArgs: unknown[]) => {
+      pendingTimers.delete(id);
+      if (typeof handler === 'function') handler(...callbackArgs);
+    },
+    delay,
+    ...args,
+  );
+  pendingTimers.add(id);
+  return id;
+}) as typeof setTimeout;
+
+globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+  if (id !== undefined) pendingTimers.delete(id);
+  realClearTimeout(id);
+}) as typeof clearTimeout;
+
 beforeEach(() => {
   localStorage.clear();
   Object.defineProperty(window, 'innerWidth', {
@@ -35,6 +63,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  // Nothing a test scheduled may run once it has finished.
+  for (const id of pendingTimers) realClearTimeout(id);
+  pendingTimers.clear();
   document.documentElement.classList.remove('dark');
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
