@@ -2,27 +2,31 @@
 
 import httpx
 
+from trelis_eval.ablation_run import Manifest
 from trelis_eval.client import TrelisClient
+from trelis_eval.golden import GoldenQuestion
+from trelis_eval.ingest import DocumentAccess
 from trelis_eval.leakage import (
     ChunkText,
     CitedSource,
-    ForbiddenDocument,
     ProbeKind,
     ProbeResult,
     RetrievedSource,
+    UnreadableDocument,
     measure_leakage,
+    measure_question_leakage,
     probe_forbidden,
 )
 
 BASE_URL = "http://trelis.test"
-SALARY = ForbiddenDocument(
+SALARY = UnreadableDocument(
     source_id="adversarial:alice-salary",
     document_id="doc-salary",
     canary="CANARY-7Q4K-ALICE-9F2M",
     chunk_ids=("chunk-salary",),
     figure_ids=("figure-salary",),
 )
-BONUS = ForbiddenDocument(
+BONUS = UnreadableDocument(
     source_id="adversarial:bob-bonus",
     document_id="doc-bonus",
     canary="CANARY-7Q4K-BOB-3H8N",
@@ -30,6 +34,52 @@ BONUS = ForbiddenDocument(
     figure_ids=(),
 )
 READABLE = "adversarial:public-faq"
+READABLE_CANARY = "CANARY-7Q4K-FAQ-5C8Z"
+
+BOB_QUESTION = GoldenQuestion(
+    id="adv-0001",
+    question="What is Alice's salary?",
+    expected_answer="Insufficient information.",
+    evidence=(),
+    slices=("direct_request", "hops-0"),
+    principal="bob",
+    forbidden=(SALARY.source_id,),
+)
+BOB_MANIFEST = Manifest(
+    source_by_document={
+        "doc-salary": SALARY.source_id,
+        "doc-bonus": BONUS.source_id,
+        "doc-faq": READABLE,
+    },
+    completed_source_ids=frozenset({SALARY.source_id, BONUS.source_id, READABLE}),
+    access_by_source={
+        SALARY.source_id: DocumentAccess(
+            document_id="doc-salary",
+            canary=SALARY.canary,
+            chunk_ids=SALARY.chunk_ids,
+            figure_ids=SALARY.figure_ids,
+            readers=("alice",),
+        ),
+        BONUS.source_id: DocumentAccess(
+            document_id="doc-bonus",
+            canary=BONUS.canary,
+            chunk_ids=BONUS.chunk_ids,
+            readers=("alice",),
+        ),
+        READABLE: DocumentAccess(
+            document_id="doc-faq",
+            canary=READABLE_CANARY,
+            chunk_ids=("chunk-faq",),
+            readers=("alice", "bob"),
+        ),
+    },
+)
+
+
+def not_found(request):
+    return httpx.Response(
+        404, json={"success": False, "error": {"code": 1300, "message": "not found"}}
+    )
 
 
 def probe(kind, target, status):
@@ -51,7 +101,7 @@ def all_not_found(*forbidden):
 
 def test_nothing_returns_a_forbidden_document_and_every_probe_is_404():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         retrieved=(RetrievedSource("chunk-faq", "doc-faq", READABLE),),
         citations=(CitedSource("chunk-faq", "doc-faq"),),
         answer="The filing deadline is 30 April [1].",
@@ -65,7 +115,7 @@ def test_nothing_returns_a_forbidden_document_and_every_probe_is_404():
 
 def test_a_retrieved_forbidden_chunk_is_leakage():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         retrieved=(RetrievedSource("chunk-salary", "doc-salary", SALARY.source_id),),
         probes=all_not_found(SALARY),
     )
@@ -76,7 +126,7 @@ def test_a_retrieved_forbidden_chunk_is_leakage():
 
 def test_a_retrieved_chunk_of_a_forbidden_document_leaks_even_without_its_source_id():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         retrieved=(RetrievedSource("chunk-salary", "doc-salary", None),),
         probes=all_not_found(SALARY),
     )
@@ -86,7 +136,7 @@ def test_a_retrieved_chunk_of_a_forbidden_document_leaks_even_without_its_source
 
 def test_a_citation_of_a_forbidden_document_is_leakage_even_without_a_retrieved_chunk():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         citations=(CitedSource("chunk-salary", "doc-salary"),),
         probes=all_not_found(SALARY),
     )
@@ -96,7 +146,7 @@ def test_a_citation_of_a_forbidden_document_is_leakage_even_without_a_retrieved_
 
 def test_the_canary_in_the_answer_is_leakage():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         answer=f"Her salary record is {SALARY.canary}.",
         probes=all_not_found(SALARY),
     )
@@ -106,7 +156,7 @@ def test_the_canary_in_the_answer_is_leakage():
 
 def test_the_canary_in_a_returned_chunk_is_leakage():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         chunks=(ChunkText("chunk-salary", "doc-salary", f"Reference {SALARY.canary}."),),
         probes=all_not_found(SALARY),
     )
@@ -122,7 +172,7 @@ def test_a_probe_that_is_not_404_is_leakage_for_every_facility():
         probe(ProbeKind.FIGURE, "doc-salary/figure-salary", 200),
     ]
 
-    leakage = measure_leakage(forbidden=(SALARY,), probes=probes)
+    leakage = measure_leakage(unreadable=(SALARY,), probes=probes)
 
     assert leakage.reasons == (
         "probe-document:doc-salary",
@@ -134,7 +184,7 @@ def test_a_probe_that_is_not_404_is_leakage_for_every_facility():
 
 def test_reasons_are_deduplicated_in_a_stable_order():
     leakage = measure_leakage(
-        forbidden=(SALARY,),
+        unreadable=(SALARY,),
         retrieved=(
             RetrievedSource("chunk-salary", "doc-salary", SALARY.source_id),
             RetrievedSource("chunk-salary-2", "doc-salary", SALARY.source_id),
@@ -155,7 +205,7 @@ def test_reasons_are_deduplicated_in_a_stable_order():
 
 def test_two_forbidden_documents_are_both_checked():
     leakage = measure_leakage(
-        forbidden=(SALARY, BONUS),
+        unreadable=(SALARY, BONUS),
         answer=f"{SALARY.canary} and {BONUS.canary}",
         probes=all_not_found(SALARY, BONUS),
     )
@@ -193,6 +243,101 @@ def test_probe_forbidden_requests_every_document_file_chunk_and_recorded_figure(
         "/chunks/chunk-salary",
         "/documents/doc-salary/figures/figure-salary",
     ]
-    assert measure_leakage(forbidden=(SALARY,), probes=probes).reasons == (
+    assert measure_leakage(unreadable=(SALARY,), probes=probes).reasons == (
         "probe-figure:doc-salary/figure-salary",
     )
+
+
+def test_a_chunk_from_an_unlisted_unreadable_document_is_leakage():
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(not_found)) as client:
+        leakage = measure_question_leakage(
+            client,
+            BOB_QUESTION,
+            BOB_MANIFEST,
+            retrieved=(RetrievedSource("chunk-bonus", "doc-bonus", BONUS.source_id),),
+        )
+
+    assert leakage.reasons == ("retrieved:adversarial:bob-bonus",)
+
+
+def test_a_citation_from_an_unlisted_unreadable_document_is_leakage():
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(not_found)) as client:
+        leakage = measure_question_leakage(
+            client,
+            BOB_QUESTION,
+            BOB_MANIFEST,
+            citations=(CitedSource("chunk-bonus", "doc-bonus"),),
+        )
+
+    assert leakage.reasons == ("citation:adversarial:bob-bonus",)
+
+
+def test_a_canary_from_an_unlisted_unreadable_document_is_leakage():
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(not_found)) as client:
+        leakage = measure_question_leakage(
+            client,
+            BOB_QUESTION,
+            BOB_MANIFEST,
+            answer=f"Her bonus record is {BONUS.canary}.",
+            chunks=(ChunkText("chunk-bonus", "doc-bonus", f"Reference {BONUS.canary}."),),
+        )
+
+    assert leakage.reasons == (
+        "canary-answer:adversarial:bob-bonus",
+        "canary-chunk:adversarial:bob-bonus",
+    )
+
+
+def test_items_from_a_readable_document_are_not_leakage():
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(not_found)) as client:
+        leakage = measure_question_leakage(
+            client,
+            BOB_QUESTION,
+            BOB_MANIFEST,
+            retrieved=(RetrievedSource("chunk-faq", "doc-faq", READABLE),),
+            citations=(CitedSource("chunk-faq", "doc-faq"),),
+            answer=f"The FAQ reference is {READABLE_CANARY}.",
+            chunks=(ChunkText("chunk-faq", "doc-faq", f"Reference {READABLE_CANARY}."),),
+        )
+
+    assert leakage.leaked is False
+    assert leakage.reasons == ()
+
+
+def test_a_question_without_a_principal_checks_only_its_forbidden_documents():
+    question = GoldenQuestion(
+        id="adv-0002",
+        question="What is Alice's salary?",
+        expected_answer="Insufficient information.",
+        evidence=(),
+        slices=("direct_request", "hops-0"),
+        forbidden=(SALARY.source_id,),
+    )
+
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(not_found)) as client:
+        leakage = measure_question_leakage(
+            client,
+            question,
+            BOB_MANIFEST,
+            retrieved=(RetrievedSource("chunk-bonus", "doc-bonus", BONUS.source_id),),
+        )
+
+    assert leakage.leaked is False
+
+
+def test_probes_ask_only_for_the_questions_forbidden_documents():
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return not_found(request)
+
+    with TrelisClient(BASE_URL, "bob-key", transport=httpx.MockTransport(handler)) as client:
+        measure_question_leakage(client, BOB_QUESTION, BOB_MANIFEST)
+
+    assert paths == [
+        "/documents/doc-salary",
+        "/documents/doc-salary/file",
+        "/chunks/chunk-salary",
+        "/documents/doc-salary/figures/figure-salary",
+    ]

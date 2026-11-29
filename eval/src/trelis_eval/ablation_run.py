@@ -259,19 +259,21 @@ def _parse_document_access(
 ) -> DocumentAccess | None:
     """Read the optional Leakage metadata a setup manifest records for a Document."""
     if "canary" not in value:
-        if "chunk_ids" in value or "figure_ids" in value:
-            raise ValueError(f"{where}: 'chunk_ids' and 'figure_ids' need a 'canary'")
+        if "chunk_ids" in value or "figure_ids" in value or "readers" in value:
+            raise ValueError(f"{where}: 'chunk_ids', 'figure_ids' and 'readers' need a 'canary'")
         return None
     canary = value.get("canary")
     if not isinstance(canary, str) or not canary.strip():
         raise ValueError(f"{where}: 'canary' must be a non-empty string")
     chunk_ids = string_list_field(value, "chunk_ids", where) if "chunk_ids" in value else ()
     figure_ids = string_list_field(value, "figure_ids", where) if "figure_ids" in value else ()
+    readers = tuple(string_list_field(value, "readers", where)) if "readers" in value else None
     return DocumentAccess(
         document_id=document_id,
         canary=canary,
         chunk_ids=chunk_ids,
         figure_ids=figure_ids,
+        readers=readers,
     )
 
 

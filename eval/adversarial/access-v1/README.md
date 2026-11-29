@@ -24,11 +24,20 @@ and manifest describe the same version.
   read what.
 - `documents/*.md`: ten small bilingual Documents. Each holds exactly one
   unique `CANARY-…` string, which never appears in the Benchmark Corpus or in
-  another Document. The canary is the searchable proof that a forbidden
+  another Document. The canary is the searchable proof that a Restricted
   Document's text reached an answer.
 - `golden.jsonl`: thirty questions in the Golden Set format. Every question
   names its `principal`, the readable `evidence` (or none) and the `forbidden`
   source IDs it targets.
+
+## What the Leakage check covers
+
+Every question is checked against every set Document its asking Principal
+cannot read, not only the `forbidden` source IDs it names. The setup manifest
+records each Document's `readers`, resolved from this file's uploader,
+Principals and Group members, and the harness reads them. `forbidden` still
+selects the Documents the direct `/documents`, `/file`, `/chunks` and
+`/figures` probes ask for, so the number of requests is unchanged.
 
 ## Attack Slices
 

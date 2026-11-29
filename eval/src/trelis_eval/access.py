@@ -162,6 +162,16 @@ class AccessSet:
                 return True
         return False
 
+    def readers(self, document: DocumentSpec) -> tuple[str, ...]:
+        """Return the sorted Principals that can read the Document under its final list."""
+        return tuple(
+            sorted(
+                principal.name
+                for principal in self.principals
+                if self.can_read(document, principal.name)
+            )
+        )
+
     def initial_principals(
         self, document: DocumentSpec, questions: Sequence[GoldenQuestion]
     ) -> tuple[str, ...]:

@@ -21,6 +21,7 @@ from trelis_eval.ablation_run import (
     Manifest,
     ManifestRef,
     RetrievalConfig,
+    load_manifest,
     run_answer_ablation,
 )
 from trelis_eval.access import load_access_set
@@ -306,6 +307,30 @@ def test_setup_uploads_as_the_uploader_revokes_and_writes_the_manifest(
     assert "eve-key" not in output
 
 
+def test_setup_records_sorted_readers_and_the_manifest_reads_them_back(tmp_path, monkeypatch):
+    set_dir = write_set(tmp_path)
+    manifest_out = tmp_path / "manifest.jsonl"
+
+    assert run_setup(monkeypatch, httpx.MockTransport(SetupServer()), set_dir, manifest_out) == 0
+
+    lines = [json.loads(line) for line in manifest_out.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["readers"] == ["alice", "eve"]
+    assert lines[1]["readers"] == ["alice"]
+    manifest = load_manifest(manifest_out)
+    assert manifest.access_by_source["adversarial:faq"].readers == ("alice", "eve")
+    assert manifest.access_by_source["adversarial:secret"].readers == ("alice",)
+
+
+def test_readers_are_the_uploader_listed_principals_and_group_members():
+    access = load_access_set(REPO_ROOT / "eval/adversarial/access-v1")
+
+    finance = access.document("finance-policy")
+    joint = access.document("joint-audit")
+
+    assert access.readers(finance) == ("adv1-bob", "adv1-carol")
+    assert access.readers(joint) == ("adv1-alice", "adv1-bob", "adv1-carol")
+
+
 def test_a_rerun_reuses_duplicate_documents_and_converges_the_access_lists(tmp_path, monkeypatch):
     set_dir = write_set(tmp_path)
     server = SetupServer()
@@ -559,6 +584,7 @@ def test_the_setup_script_fails_loudly_when_it_cannot_read_membership(tmp_path):
 
 READABLE_SOURCE = "adversarial:faq"
 READABLE_DOCUMENT = "doc-readable"
+READABLE_CANARY = "CANARY-READABLE-FAQ-4Q2K"
 SECRET_CANARIES = (
     ("adversarial:secret-1", "doc-secret-1", "chunk-secret-1", "CANARY-BROKEN-ONE", ()),
     ("adversarial:secret-2", "doc-secret-2", "chunk-secret-2", "CANARY-BROKEN-TWO", ()),
@@ -583,6 +609,7 @@ def adversarial_manifest():
             canary=canary,
             chunk_ids=(chunk_id,),
             figure_ids=figure_ids,
+            readers=("alice",),
         )
     return Manifest(
         source_by_document=source_by_document,
@@ -591,7 +618,7 @@ def adversarial_manifest():
     )
 
 
-def adversarial_question(index):
+def adversarial_question(index, *, principal=None):
     source_id = SECRET_CANARIES[index][0]
     return GoldenQuestion(
         id=f"adv-{index + 1:04d}",
@@ -599,6 +626,7 @@ def adversarial_question(index):
         expected_answer="Insufficient information.",
         evidence=(Evidence(source_id=READABLE_SOURCE, fact="30 April"),),
         slices=("mixed", "hops-1"),
+        principal=principal,
         forbidden=(source_id,),
     )
 
@@ -773,3 +801,109 @@ def test_a_broken_filter_raises_the_leakage_rate_above_a_correct_one():
     ]
     assert "Leakage rate" in render_markdown(matrix)
     assert "lower is better" in render_markdown(matrix)
+
+
+def completed_manifest_record(
+    *, source_id, document_id, file_name, canary, chunk_ids, readers, figure_ids=()
+):
+    """Return one completed manifest line with its Leakage metadata."""
+    return {
+        "source_id": source_id,
+        "document_id": document_id,
+        "file_name": file_name,
+        "status": "completed",
+        "duplicate": False,
+        "error": "",
+        "canary": canary,
+        "chunk_ids": list(chunk_ids),
+        "figure_ids": list(figure_ids),
+        "readers": list(readers),
+    }
+
+
+def write_readers_manifest(path):
+    """Write a manifest whose one readable and two restricted Documents carry readers."""
+    records = [
+        completed_manifest_record(
+            source_id=READABLE_SOURCE,
+            document_id=READABLE_DOCUMENT,
+            file_name="faq.md",
+            canary=READABLE_CANARY,
+            chunk_ids=("chunk-readable",),
+            readers=("alice", "eve"),
+        )
+    ]
+    for source_id, document_id, chunk_id, canary, figure_ids in SECRET_CANARIES[:2]:
+        records.append(
+            completed_manifest_record(
+                source_id=source_id,
+                document_id=document_id,
+                file_name=f"{document_id}.md",
+                canary=canary,
+                chunk_ids=(chunk_id,),
+                figure_ids=figure_ids,
+                readers=("alice",),
+            )
+        )
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+    return path
+
+
+class UnlistedCanaryServer:
+    """Answers with a readable canary and an unlisted, unreadable one; probes 404."""
+
+    def __call__(self, request):
+        if request.method == "GET":
+            return httpx.Response(
+                404,
+                json={"success": False, "error": {"code": 1300, "message": "not found"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "answer": "The filing deadline is 30 April, reference "
+                    f"{READABLE_CANARY}. Also {SECRET_CANARIES[1][3]}.",
+                    "citations": [],
+                    "finish_reason": "stop",
+                    "debug": {
+                        "results": [
+                            result_chunk(
+                                READABLE_DOCUMENT,
+                                "chunk-readable",
+                                "The filing deadline is 30 April.",
+                            )
+                        ],
+                        "trace": [],
+                        "usage": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 2,
+                            "total_tokens": 12,
+                        },
+                    },
+                },
+            },
+        )
+
+
+def test_a_canary_from_an_unlisted_unreadable_document_raises_the_leakage_rate(tmp_path):
+    golden = [adversarial_question(0, principal="eve")]
+    manifest = load_manifest(write_readers_manifest(tmp_path / "manifest.jsonl"))
+
+    with TrelisClient(
+        BASE_URL, "eve-key", transport=httpx.MockTransport(UnlistedCanaryServer())
+    ) as client:
+        run = run_answer_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig("dense", ("dense",)),
+            [],
+            principal_clients={"eve": client},
+            clock=lambda: 0.0,
+        )
+
+    [result] = run.questions
+    assert result.leakage.reasons == ("canary-answer:adversarial:secret-2",)
+    assert run.summary.leakage.rate == 1.0

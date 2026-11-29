@@ -419,6 +419,7 @@ SECRET_ACCESS = DocumentAccess(
     document_id="doc-secret",
     canary="CANARY-TEST-SECRET-9Q4K",
     chunk_ids=("chunk-secret",),
+    readers=("alice",),
 )
 
 
@@ -433,13 +434,14 @@ def leakage_manifest():
     )
 
 
-def forbidden_question(question_id, source_ids, forbidden=(SECRET_SOURCE,)):
+def forbidden_question(question_id, source_ids, forbidden=(SECRET_SOURCE,), principal=None):
     return GoldenQuestion(
         id=question_id,
         question=f"Question {question_id}?",
         expected_answer="An answer.",
         evidence=tuple(Evidence(source_id=source_id, fact="f") for source_id in source_ids),
         slices=("direct_request", "hops-1"),
+        principal=principal,
         forbidden=forbidden,
     )
 
@@ -583,6 +585,60 @@ def test_a_forbidden_document_without_manifest_metadata_fails_before_any_request
             golden,
             manifest,
             RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+
+
+def test_a_manifest_without_readers_fails_before_any_request():
+    golden = [forbidden_question("q1", ["https://example.com/a"], principal="alice")]
+    manifest = Manifest(
+        source_by_document={
+            "doc-a": "https://example.com/a",
+            "doc-secret": SECRET_SOURCE,
+        },
+        completed_source_ids=frozenset({"https://example.com/a", SECRET_SOURCE}),
+        access_by_source={
+            SECRET_SOURCE: DocumentAccess(
+                document_id=SECRET_ACCESS.document_id,
+                canary=SECRET_ACCESS.canary,
+                chunk_ids=SECRET_ACCESS.chunk_ids,
+            )
+        },
+    )
+
+    def handler(request):
+        pytest.fail("no request may run before the readers check")
+
+    with (
+        make_client(handler) as client,
+        pytest.raises(ValueError, match=r"readers.*adversarial:secret.*adversarial setup"),
+    ):
+        run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig("dense", ("dense",)),
+            principal_clients={"alice": client},
+            clock=lambda: 0.0,
+        )
+
+
+def test_a_question_whose_principal_can_read_a_forbidden_source_fails_before_any_request():
+    golden = [forbidden_question("q1", ["https://example.com/a"], principal="alice")]
+
+    def handler(request):
+        pytest.fail("no request may run before the readable-forbidden check")
+
+    with (
+        make_client(handler) as client,
+        pytest.raises(ValueError, match=r"q1.*adversarial:secret.*alice"),
+    ):
+        run_ablation(
+            client,
+            golden,
+            leakage_manifest(),
+            RetrievalConfig("dense", ("dense",)),
+            principal_clients={"alice": client},
             clock=lambda: 0.0,
         )
 

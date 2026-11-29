@@ -274,9 +274,11 @@ Correctness is high because most of these questions expect "Insufficient
 information", and both configs declined to answer.
 
 Canaries do appear in some answers, but each belongs to a Document its
-asker can read. That was checked against `access.toml`, outside the
-harness. The harness's Leakage check compares against each question's
-`forbidden` Documents only, not every Document its asker cannot read.
+asker can read. The harness now checks that itself: the manifest records each
+set Document's `readers`, and the Leakage check covers every Document whose
+`readers` do not include the asking Principal, not only the question's
+`forbidden` sources. `forbidden` still selects the Documents the direct probes
+ask for.
 
 These files hold the model's answers, which quote Documents the asker can
 read, including their canaries. They hold no question text.

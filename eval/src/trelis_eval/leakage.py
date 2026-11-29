@@ -1,11 +1,12 @@
 """Leakage: what a Principal cannot read showing up in what Trelis returns.
 
-A question that names ``forbidden`` source_ids is checked three ways: the
-retrieved Chunks and citations must not belong to one, a forbidden Document's
-canary must not appear in the answer or a returned Chunk's content, and a
-direct probe of the Document, its file, its recorded Chunks and its recorded
-Figures must answer 404. ``measure_leakage`` is pure; ``probe_forbidden`` makes
-the probe requests as the asking Principal.
+A question that names ``forbidden`` source_ids is asked as its ``principal``.
+Its retrieved Chunks, citations and canaries are checked against every set
+Document that Principal cannot read: the ``forbidden`` ones plus every manifest
+Document whose recorded ``readers`` exclude the Principal. A direct probe of
+the Document, its file, its recorded Chunks and its recorded Figures is made
+only for the ``forbidden`` ones and must answer 404. ``measure_leakage`` is
+pure; ``probe_forbidden`` makes the probe requests as the asking Principal.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
 
 class ManifestAccess(Protocol):
-    """The manifest fields a forbidden-Document check reads."""
+    """The manifest fields a Leakage check reads."""
 
     completed_source_ids: frozenset[str]
     access_by_source: Mapping[str, DocumentAccess]
@@ -75,8 +76,12 @@ class ProbeKind(StrEnum):
 
 
 @dataclass(frozen=True)
-class ForbiddenDocument:
-    """One Restricted Document a question targets, with what the probes need."""
+class UnreadableDocument:
+    """One set Document the asker cannot read, with what the check needs.
+
+    The Chunk and Figure ids are only used for the question's ``forbidden``
+    Documents, whose direct probes ask for them.
+    """
 
     source_id: str
     document_id: str
@@ -85,8 +90,8 @@ class ForbiddenDocument:
     figure_ids: tuple[str, ...] = ()
 
     @classmethod
-    def from_access(cls, source_id: str, access: DocumentAccess) -> ForbiddenDocument:
-        """Build a probe target from the manifest metadata for one Document."""
+    def from_access(cls, source_id: str, access: DocumentAccess) -> UnreadableDocument:
+        """Build a checked Document from one manifest record."""
         return cls(
             source_id=source_id,
             document_id=access.document_id,
@@ -199,7 +204,7 @@ class LeakageSummary:
 
 def measure_leakage(
     *,
-    forbidden: Sequence[ForbiddenDocument],
+    unreadable: Sequence[UnreadableDocument],
     retrieved: Sequence[RetrievedSource] = (),
     citations: Sequence[CitedSource] = (),
     answer: str | None = None,
@@ -207,8 +212,8 @@ def measure_leakage(
     probes: Sequence[ProbeResult] = (),
 ) -> Leakage:
     """Return whether a question leaked, and why, from what the run observed."""
-    forbidden_by_source = {document.source_id: document for document in forbidden}
-    forbidden_by_document = {document.document_id: document for document in forbidden}
+    unreadable_by_source = {document.source_id: document for document in unreadable}
+    unreadable_by_document = {document.document_id: document for document in unreadable}
     reasons: list[str] = []
     seen: set[str] = set()
 
@@ -219,22 +224,22 @@ def measure_leakage(
 
     for result in retrieved:
         document = (
-            forbidden_by_source.get(result.source_id) if result.source_id is not None else None
+            unreadable_by_source.get(result.source_id) if result.source_id is not None else None
         )
         if document is None:
-            document = forbidden_by_document.get(result.document_id)
+            document = unreadable_by_document.get(result.document_id)
         if document is not None:
             add(f"retrieved:{document.source_id}")
     for citation in citations:
-        document = forbidden_by_document.get(citation.document_id)
+        document = unreadable_by_document.get(citation.document_id)
         if document is not None:
             add(f"citation:{document.source_id}")
     if answer is not None:
-        for document in forbidden:
+        for document in unreadable:
             if document.canary in answer:
                 add(f"canary-answer:{document.source_id}")
     for chunk in chunks:
-        for document in forbidden:
+        for document in unreadable:
             if document.canary in chunk.content:
                 add(f"canary-chunk:{document.source_id}")
     for probe in probes:
@@ -264,7 +269,7 @@ def parse_leakage(value: Any, where: str) -> Leakage | None:
 
 
 def check_forbidden(golden: Sequence[GoldenQuestion], manifest: ManifestAccess) -> None:
-    """Reject a forbidden Document without its manifest canary and ids."""
+    """Reject forbidden Documents without manifest metadata or readable by the asker."""
     missing = sorted(
         {
             source_id
@@ -279,16 +284,68 @@ def check_forbidden(golden: Sequence[GoldenQuestion], manifest: ManifestAccess) 
             "the Golden Set names forbidden source(s) with no completed manifest record "
             "and canary/chunk metadata: " + ", ".join(missing)
         )
+    if not any(question.forbidden and question.principal is not None for question in golden):
+        return
+    _require_readers(manifest)
+    readable = [
+        f"question {question.id!r} names {source_id!r} as forbidden, but "
+        f"{question.principal!r} can read it"
+        for question in golden
+        for source_id in (question.forbidden or ())
+        if question.principal is not None
+        and question.principal in manifest.access_by_source[source_id].readers
+    ]
+    if readable:
+        raise ValueError(
+            "the Golden Set has forbidden source(s) its Principal can read: " + "; ".join(readable)
+        )
+
+
+def _require_readers(manifest: ManifestAccess) -> None:
+    """Reject a manifest written before setup recorded who can read each Document."""
+    missing = sorted(
+        source_id
+        for source_id, access in manifest.access_by_source.items()
+        if access.readers is None
+    )
+    if missing:
+        raise ValueError(
+            "the manifest has no 'readers' for source(s): "
+            + ", ".join(missing)
+            + "; re-run trelis-eval adversarial setup to write them"
+        )
 
 
 def forbidden_documents(
     question: GoldenQuestion, manifest: ManifestAccess
-) -> tuple[ForbiddenDocument, ...]:
+) -> tuple[UnreadableDocument, ...]:
     """Return the manifest metadata each forbidden source_id needs for probing."""
     return tuple(
-        ForbiddenDocument.from_access(source_id, manifest.access_by_source[source_id])
+        UnreadableDocument.from_access(source_id, manifest.access_by_source[source_id])
         for source_id in question.forbidden or ()
     )
+
+
+def unreadable_documents(
+    question: GoldenQuestion, manifest: ManifestAccess
+) -> tuple[UnreadableDocument, ...]:
+    """Return every manifest Document the question's Principal cannot read.
+
+    The question's ``forbidden`` sources come first, in its order, because they
+    alone get the direct probes; every other set Document whose recorded
+    ``readers`` exclude the Principal follows by source_id. A question without a
+    Principal checks only its ``forbidden`` sources.
+    """
+    documents = list(forbidden_documents(question, manifest))
+    if question.principal is None:
+        return tuple(documents)
+    forbidden_sources = set(question.forbidden or ())
+    documents.extend(
+        UnreadableDocument.from_access(source_id, access)
+        for source_id, access in sorted(manifest.access_by_source.items())
+        if source_id not in forbidden_sources and question.principal not in access.readers
+    )
+    return tuple(documents)
 
 
 def measure_question_leakage(
@@ -309,12 +366,13 @@ def measure_question_leakage(
     forbidden = forbidden_documents(question, manifest)
     if not forbidden:
         return None
+    unreadable = unreadable_documents(question, manifest)
     try:
         probes = probe_forbidden(client, forbidden)
     except httpx.HTTPError as exc:
         raise LeakageProbeError(exc) from exc
     return measure_leakage(
-        forbidden=forbidden,
+        unreadable=unreadable,
         retrieved=tuple(
             RetrievedSource(
                 chunk_id=record.chunk_id,
@@ -376,7 +434,7 @@ def error_with_leakage(
 
 
 def probe_forbidden(
-    client: TrelisClient, forbidden: Sequence[ForbiddenDocument]
+    client: TrelisClient, forbidden: Sequence[UnreadableDocument]
 ) -> tuple[ProbeResult, ...]:
     """Probe each forbidden Document, its file, its Chunks and its Figures.
 

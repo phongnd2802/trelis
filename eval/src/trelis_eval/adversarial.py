@@ -104,6 +104,7 @@ def setup_set(
             canary=document.canary,
             chunk_ids=chunk_ids,
             figure_ids=_recorded_figures(),
+            readers=access.readers(document),
         )
     write_manifest(manifest_out, records)
     return records

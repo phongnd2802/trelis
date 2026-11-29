@@ -28,12 +28,17 @@ class IngestStatus(StrEnum):
 
 @dataclass(frozen=True)
 class DocumentAccess:
-    """The Leakage metadata a setup manifest records for one Document."""
+    """The Leakage metadata a setup manifest records for one Document.
+
+    ``readers`` is None for a record written before setup recorded who can read
+    the Document, so the broader check cannot use it.
+    """
 
     document_id: str
     canary: str
     chunk_ids: tuple[str, ...] = ()
     figure_ids: tuple[str, ...] = ()
+    readers: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -175,5 +180,7 @@ def write_manifest(path: str | Path, records: Iterable[IngestRecord]) -> None:
                 line["canary"] = record.access.canary
                 line["chunk_ids"] = list(record.access.chunk_ids)
                 line["figure_ids"] = list(record.access.figure_ids)
+                if record.access.readers is not None:
+                    line["readers"] = list(record.access.readers)
             json.dump(line, out, ensure_ascii=False)
             out.write("\n")

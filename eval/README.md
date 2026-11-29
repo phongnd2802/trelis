@@ -295,7 +295,8 @@ from `TRELIS_EVAL_KEY_<NAME>`; nothing takes a key from a flag.
 Upload the set and write its manifest. This uploads each Document as its
 uploader, grants a `revoked_access` asker before the `PUT` that removes them,
 converges every Access List, waits for ingest, and records each Document's
-canary and the Chunk ids it found as the uploader:
+canary, the Chunk ids it found as the uploader and the Principals that can
+read it:
 
 ```sh
 uv run --project eval trelis-eval adversarial setup \
