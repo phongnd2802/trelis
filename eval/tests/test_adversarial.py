@@ -514,8 +514,11 @@ def test_the_setup_script_writes_private_keys_without_printing_them_and_reruns(t
         server.server_close()
 
     content = env_out.read_text(encoding="utf-8")
-    assert "TRELIS_EVAL_KEY_ALICE=SECRET-alice" in content
-    assert "TRELIS_EVAL_KEY_EVE=SECRET-eve" in content
+    # Whole lines: a doubled prefix (TRELIS_EVAL_KEY_TRELIS_EVAL_KEY_ALICE)
+    # would still contain the bare assignment as a substring.
+    assignments = [line for line in content.splitlines() if not line.startswith("#")]
+    assert "TRELIS_EVAL_KEY_ALICE=SECRET-alice" in assignments
+    assert "TRELIS_EVAL_KEY_EVE=SECRET-eve" in assignments
     assert env_out.stat().st_mode & 0o777 == 0o600
     removals = (Path(str(fake) + ".state") / "removals").read_text(encoding="utf-8")
     assert "finance\teve" in removals

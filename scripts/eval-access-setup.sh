@@ -136,7 +136,7 @@ if [ "$dry_run" = true ]; then
   while IFS=$'\t' read -r kind name _ env_name; do
     [ "$kind" = P ] || continue
     print_admin key create "$name"
-    printf '# TRELIS_EVAL_KEY_%s -> %s\n' "$env_name" "$env_out"
+    printf '# %s -> %s\n' "$env_name" "$env_out"
   done <<<"$plan"
   printf '# would GET %s/me for each Principal and remove unlisted membership\n' \
     "${TRELIS_BASE_URL:-http://localhost:8080}"
@@ -278,7 +278,7 @@ tmp_env=$(mktemp "$(dirname "$env_out")/.eval-access.XXXXXX")
       rm -f "$tmp_env"
       exit 1
     }
-    printf 'TRELIS_EVAL_KEY_%s=%q\n' "$env_name" "$key"
+    printf '%s=%q\n' "$env_name" "$key"
   done <<<"$plan"
 } >"$tmp_env"
 mv "$tmp_env" "$env_out"
