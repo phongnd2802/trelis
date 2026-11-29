@@ -107,6 +107,12 @@ type Querier interface {
 	// StartIngest joins an open run (ADR-0005).
 	ListPendingDocuments(ctx context.Context) ([]ListPendingDocumentsRow, error)
 	ListPrincipalGroups(ctx context.Context, principalID uuid.UUID) ([]ListPrincipalGroupsRow, error)
+	// A Document's Chunks from from_seq on, in seq order, only when the caller
+	// can read the Document (ADR-0004). document_read reads a Document a
+	// chunk_search result named, so the query is ordered by seq and cut to the
+	// caller's limit. The readable check is part of the query, so a Chunk of a
+	// Document the caller cannot read can never be returned.
+	ListReadableDocumentChunks(ctx context.Context, arg ListReadableDocumentChunksParams) ([]ListReadableDocumentChunksRow, error)
 	// The Documents a Principal can read that finished ingest. Retrieval passes
 	// this set into every search; a Document still processing has only part of
 	// its Chunks embedded, so it is left out until it is completed.

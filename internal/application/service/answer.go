@@ -67,14 +67,16 @@ func hasVietnameseLetters(s string) bool {
 	return false
 }
 
-// answerService produces a Pipeline Answer: retrieve the caller's readable
-// Chunks, then generate one answer from them with citations.
+// answerService produces a Pipeline Answer or an Agent Answer for a question.
 type answerService struct {
 	retrieval interfaces.RetrievalService
 	// generator is nil when models.chat is not configured, which makes an
 	// answer service unavailable rather than a fixed sentence pretending a
 	// model answered.
 	generator interfaces.Generator
+	// agent is the Agent Answer loop; nil when models.chat is not configured,
+	// so mode agent answers service unavailable like a pipeline answer does.
+	agent interfaces.AgentEngine
 	// conversations loads the Conversation History a follow-up carries and
 	// records each turn of a conversation the answer belongs to.
 	conversations interfaces.ConversationRepository
@@ -103,11 +105,18 @@ func WithHistoryMaxTurns(turns int) AnswerServiceOption {
 	return func(s *answerService) { s.historyMaxTurns = turns }
 }
 
-// NewAnswerService returns the Pipeline Answer use case. generator may be nil
-// when no chat model is configured; an answer then fails with a
-// service-unavailable error before any retrieval. conversations and documents
-// may be nil only when no request carries a conversation_id. opts set how many
-// turns of a Conversation a follow-up loads.
+// WithAgentEngine wires the Agent Answer loop. Without it, mode agent answers
+// service unavailable.
+func WithAgentEngine(engine interfaces.AgentEngine) AnswerServiceOption {
+	return func(s *answerService) { s.agent = engine }
+}
+
+// NewAnswerService returns the answer use case for both modes. generator may
+// be nil when no chat model is configured; a pipeline answer then fails with a
+// service-unavailable error before any retrieval, and without an agent engine
+// mode agent fails the same way. conversations and documents may be nil only
+// when no request carries a conversation_id. opts set how many turns of a
+// Conversation a follow-up loads and wire the agent loop.
 func NewAnswerService(retrieval interfaces.RetrievalService, generator interfaces.Generator,
 	conversations interfaces.ConversationRepository, documents interfaces.DocumentRepository,
 	opts ...AnswerServiceOption,
@@ -127,22 +136,32 @@ func NewAnswerService(retrieval interfaces.RetrievalService, generator interface
 	return s
 }
 
-// prepare runs the steps both answers share before generation: identify the
-// caller, validate the request, require a configured chat role, load the
-// Conversation History when the question belongs to a Conversation and
-// retrieve the readable Chunks. Its errors are the ones the JSON answer
-// returns unchanged, so the streamed path fails before any event for the same
-// reasons. A conversation_id the caller does not own is the same not-found
-// error as an unknown one, returned before any retrieval or model call.
+// begin runs the steps both answer modes share before anything else:
+// identify the caller and validate the request. Its errors are the ones the
+// JSON answer returns unchanged, so the streamed path fails before any event
+// for the same reasons.
+func (s *answerService) begin(ctx context.Context, req *types.AnswerRequest) (types.Principal, error) {
+	principal, err := caller(ctx)
+	if err != nil {
+		return types.Principal{}, err
+	}
+	if err := req.Validate(); err != nil {
+		return types.Principal{}, apperrors.NewValidationError(err.Error())
+	}
+	return principal, nil
+}
+
+// prepare runs the steps a Pipeline Answer shares before generation: begin,
+// require a configured chat role, load the Conversation History when the
+// question belongs to a Conversation and retrieve the readable Chunks. A
+// conversation_id the caller does not own is the same not-found error as an
+// unknown one, returned before any retrieval or model call.
 func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 	types.Principal, *types.RetrievalResult, error,
 ) {
-	principal, err := caller(ctx)
+	principal, err := s.begin(ctx, req)
 	if err != nil {
 		return types.Principal{}, nil, err
-	}
-	if err := req.Validate(); err != nil {
-		return types.Principal{}, nil, apperrors.NewValidationError(err.Error())
 	}
 	// Ownership comes before the chat-role check, so a foreign Conversation
 	// is the same 404 whether or not models.chat is configured.
@@ -160,6 +179,22 @@ func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 		return types.Principal{}, nil, err
 	}
 	return principal, retrieved, nil
+}
+
+// prepareAgent runs the steps an Agent Answer shares before its first chat
+// call: begin and require the agent loop, which is wired only when
+// models.chat is configured. Agent mode retrieves nothing up front; the
+// chunk_search tool does that when the model asks for it.
+func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerRequest) (types.Principal, error) {
+	principal, err := s.begin(ctx, req)
+	if err != nil {
+		return types.Principal{}, err
+	}
+	if s.agent == nil {
+		return types.Principal{}, apperrors.NewServiceUnavailableError(
+			"agent answers need models.chat to be configured")
+	}
+	return principal, nil
 }
 
 // loadHistory checks that principalID owns req's Conversation and fills
@@ -268,25 +303,20 @@ func turnSourceDocumentIDs(retrieved *types.RetrievalResult, history []types.Con
 	return ids
 }
 
-// addUsage returns a plus b, so a debug object can sum the token usage of
-// every chat call an answer made, retrieval's and its own.
-func addUsage(a, b types.TokenUsage) types.TokenUsage {
-	a.PromptTokens += b.PromptTokens
-	a.CompletionTokens += b.CompletionTokens
-	a.TotalTokens += b.TotalTokens
-	return a
-}
-
-// Answer validates req, retrieves through the retrieval service (whose errors
-// pass through unchanged), and calls the chat role once with the numbered
-// sources and the question. It keeps only the citation markers that name a
-// retrieved source and answers each cited source once, in order of first
-// appearance. With nothing retrieved it answers a fixed sentence in the
-// question's language and makes no chat call. When req.Debug is set the
-// result also carries the retrieved Chunks, the trace ending with the
-// generate step, and the token usage of every model call the answer made,
-// including a query rewrite or decomposition.
+// Answer validates req and, for the default pipeline mode, retrieves through
+// the retrieval service (whose errors pass through unchanged) and calls the
+// chat role once with the numbered sources and the question. It keeps only
+// the citation markers that name a retrieved source and answers each cited
+// source once, in order of first appearance. With nothing retrieved it
+// answers a fixed sentence in the question's language and makes no chat call.
+// With mode agent it runs the Agent Answer loop instead. When req.Debug is
+// set the result also carries the Chunks the answer used, the trace and the
+// token usage of every model call the answer made, including a query rewrite
+// or decomposition.
 func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
+	if req.Mode == types.AnswerModeAgent {
+		return s.answerAgent(ctx, req)
+	}
 	principal, retrieved, err := s.prepare(ctx, req)
 	if err != nil {
 		return nil, err
@@ -333,8 +363,56 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*
 		result.Debug = &types.AnswerDebug{
 			Results: retrieved.Results,
 			Trace:   trace,
-			Usage:   addUsage(usage, retrieved.ChatUsage),
+			Usage:   usage.Add(retrieved.ChatUsage),
 		}
 	}
 	return result, nil
+}
+
+// answerAgent runs the Agent Answer loop: the chat role decides which tools
+// to call, the loop numbers every Chunk they surface, and the final text is
+// cleaned like a Pipeline Answer's against those sources. It makes no
+// up-front retrieval and records no Conversation turn.
+func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
+	if _, err := s.prepareAgent(ctx, req); err != nil {
+		return nil, err
+	}
+	turn, err := s.agent.Begin(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("start agent answer: %w", err)
+	}
+	result, err := turn.Run(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("run agent answer: %w", err)
+	}
+	return agentAnswerResult(result, req.Debug), nil
+}
+
+// agentAnswerResult cleans an Agent Answer's final text with its numbered
+// sources, exactly as a Pipeline Answer is cleaned, and builds the JSON
+// result. debug adds the source Chunks, the agent trace and the usage of
+// every chat call the turn made.
+func agentAnswerResult(result *types.AgentResult, debug bool) *types.AnswerResult {
+	answer, markers := parseCitations(result.Answer, len(result.Sources))
+	return &types.AnswerResult{
+		Answer:       answer,
+		Citations:    citationList(markers, result.Sources),
+		FinishReason: result.FinishReason,
+		Debug:        agentAnswerDebug(result, debug),
+	}
+}
+
+// agentAnswerDebug is the debug object of an Agent Answer: the source Chunks
+// the tools surfaced, the agent trace and the usage of every chat call,
+// including the forced final one and the retrieval calls tools made. It is
+// nil when the request did not ask for debug.
+func agentAnswerDebug(result *types.AgentResult, debug bool) *types.AnswerDebug {
+	if !debug {
+		return nil
+	}
+	return &types.AnswerDebug{
+		Results: result.Sources,
+		Trace:   result.Trace,
+		Usage:   result.Usage,
+	}
 }

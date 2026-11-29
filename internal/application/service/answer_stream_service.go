@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/shutdown"
 	"github.com/phongnd2802/trelis/internal/types"
+	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
 const (
@@ -25,11 +27,12 @@ const (
 	answerStreamErrorMessage = "The answer could not be completed. Please try again."
 )
 
-// StartAnswerStream validates req and retrieves exactly as Answer does, and
-// opens the chat stream before any event exists, so every failure that can
-// happen before generation, a provider rejection included, is returned before
-// the SSE headers. It then drains the stream in the background and returns the
-// answer ID whose events AnswerEvents streams.
+// StartAnswerStream validates req and, for the default pipeline mode,
+// retrieves exactly as Answer does and opens the chat stream before any event
+// exists, so every failure that can happen before generation, a provider
+// rejection included, is returned before the SSE headers. With mode agent it
+// makes the first chat call instead. It then drains the turn in the
+// background and returns the answer ID whose events AnswerEvents streams.
 //
 // Generation does not inherit the request's cancellation: a client that drops
 // after the first token must not stop it, or a resume would find a truncated
@@ -37,6 +40,9 @@ const (
 // notice, so the process shutdown still cancels it, and it is bounded by
 // answerGenerationTimeout.
 func (s *answerService) StartAnswerStream(ctx context.Context, req *types.AnswerRequest) (uuid.UUID, error) {
+	if req.Mode == types.AnswerModeAgent {
+		return s.startAgentStream(ctx, req)
+	}
 	principal, retrieved, err := s.prepare(ctx, req)
 	if err != nil {
 		return uuid.Nil, err
@@ -64,6 +70,80 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 		s.generate(genCtx, id, principal.ID, retrieved, stream, start, req)
 	}()
 	return id, nil
+}
+
+// startAgentStream validates req, makes the Agent Answer's first chat call on
+// the detached, timeout-bounded context, and only then creates the answer's
+// hub entry. A provider rejection on that first call is therefore the same
+// JSON 502 the non-streamed answer returns, with no SSE headers and no error
+// event. It drains the rest of the loop in the background.
+func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerRequest) (uuid.UUID, error) {
+	principal, err := s.prepareAgent(ctx, req)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
+	stopWatching := watchShutdown(genCtx, cancel)
+	turn, err := s.agent.Begin(genCtx, req)
+	if err != nil {
+		stopWatching()
+		cancel()
+		return uuid.Nil, err
+	}
+
+	id := s.streams.start(principal.ID)
+	s.generations.Add(1)
+	go func() {
+		defer s.generations.Done()
+		defer cancel()
+		defer stopWatching()
+		s.generateAgent(genCtx, id, turn, req)
+	}()
+	return id, nil
+}
+
+// generateAgent drains one agent turn into the hub: tool_call and tool_result
+// events as the tools run, then the final answer as one token event, one
+// citation event per cited source, and the terminal done (or error) event.
+// Failure is logged here, once, where it becomes the error event; content
+// never reaches the log. When an append finds the stream already ended, the
+// turn's context is cancelled so no more chat or tool calls run.
+func (s *answerService) generateAgent(ctx context.Context, id uuid.UUID, turn interfaces.AgentTurn,
+	req *types.AnswerRequest,
+) {
+	defer s.streams.finish(id)
+
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	var stopped atomic.Bool
+	result, err := turn.Run(runCtx, func(event types.AgentEvent) {
+		if s.streams.append(id, event.Type, event.Data) {
+			return
+		}
+		stopped.Store(true)
+		stopRun()
+	})
+	if stopped.Load() {
+		return
+	}
+	if err != nil {
+		s.failOrStop(ctx, id, fmt.Errorf("run streamed agent answer: %w", err))
+		return
+	}
+	answer, markers := parseCitations(result.Answer, len(result.Sources))
+	if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: result.Answer}) {
+		return
+	}
+	for _, citation := range citationList(markers, result.Sources) {
+		if !s.streams.append(id, types.AnswerEventCitation, types.AnswerCitationEvent(citation)) {
+			return
+		}
+	}
+	s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
+		Answer:       answer,
+		FinishReason: result.FinishReason,
+		Debug:        agentAnswerDebug(result, req.Debug),
+	})
 }
 
 // startNoSourcesStream buffers the fixed no-source answer without calling the
@@ -256,7 +336,7 @@ func answerDebug(retrieved *types.RetrievalResult, generate types.TraceStep,
 	if generate.Step != "" {
 		trace = append(trace[:len(trace):len(trace)], generate)
 	}
-	return &types.AnswerDebug{Results: retrieved.Results, Trace: trace, Usage: addUsage(usage, retrieved.ChatUsage)}
+	return &types.AnswerDebug{Results: retrieved.Results, Trace: trace, Usage: usage.Add(retrieved.ChatUsage)}
 }
 
 // watchShutdown cancels a generation when the server begins shutting down,

@@ -45,10 +45,12 @@ type parentExpansionView struct {
 
 // traceStep is one timed step of a retrieval run.
 type traceStep struct {
-	Step       string                `json:"step"`
-	Technique  string                `json:"technique"`
-	DurationMS int64                 `json:"duration_ms"`
-	Model      string                `json:"model"`
+	Step       string `json:"step"`
+	Technique  string `json:"technique"`
+	DurationMS int64  `json:"duration_ms"`
+	Model      string `json:"model"`
+	// Tool is the tool name on an Agent Answer's tool_call step.
+	Tool       string                `json:"tool"`
 	Candidates int                   `json:"candidates"`
 	Expanded   []parentExpansionView `json:"expanded"`
 	// RewrittenQuery, Queries, Hypothetical and Usage are on the query stages.

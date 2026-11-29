@@ -22,7 +22,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the answer is a fixed sentence in the question's language and no chat call is made. debug adds the retrieved Chunks (exactly as POST /retrieve answers them), the trace with a final generate step, and the token usage of every model call, including a history compaction, query rewrite, decomposition or hypothetical answer. With conversation_id, the Conversation's last conversation.history_max_turns turns (default 50) are carried into retrieval and this question and the cleaned answer are recorded as its next turn; naming query_rewrite rewrites a follow-up into one standalone query before any technique searches, and when the turns kept verbatim would exceed conversation.history_budget runes (the latest is always kept), it first compacts the older turns into one summary, recorded as a compact_history step before rewrite_query; the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, token {\"text\"} per model delta, citation {\"marker\",\"chunk_id\",\"document_id\"} after the text, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. The chat stream is opened before the SSE response, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or opening the chat stream (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
+                "description": "Retrieves or, with mode agent, lets the chat role call tools, then answers with citations. mode is \"pipeline\" (default) or \"agent\"; any other value is 400, and agent mode with conversation_id is 400 because Agent Answers do not carry Conversation History yet. Pipeline mode retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the pipeline answer is a fixed sentence in the question's language and no chat call is made. Agent mode runs a ReAct loop: each step is one non-streaming chat call with the chunk_search and document_read tools offered; a call without tool calls is the final answer. Every distinct Chunk a tool returns becomes the next source number in first-appearance order, and a Chunk returned again keeps its number; the final answer is cleaned against those sources exactly as a pipeline answer is. agent.max_steps (default 8, 1..20) bounds the tool-offering steps; when every one of them asked for tools, one more call with no tools offered asks for an answer from what was found, and finish_reason is \"max_steps\". Tools run as the caller, so they never return a Chunk they cannot read; document_read answers \"document not found\" for an unknown Document and one the caller cannot read. debug adds the Chunks the answer used (exactly as POST /retrieve answers them for pipeline mode, the tool sources for agent mode), the trace (pipeline: retrieval steps and a final generate step; agent: an agent_step per chat call and a tool_call step per tool call) and the token usage of every model call, including a history compaction, query rewrite, decomposition, hypothetical answer or agent tool retrieval. With conversation_id, the Conversation's last conversation.history_max_turns turns (default 50) are carried into retrieval and this question and the cleaned answer are recorded as its next turn; naming query_rewrite rewrites a follow-up into one standalone query before any technique searches, and when the turns kept verbatim would exceed conversation.history_budget runes (the latest is always kept), it first compacts the older turns into one summary, recorded as a compact_history step before rewrite_query; the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, then in pipeline mode token {\"text\"} per model delta or in agent mode tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"} and tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} per call, then one token event carrying the agent's final answer and citation {\"marker\",\"chunk_id\",\"document_id\"} per cited source, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. The first chat call is made before the SSE response in both modes, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400, and so is an unknown mode or agent mode with conversation_id; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval or chat call, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or of an agent or pipeline chat call (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
                 "consumes": [
                     "application/json"
                 ],
@@ -36,7 +36,7 @@ const docTemplate = `{
                 "summary": "Answer a question from readable Documents",
                 "parameters": [
                     {
-                        "description": "The query, how many Chunks to retrieve, which Retrieval Techniques to run, the Conversation to continue and whether to return the debug object",
+                        "description": "The query, whether to run the pipeline or the agent, how many Chunks to retrieve, which Retrieval Techniques to run, the Conversation to continue (pipeline only) and whether to return the debug object",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -47,7 +47,7 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "The JSON answer when Accept does not ask for text/event-stream; otherwise Server-Sent Events: started, token..., citation..., then done or error",
+                        "description": "The JSON answer when Accept does not ask for text/event-stream; otherwise Server-Sent Events: started, pipeline token... or agent tool_call/tool_result..., then citation... and done or error",
                         "schema": {
                             "allOf": [
                                 {
@@ -65,7 +65,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Body that is not one JSON object, an unknown field or wrong value type, a blank or too-long query, an out-of-range top_k or an invalid retrieval_config",
+                        "description": "Body that is not one JSON object, an unknown field or wrong value type, a blank or too-long query, an out-of-range top_k, an invalid retrieval_config, an unknown mode, or agent mode with conversation_id",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }
@@ -89,7 +89,7 @@ const docTemplate = `{
                         }
                     },
                     "500": {
-                        "description": "Internal server error, including a Conversation turn that could not be recorded; a failed API key check answers the router's error body instead",
+                        "description": "Internal server error, including a Conversation turn that could not be recorded or an agent tool failing for a reason that is not the caller's; a failed API key check answers the router's error body instead",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }
@@ -116,14 +116,14 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Streams a Pipeline Answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, token, citation, done or error. started carries {\"answer_id\"}, token {\"text\"} (the raw model delta), citation {\"marker\",\"chunk_id\",\"document_id\"} once per cited source in first-appearance order, and done {\"answer\",\"finish_reason\",\"debug\"?} or error {\"message\"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.",
+                "description": "Streams a streamed answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, then pipeline token or agent tool_call and tool_result events, citation, done or error. started carries {\"answer_id\"}; token {\"text\"} (the raw model delta in pipeline mode, the final answer as one event in agent mode); tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"} when an agent tool call starts; tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} when it ends, with sources as [{\"marker\",\"chunk_id\",\"document_id\"}] and never any Chunk text; citation {\"marker\",\"chunk_id\",\"document_id\"} once per cited source in first-appearance order; and done {\"answer\",\"finish_reason\",\"debug\"?} or error {\"message\"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.",
                 "produces": [
                     "text/event-stream"
                 ],
                 "tags": [
                     "answering"
                 ],
-                "summary": "Resume a streamed Pipeline Answer",
+                "summary": "Resume a streamed answer",
                 "parameters": [
                     {
                         "type": "string",
@@ -1255,16 +1255,35 @@ const docTemplate = `{
                 }
             }
         },
+        "types.AnswerMode": {
+            "type": "string",
+            "enum": [
+                "pipeline",
+                "agent"
+            ],
+            "x-enum-varnames": [
+                "AnswerModePipeline",
+                "AnswerModeAgent"
+            ]
+        },
         "types.AnswerRequest": {
             "type": "object",
             "properties": {
                 "conversation_id": {
-                    "description": "ConversationID asks the answer to carry the Conversation's last turns\ninto retrieval and to record this question and answer as its next turn;\nnil answers without history and records nothing. The Conversation must\nbelong to the caller, and an unknown or foreign one is a 404 before any\nretrieval or model call.",
+                    "description": "ConversationID asks the answer to carry the Conversation's last turns\ninto retrieval and to record this question and answer as its next turn;\nnil answers without history and records nothing. The Conversation must\nbelong to the caller, and an unknown or foreign one is a 404 before any\nretrieval or model call. Agent Answers do not support it yet.",
                     "type": "string"
                 },
                 "debug": {
                     "description": "Debug asks the answer to carry the retrieved Chunks, the trace and the\ntoken usage of every chat call; false leaves the debug object out entirely.",
                     "type": "boolean"
+                },
+                "mode": {
+                    "description": "Mode selects the Pipeline Answer (the default when omitted) or the\nAgent Answer.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/types.AnswerMode"
+                        }
+                    ]
                 },
                 "query": {
                     "description": "Query is the question to find Chunks for.",
@@ -1727,6 +1746,10 @@ const docTemplate = `{
                             "$ref": "#/definitions/types.RetrievalTechnique"
                         }
                     ]
+                },
+                "tool": {
+                    "description": "Tool is the tool name, on an Agent Answer's tool_call step.",
+                    "type": "string"
                 },
                 "usage": {
                     "description": "Usage is the chat call's token accounting on the compact_history,\nrewrite_query, decompose_query or generate_hypothetical step.",

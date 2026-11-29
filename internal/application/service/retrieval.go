@@ -242,7 +242,7 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 		// joins the first stages' chat total here.
 		for j := range run.steps {
 			if usage := run.steps[j].Usage; usage != nil {
-				result.ChatUsage = addUsage(result.ChatUsage, *usage)
+				result.ChatUsage = result.ChatUsage.Add(*usage)
 			}
 		}
 		list := techniqueList{technique: run.technique, matches: run.matches}
@@ -310,7 +310,7 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 func recordChatStep(result *types.RetrievalResult, step types.TraceStep) int {
 	result.Trace = append(result.Trace, step)
 	if step.Usage != nil {
-		result.ChatUsage = addUsage(result.ChatUsage, *step.Usage)
+		result.ChatUsage = result.ChatUsage.Add(*step.Usage)
 	}
 	return len(result.Trace) - 1
 }

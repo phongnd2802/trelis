@@ -63,6 +63,49 @@ func (r *chunkRepository) GetReadableChunk(ctx context.Context, principalID, id 
 	}, nil
 }
 
+// ListReadableDocumentChunks returns a Document's Chunks from fromSeq on, in
+// seq order and at most limit of them, when principalID can read the
+// Document. The readability check runs first, through the same query every
+// Document read uses, so a Document that does not exist and one the Principal
+// cannot read are the same ErrDocumentNotFound; a readable Document with no
+// Chunks from fromSeq is an empty list. The Chunk query filters by the Access
+// List too, so no Chunk of another Document can be returned even if the
+// readability check raced a revoked grant.
+func (r *chunkRepository) ListReadableDocumentChunks(ctx context.Context, principalID, documentID uuid.UUID,
+	fromSeq, limit int,
+) ([]*types.Chunk, error) {
+	q := r.store.Querier(ctx)
+	if _, err := q.GetReadableDocument(ctx, sqlc.GetReadableDocumentParams{ID: documentID, PrincipalID: principalID}); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, ErrDocumentNotFound
+		}
+		return nil, fmt.Errorf("document %s for its Chunks: %w", documentID, err)
+	}
+	rows, err := q.ListReadableDocumentChunks(ctx, sqlc.ListReadableDocumentChunksParams{
+		DocumentID:  documentID,
+		FromSeq:     int32(fromSeq),
+		PrincipalID: principalID,
+		ChunkLimit:  int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list chunks %d.. of document %s: %w", fromSeq, documentID, err)
+	}
+	chunks := make([]*types.Chunk, 0, len(rows))
+	for _, row := range rows {
+		chunks = append(chunks, &types.Chunk{
+			ID:            row.ID,
+			DocumentID:    row.DocumentID,
+			Seq:           int(row.Seq),
+			Content:       row.Content,
+			ContextHeader: row.ContextHeader,
+			StartOffset:   int(row.StartOffset),
+			EndOffset:     int(row.EndOffset),
+			CreatedAt:     row.CreatedAt,
+		})
+	}
+	return chunks, nil
+}
+
 // DeleteChunks removes every Chunk and Parent Chunk of documentID, deleting
 // the Chunks first because they carry the Parent Chunk links. It starts no
 // transaction of its own: call it inside the service's ExecTx so a re-upload

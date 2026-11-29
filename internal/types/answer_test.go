@@ -25,6 +25,9 @@ func TestAnswerRequestFillsTheRetrievalDefaults(t *testing.T) {
 	if err := req.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
+	if req.Mode != AnswerModePipeline {
+		t.Errorf("mode = %q, want the default %q", req.Mode, AnswerModePipeline)
+	}
 	if req.Query != "who won?" {
 		t.Errorf("query = %q, want the trimmed question", req.Query)
 	}
@@ -100,6 +103,45 @@ func TestAnswerRequestRejectsWhatRetrievalRejects(t *testing.T) {
 		"query too long": {
 			body:    `{"query":"` + strings.Repeat("a", RetrievalQueryMaxRunes+1) + `"}`,
 			wantMsg: []string{"2000"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := decodeAnswerRequest(t, tc.body)
+			err := req.Validate()
+			if err == nil {
+				t.Fatal("Validate = nil, want an error")
+			}
+			for _, want := range tc.wantMsg {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAnswerRequestKeepsAnExplicitMode(t *testing.T) {
+	req := decodeAnswerRequest(t, `{"query":"who won?","mode":"agent"}`)
+	if err := req.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if req.Mode != AnswerModeAgent {
+		t.Errorf("mode = %q, want the explicit agent mode", req.Mode)
+	}
+}
+
+func TestAnswerRequestRejectsAnUnknownModeAndAnAgentConversation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body    string
+		wantMsg []string
+	}{
+		"unknown mode": {
+			body:    `{"query":"who won?","mode":"deep"}`,
+			wantMsg: []string{`"pipeline"`, `"agent"`, "deep"},
+		},
+		"agent with a conversation": {
+			body:    `{"query":"who won?","mode":"agent","conversation_id":"0190d2a8-0000-7000-8000-0000000000c1"}`,
+			wantMsg: []string{"conversation_id", "mode agent"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

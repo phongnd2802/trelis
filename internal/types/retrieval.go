@@ -410,6 +410,11 @@ const (
 	// TraceStepExpandParents replaces matched Chunks with their Parent Chunks
 	// and collapses Chunks of one Parent Chunk into one result.
 	TraceStepExpandParents = "expand_parents"
+	// TraceStepAgentStep is one chat call of an Agent Answer that offered the
+	// registry's tools.
+	TraceStepAgentStep = "agent_step"
+	// TraceStepToolCall is one tool call of an Agent Answer.
+	TraceStepToolCall = "tool_call"
 )
 
 // TraceStep is one step of a retrieval run, timed so a caller can see where
@@ -425,6 +430,8 @@ type TraceStep struct {
 	// Model is the embedding, rerank or chat model, on the step that called
 	// one.
 	Model string `json:"model,omitempty"`
+	// Tool is the tool name, on an Agent Answer's tool_call step.
+	Tool string `json:"tool,omitempty"`
 	// Candidate count fields below keep their pointer shape so a step that
 	// has no count leaves the field out.
 	//

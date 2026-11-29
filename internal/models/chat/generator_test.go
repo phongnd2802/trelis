@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -119,5 +120,60 @@ func TestGeneratorStreamsTheTurnsAsMessagesInOrder(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Content != "Điều 1 [1]." || !got[0].Done {
 		t.Errorf("chunks = %+v, want the chat stream passed through unchanged", got)
+	}
+}
+
+func TestGeneratorSendsToolMessagesAndDefinitions(t *testing.T) {
+	reply := &types.ChatResponse{
+		ToolCalls:    []types.LLMToolCall{{ID: "call_2", Type: "function", Function: types.FunctionCall{Name: "document_read", Arguments: `{"document_id":"d1"}`}}},
+		FinishReason: "tool_calls",
+	}
+	fake := &recordingChat{model: "test-chat", reply: reply}
+	messages := []types.ChatMessage{
+		{Role: types.ChatRoleSystem, Content: "find evidence"},
+		{Role: types.ChatRoleUser, Content: "what is it?"},
+		{Role: types.ChatRoleAssistant, ToolCalls: []types.LLMToolCall{{
+			ID: "call_1", Type: "function",
+			Function: types.FunctionCall{Name: "chunk_search", Arguments: `{"query":"it"}`},
+		}}},
+		{Role: types.ChatRoleTool, ToolCallID: "call_1", Content: "[1] it is here"},
+	}
+	definitions := []types.ToolDefinition{
+		{Name: "chunk_search", Description: "search", Parameters: json.RawMessage(`{"type":"object"}`)},
+		{Name: "document_read", Description: "read", Parameters: json.RawMessage(`{"type":"object"}`)},
+	}
+
+	got, err := Generator(fake).GenerateWithTools(context.Background(), messages, definitions)
+	if err != nil {
+		t.Fatalf("GenerateWithTools: %v", err)
+	}
+	if got != reply {
+		t.Errorf("reply = %+v, want the chat role's reply unchanged", got)
+	}
+	want := []Message{
+		{Role: types.ChatRoleSystem, Content: "find evidence"},
+		{Role: types.ChatRoleUser, Content: "what is it?"},
+		{Role: types.ChatRoleAssistant, ToolCalls: []ToolCall{{
+			ID: "call_1", Type: "function",
+			Function: FunctionCall{Name: "chunk_search", Arguments: `{"query":"it"}`},
+		}}},
+		{Role: types.ChatRoleTool, ToolCallID: "call_1", Content: "[1] it is here"},
+	}
+	if !reflect.DeepEqual(fake.gotMessages, want) {
+		t.Errorf("messages = %+v, want the tool conversation %+v", fake.gotMessages, want)
+	}
+	if fake.gotOptions == nil || !reflect.DeepEqual(fake.gotOptions.Tools, []Tool{
+		{Type: "function", Function: FunctionDef{Name: "chunk_search", Description: "search", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		{Type: "function", Function: FunctionDef{Name: "document_read", Description: "read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}) {
+		t.Errorf("options = %+v, want both tool definitions", fake.gotOptions)
+	}
+
+	// A forced final call offers no tools: nil options, as Generate sends.
+	if _, err := Generator(fake).GenerateWithTools(context.Background(), messages, nil); err != nil {
+		t.Fatalf("GenerateWithTools without tools: %v", err)
+	}
+	if fake.gotOptions != nil {
+		t.Errorf("options without tools = %+v, want nil", fake.gotOptions)
 	}
 }

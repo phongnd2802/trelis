@@ -837,3 +837,41 @@ func TestLoadRejectsInvalidConversationSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentMaxStepsDefaultsToEight(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Agent.MaxSteps != 8 {
+		t.Errorf("Agent.MaxSteps = %d, want 8", cfg.Agent.MaxSteps)
+	}
+}
+
+func TestAgentMaxStepsIsReadFromEnv(t *testing.T) {
+	t.Setenv("TRELIS_AGENT_MAX_STEPS", "3")
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Agent.MaxSteps != 3 {
+		t.Errorf("Agent.MaxSteps = %d, want the env value 3", cfg.Agent.MaxSteps)
+	}
+}
+
+func TestLoadRejectsInvalidAgentMaxSteps(t *testing.T) {
+	for _, value := range []string{"0", "21", "-1", "many"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("TRELIS_AGENT_MAX_STEPS", value)
+
+			_, err := Load(writeConfig(t, validYAML))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), "agent.max_steps") {
+				t.Errorf("error %q does not mention agent.max_steps", err)
+			}
+		})
+	}
+}

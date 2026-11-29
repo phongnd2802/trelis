@@ -193,6 +193,75 @@ func (q *Queries) ListParentChunks(ctx context.Context, arg ListParentChunksPara
 	return items, nil
 }
 
+const listReadableDocumentChunks = `-- name: ListReadableDocumentChunks :many
+SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
+       c.start_offset, c.end_offset, c.created_at
+FROM chunks c
+JOIN documents d ON d.id = c.document_id
+WHERE c.document_id = $1
+  AND c.seq >= $2
+  AND can_read_document(d.id, $3::uuid)
+ORDER BY c.seq
+LIMIT $4
+`
+
+type ListReadableDocumentChunksParams struct {
+	DocumentID  uuid.UUID
+	FromSeq     int32
+	PrincipalID uuid.UUID
+	ChunkLimit  int32
+}
+
+type ListReadableDocumentChunksRow struct {
+	ID            uuid.UUID
+	DocumentID    uuid.UUID
+	Seq           int32
+	Content       string
+	ContextHeader string
+	StartOffset   int32
+	EndOffset     int32
+	CreatedAt     time.Time
+}
+
+// A Document's Chunks from from_seq on, in seq order, only when the caller
+// can read the Document (ADR-0004). document_read reads a Document a
+// chunk_search result named, so the query is ordered by seq and cut to the
+// caller's limit. The readable check is part of the query, so a Chunk of a
+// Document the caller cannot read can never be returned.
+func (q *Queries) ListReadableDocumentChunks(ctx context.Context, arg ListReadableDocumentChunksParams) ([]ListReadableDocumentChunksRow, error) {
+	rows, err := q.db.Query(ctx, listReadableDocumentChunks,
+		arg.DocumentID,
+		arg.FromSeq,
+		arg.PrincipalID,
+		arg.ChunkLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListReadableDocumentChunksRow
+	for rows.Next() {
+		var i ListReadableDocumentChunksRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.Seq,
+			&i.Content,
+			&i.ContextHeader,
+			&i.StartOffset,
+			&i.EndOffset,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnembeddedChunksByDocument = `-- name: ListUnembeddedChunksByDocument :many
 SELECT id, seq, content, context_header, start_offset, end_offset
 FROM chunks
