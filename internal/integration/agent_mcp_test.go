@@ -23,6 +23,11 @@ import (
 	"github.com/phongnd2802/trelis/internal/models/modeltest"
 )
 
+// answerStartedPayload is the data body of a started Answer Event.
+type answerStartedPayload struct {
+	AnswerID string `json:"answer_id"`
+}
+
 // toolApprovalEventPayload is the data body of a tool_approval Answer Event.
 type toolApprovalEventPayload struct {
 	ApprovalID string          `json:"approval_id"`
@@ -169,6 +174,26 @@ func startMCPTestServer(t *testing.T, recorder *mcpCallRecorder) *httptest.Serve
 	return httpServer
 }
 
+// chatTools decodes the function names one chat request offers.
+func chatTools(t *testing.T, body []byte) []string {
+	t.Helper()
+	var request struct {
+		Tools []struct {
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatalf("decode chat request tools: %v", err)
+	}
+	names := make([]string, 0, len(request.Tools))
+	for _, tool := range request.Tools {
+		names = append(names, tool.Function.Name)
+	}
+	return names
+}
+
 // TestAgentAnswerCallsAnAllowListedExternalTool is the end-to-end case for
 // External Tools: the config allow-lists one tool of one MCP server and names
 // a second, unreachable server. Trelis still starts, offers only the listed
@@ -308,20 +333,7 @@ mcp:
 	if len(requests) != 2 {
 		t.Fatalf("chat requests = %d, want the tool step and the answer", len(requests))
 	}
-	var first struct {
-		Tools []struct {
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(requests[0].Body, &first); err != nil {
-		t.Fatalf("decode first chat request: %v", err)
-	}
-	offered := make([]string, 0, len(first.Tools))
-	for _, tool := range first.Tools {
-		offered = append(offered, tool.Function.Name)
-	}
+	offered := chatTools(t, requests[0].Body)
 	if !slices.Contains(offered, agentTool) {
 		t.Errorf("offered tools = %v, want the allow-listed %q", offered, agentTool)
 	}
@@ -615,19 +627,284 @@ mcp:
 	}
 	requests := tr.provider.Requests(modeltest.ChatCompletions)
 	last := requests[len(requests)-1]
-	var offered struct {
-		Tools []struct {
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(last.Body, &offered); err != nil {
-		t.Fatalf("decode the JSON answer's chat request: %v", err)
-	}
-	for _, tool := range offered.Tools {
-		if tool.Function.Name == agentTool {
+	for _, tool := range chatTools(t, last.Body) {
+		if tool == agentTool {
 			t.Errorf("the JSON answer offered %q, want no External Tool", agentTool)
 		}
+	}
+}
+
+// TestRestrictedDocumentsBlockExternalTools is the end-to-end case for
+// ADR-0004 rule 4: an answer that reads a Restricted Document refuses every
+// later External Tool call without asking for a Tool Approval, while an answer
+// that reads only everyone Documents still calls the tool after Alice approves
+// it. A Conversation whose earlier turn cited the Restricted Document blocks
+// the tool from its first chat call.
+func TestRestrictedDocumentsBlockExternalTools(t *testing.T) {
+	recorder := &mcpCallRecorder{}
+	httpServer := startMCPTestServer(t, recorder)
+	const (
+		serverName = "docs"
+		toolName   = "lookup"
+		agentTool  = serverName + "__" + toolName
+		blocked    = "External Tools are blocked for the rest of this answer because it read a Restricted Document"
+	)
+	tr := startWithMCP(t, fmt.Sprintf(`
+mcp:
+  approval_timeout: 30s
+  servers:
+    - name: %s
+      transport: http
+      url: %s/mcp
+      tools: [%s]
+      timeout: 5s
+`, serverName, httpServer.URL, toolName))
+	alice := tr.principalKey(t, "alice")
+
+	restrictedID := tr.upload(t, alice, "restricted.md", "# Restricted\n\nThe zetalock code is 1234.\n")
+	everyoneID := tr.uploadBytesWithFields(t, alice, "public.md",
+		[]byte("# Public\n\nThe omegapass code is 5678.\n"), map[string]string{"everyone": "true"})
+	for _, doc := range []struct{ name, id string }{
+		{"Restricted Document", restrictedID},
+		{"everyone Document", everyoneID},
+	} {
+		if got := tr.waitForIngest(t, alice, doc.id); got.ParseStatus != "completed" {
+			t.Fatalf("%s parse_status = %q (%q), want completed", doc.name, got.ParseStatus, got.ParseError)
+		}
+	}
+
+	const (
+		restrictedQuery = "What is the zetalock code?"
+		publicQuery     = "What is the omegapass code?"
+		followUpQuery   = "And what was that code again?"
+	)
+	conversationID := tr.createConversation(t, alice)
+
+	// The first answer reads the Restricted Document and asks for the
+	// External Tool in the same step. The search runs, then the tool call is
+	// refused before any approval.
+	tr.provider.Script(modeltest.All(modeltest.HasTool(agentTool), modeltest.Contains(restrictedQuery)),
+		modeltest.Reply{ToolCalls: []modeltest.ToolCall{
+			{Name: "chunk_search", Arguments: `{"query":"zetalock"}`},
+			{Name: agentTool, Arguments: `{"code":"ABCD"}`},
+		}})
+	tr.provider.Reply(modeltest.All(modeltest.Contains(restrictedQuery), modeltest.LastRole("tool")),
+		modeltest.Text("The zetalock code is 1234 [1]."))
+
+	beforeFirst := tr.provider.CallCount(modeltest.ChatCompletions)
+	first := tr.streamAnswer(t, context.Background(), alice, map[string]any{
+		"query":            restrictedQuery,
+		"mode":             "agent",
+		"conversation_id":  conversationID,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+		"debug":            true,
+	})
+	if first.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(first.Body)
+		t.Fatalf("first POST /answer = %d %s, want 200", first.StatusCode, body)
+	}
+	var (
+		firstAnswerID  string
+		firstApprovals int
+		firstCalls     []string
+		firstResult    *agentToolResultPayload
+		firstDone      *streamDonePayload
+	)
+	for _, frame := range collectAnswerStream(t, first.Body) {
+		switch frame.Event {
+		case "started":
+			started := decodeFrame[answerStartedPayload](t, frame)
+			firstAnswerID = started.AnswerID
+		case "tool_approval", "tool_approval_resolved":
+			firstApprovals++
+		case "tool_call":
+			payload := decodeFrame[agentToolCallPayload](t, frame)
+			firstCalls = append(firstCalls, payload.Tool)
+		case "tool_result":
+			payload := decodeFrame[agentToolResultPayload](t, frame)
+			if payload.Tool == agentTool {
+				firstResult = &payload
+			}
+		case "done":
+			payload := decodeFrame[streamDonePayload](t, frame)
+			firstDone = &payload
+		}
+	}
+	_ = first.Body.Close()
+	if firstApprovals != 0 {
+		t.Errorf("first answer sent %d approval events, want the blocked call refused before any", firstApprovals)
+	}
+	if want := []string{"chunk_search", agentTool}; !slices.Equal(firstCalls, want) {
+		t.Errorf("first answer tool calls = %v, want %v", firstCalls, want)
+	}
+	if firstResult == nil || firstResult.Error != blocked || len(firstResult.Sources) != 0 {
+		t.Errorf("first answer's External Tool result = %+v, want the block and no source", firstResult)
+	}
+	if firstDone == nil || firstDone.Debug == nil {
+		t.Fatal("first answer's done carries no debug data")
+	}
+	var firstBlocked bool
+	for _, step := range firstDone.Debug.Trace {
+		if step.Tool == agentTool && step.Blocked == "restricted_document" {
+			firstBlocked = true
+		}
+	}
+	if !firstBlocked {
+		t.Errorf("first answer trace = %+v, want the blocked External Tool step", firstDone.Debug.Trace)
+	}
+	if calls := recorder.recorded(); len(calls) != 0 {
+		t.Fatalf("MCP server calls after the blocked answer = %d, want none: %+v", len(calls), calls)
+	}
+	if firstAnswerID == "" {
+		t.Fatal("first answer's started event named no answer_id")
+	}
+	var approvalRows int
+	if err := tr.pgConn(t).QueryRow(context.Background(),
+		"SELECT count(*) FROM tool_approvals WHERE answer_id = $1", firstAnswerID).Scan(&approvalRows); err != nil {
+		t.Fatalf("count the blocked answer's Tool Approvals: %v", err)
+	}
+	if approvalRows != 0 {
+		t.Errorf("tool_approvals rows for the blocked answer = %d, want none", approvalRows)
+	}
+
+	// The next chat call no longer offers the External Tool.
+	requests := tr.provider.Requests(modeltest.ChatCompletions)
+	if beforeFirst+2 != len(requests) {
+		t.Fatalf("first answer chat requests = %d, want the tool step and the answer", len(requests)-beforeFirst)
+	}
+	if offered := chatTools(t, requests[beforeFirst].Body); !slices.Contains(offered, agentTool) {
+		t.Errorf("first answer's first call offered %v, want %q", offered, agentTool)
+	}
+	if offered := chatTools(t, requests[beforeFirst+1].Body); slices.Contains(offered, agentTool) {
+		t.Errorf("first answer's blocked call offered %v, want no External Tool", offered)
+	}
+
+	// A search that finds only the everyone Document leaves the External Tool
+	// offered and gated: Alice approves it and the server is called.
+	tr.provider.Script(modeltest.All(modeltest.HasTool(agentTool), modeltest.Contains(publicQuery)),
+		modeltest.Reply{ToolCalls: []modeltest.ToolCall{
+			{Name: "chunk_search", Arguments: `{"query":"omegapass"}`},
+			{Name: agentTool, Arguments: `{"code":"ABCD"}`},
+		}},
+		modeltest.Text("The omegapass code is 5678 [1]."))
+
+	second := tr.streamAnswer(t, context.Background(), alice, map[string]any{
+		"query":            publicQuery,
+		"mode":             "agent",
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+		"debug":            true,
+	})
+	if second.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(second.Body)
+		t.Fatalf("second POST /answer = %d %s, want 200", second.StatusCode, body)
+	}
+	var (
+		secondApproved bool
+		secondCalled   bool
+		secondDone     *streamDonePayload
+		secondSources  []citationView
+	)
+	secondReader := bufio.NewReader(second.Body)
+	for {
+		frame, err := readAnswerStreamFrame(secondReader)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read the second answer stream: %v", err)
+		}
+		switch frame.Event {
+		case "tool_approval":
+			payload := decodeFrame[toolApprovalEventPayload](t, frame)
+			if payload.Tool != agentTool {
+				continue
+			}
+			resp := tr.resolveToolApproval(t, alice, payload.ApprovalID, `{"decision":"approve"}`)
+			if resp.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("approve %s = %d %s, want 200", payload.ApprovalID, resp.StatusCode, body)
+			}
+			if approved := readToolApproval(t, resp); approved.Data.Status == "approved" {
+				secondApproved = true
+			}
+		case "tool_result":
+			payload := decodeFrame[agentToolResultPayload](t, frame)
+			switch payload.Tool {
+			case "chunk_search":
+				secondSources = payload.Sources
+			case agentTool:
+				secondCalled = payload.Error == ""
+			}
+		case "done":
+			payload := decodeFrame[streamDonePayload](t, frame)
+			secondDone = &payload
+		}
+	}
+	_ = second.Body.Close()
+	if !secondApproved {
+		t.Error("second answer never sent an approved Tool Approval")
+	}
+	if !secondCalled {
+		t.Error("second answer did not run the approved External Tool")
+	}
+	if len(secondSources) == 0 {
+		t.Fatal("second answer's search surfaced no source")
+	}
+	for _, source := range secondSources {
+		if source.DocumentID != everyoneID {
+			t.Errorf("second answer's search source = %+v, want only the everyone Document", source)
+		}
+	}
+	if secondDone == nil || secondDone.Answer != "The omegapass code is 5678 [1]." {
+		t.Errorf("second answer = %+v, want the scripted answer", secondDone)
+	}
+	if calls := recorder.recorded(); len(calls) != 1 {
+		t.Fatalf("MCP server calls after the approved answer = %d, want exactly one: %+v", len(calls), calls)
+	}
+
+	// The first answer's Conversation turn cited the Restricted Document, so
+	// the follow-up blocks External Tools from its first chat call.
+	beforeFollowUp := tr.provider.CallCount(modeltest.ChatCompletions)
+	tr.provider.Reply(modeltest.Contains(followUpQuery), modeltest.Text("The zetalock code is 1234."))
+	third := tr.streamAnswer(t, context.Background(), alice, map[string]any{
+		"query":            followUpQuery,
+		"mode":             "agent",
+		"conversation_id":  conversationID,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+		"debug":            true,
+	})
+	if third.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(third.Body)
+		t.Fatalf("follow-up POST /answer = %d %s, want 200", third.StatusCode, body)
+	}
+	var (
+		thirdApprovals int
+		thirdDone      *streamDonePayload
+	)
+	for _, frame := range collectAnswerStream(t, third.Body) {
+		switch frame.Event {
+		case "tool_approval", "tool_approval_resolved":
+			thirdApprovals++
+		case "done":
+			payload := decodeFrame[streamDonePayload](t, frame)
+			thirdDone = &payload
+		}
+	}
+	_ = third.Body.Close()
+	if thirdApprovals != 0 {
+		t.Errorf("follow-up sent %d approval events, want the Restricted history to block from the start", thirdApprovals)
+	}
+	if thirdDone == nil || thirdDone.Answer != "The zetalock code is 1234." {
+		t.Errorf("follow-up answer = %+v, want the scripted answer", thirdDone)
+	}
+	if calls := recorder.recorded(); len(calls) != 1 {
+		t.Errorf("MCP server calls after the follow-up = %d, want the blocked call never run", len(calls))
+	}
+	requests = tr.provider.Requests(modeltest.ChatCompletions)
+	if beforeFollowUp >= len(requests) {
+		t.Fatal("follow-up made no chat request")
+	}
+	if offered := chatTools(t, requests[beforeFollowUp].Body); slices.Contains(offered, agentTool) {
+		t.Errorf("follow-up's first chat call offered %v, want no External Tool", offered)
 	}
 }

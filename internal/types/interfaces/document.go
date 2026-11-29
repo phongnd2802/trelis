@@ -96,8 +96,22 @@ type DocumentUseCases interface {
 	DocumentCleanupService
 }
 
+// RestrictedDocumentChecker reports whether any of the given Documents must
+// count as a Restricted Document, one whose Access List does not include
+// everyone (GLOSSARY.md). It is not an Access check: the caller can already
+// read the Documents it names, and the answer uses it only to decide whether
+// their content must block External Tools (ADR-0004).
+type RestrictedDocumentChecker interface {
+	// AnyRestricted reports whether any of documentIDs must count as
+	// Restricted. documentIDs must be distinct. An ID that names no existing
+	// Document counts as Restricted, because its content may already be in
+	// the answer, as does one whose Access List does not include everyone.
+	AnyRestricted(ctx context.Context, documentIDs []uuid.UUID) (bool, error)
+}
+
 // DocumentRepository persists Documents and their Access Lists.
 type DocumentRepository interface {
+	RestrictedDocumentChecker
 	// CreateDocument inserts doc and grants it to its owner and to grants.
 	// grants.Everyone makes it readable by every Principal. It starts no
 	// transaction: the caller runs it in one so a failed grant leaves

@@ -36,6 +36,10 @@ const (
 	toolApprovalRejectedMessage    = "the asking Principal rejected this External Tool call"
 	toolApprovalExpiredMessage     = "the approval request expired"
 	toolApprovalUnavailableMessage = "this External Tool is not available in this answer"
+	// restrictedDocumentBlockedMessage is what the model reads when it calls
+	// an External Tool after the answer has read a Restricted Document. The
+	// same text is the tool_result event's error.
+	restrictedDocumentBlockedMessage = "External Tools are blocked for the rest of this answer because it read a Restricted Document"
 )
 
 // Engine runs the ReAct loop of an Agent Answer over one tool registry.
@@ -45,15 +49,39 @@ type Engine struct {
 	// maxSteps is how many chat calls may offer tools before one forced call
 	// with none asks for an answer from what was found.
 	maxSteps int
+	// restricted reports whether any of the Documents a turn read must count as
+	// Restricted, so the turn cannot call an External Tool for the rest of the
+	// answer. A nil checker fails closed: a turn that offers approval-required
+	// tools blocks on any read, because the engine cannot prove the content is
+	// open to everyone.
+	restricted interfaces.RestrictedDocumentChecker
+}
+
+// EngineOption configures an Engine.
+type EngineOption func(*Engine)
+
+// WithRestrictedDocumentChecker wires the check that blocks External Tools
+// after an Agent Answer reads a Restricted Document (ADR-0004). Without it a
+// turn that offers approval-required tools fails closed and blocks on any
+// read.
+func WithRestrictedDocumentChecker(checker interfaces.RestrictedDocumentChecker) EngineOption {
+	return func(e *Engine) { e.restricted = checker }
 }
 
 // NewEngine returns the Agent Answer engine. maxSteps below 1 takes
 // types.AgentMaxStepsDefault; the config validation keeps production above 0.
-func NewEngine(registry *Registry, chat interfaces.ToolCaller, maxSteps int) *Engine {
+// opts wire the checks the loop makes, such as the Restricted Document check.
+func NewEngine(registry *Registry, chat interfaces.ToolCaller, maxSteps int,
+	opts ...EngineOption,
+) *Engine {
 	if maxSteps < 1 {
 		maxSteps = types.AgentMaxStepsDefault
 	}
-	return &Engine{registry: registry, chat: chat, maxSteps: maxSteps}
+	e := &Engine{registry: registry, chat: chat, maxSteps: maxSteps}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 // Begin starts an Agent Answer and makes its first chat call with the
@@ -86,6 +114,9 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 		t.addHistory(history)
 	}
 	t.messages = append(t.messages, types.ChatMessage{Role: types.ChatRoleUser, Content: req.Query})
+	if err := t.blockOnRestrictedDocuments(ctx, historySourceDocumentIDs(t.req.History)); err != nil {
+		return nil, err
+	}
 	if err := t.call(ctx, true); err != nil {
 		return nil, err
 	}
@@ -114,6 +145,62 @@ func (t *turn) addHistory(history *types.CompactedHistory) {
 	}
 }
 
+// blockOnRestrictedDocuments blocks the rest of the answer when any of the
+// distinct documentIDs must count as Restricted: the content may already be in
+// the chat messages, so no External Tool may run. Only a turn that offers
+// approval-required tools checks, because a JSON answer never offers one and
+// makes no extra query; once blocked no later read checks again. A nil checker
+// fails closed, because the engine cannot prove the read is open to everyone.
+func (t *turn) blockOnRestrictedDocuments(ctx context.Context, documentIDs []uuid.UUID) error {
+	if !t.offerApprovalRequired || t.blocked || len(documentIDs) == 0 {
+		return nil
+	}
+	if t.engine.restricted == nil {
+		t.blocked = true
+		return nil
+	}
+	restricted, err := t.engine.restricted.AnyRestricted(ctx, documentIDs)
+	if err != nil {
+		return fmt.Errorf("check restricted documents: %w", err)
+	}
+	t.blocked = restricted
+	return nil
+}
+
+// historySourceDocumentIDs returns the distinct Documents the history turns
+// depend on, in first-appearance order.
+func historySourceDocumentIDs(history []types.ConversationTurn) []uuid.UUID {
+	ids := make([]uuid.UUID, 0, len(history))
+	for _, turn := range history {
+		ids = append(ids, turn.SourceDocumentIDs...)
+	}
+	return distinctIDs(ids)
+}
+
+// sourceDocumentIDs returns the distinct Documents a tool call surfaced, in
+// first-appearance order.
+func sourceDocumentIDs(sources []types.Citation) []uuid.UUID {
+	ids := make([]uuid.UUID, 0, len(sources))
+	for _, source := range sources {
+		ids = append(ids, source.DocumentID)
+	}
+	return distinctIDs(ids)
+}
+
+// distinctIDs returns ids without duplicates, in first-appearance order.
+func distinctIDs(ids []uuid.UUID) []uuid.UUID {
+	distinct := make([]uuid.UUID, 0, len(ids))
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		distinct = append(distinct, id)
+	}
+	return distinct
+}
+
 // historyAnswer is how one Conversation History answer reaches the chat role:
 // its citation markers removed, because they numbered sources of that earlier
 // turn, and the answer cut to the length the history budget counted.
@@ -129,6 +216,11 @@ type turn struct {
 	// offerApprovalRequired is fixed by Begin: a JSON answer never offers a
 	// tool that needs a Tool Approval, and its later calls must match.
 	offerApprovalRequired bool
+	// blocked is set once the turn has read a Restricted Document, from its
+	// history before the first call or from a tool result later. It stops
+	// later chat calls offering approval-required tools and refuses one the
+	// model asks for anyway.
+	blocked bool
 
 	messages []types.ChatMessage
 	// step is how many chat calls that offered tools have completed.
@@ -192,7 +284,9 @@ func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
 func (t *turn) call(ctx context.Context, offerTools bool) error {
 	var tools []types.ToolDefinition
 	if offerTools {
-		tools = t.engine.registry.Definitions(t.offerApprovalRequired)
+		// A blocked turn no longer offers a tool that needs a Tool Approval,
+		// so the model is not invited to try one.
+		tools = t.engine.registry.Definitions(t.offerApprovalRequired && !t.blocked)
 	}
 	start := time.Now()
 	reply, err := t.engine.chat.GenerateWithTools(ctx, t.messages, tools)
@@ -218,8 +312,9 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 // runTool runs one tool call, reporting when it starts and ends, and appends
 // the text the model reads as the tool message. A tool that needs a Tool
 // Approval first waits for its gate; a rejected or expired approval becomes a
-// failure the model sees. A failure the model should see becomes the tool
-// message; any other error ends the answer.
+// failure the model sees. Once the turn has read a Restricted Document, such
+// a call is refused before anyone is asked. A failure the model should see
+// becomes the tool message; any other error ends the answer.
 func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	gate interfaces.ToolApprovalGate, observe func(types.AgentEvent),
 ) error {
@@ -231,12 +326,20 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	start := time.Now()
 	tool, ok := t.engine.registry.Lookup(call.Function.Name)
 	var (
-		result  *types.AgentToolResult
-		callErr error
+		result        *types.AgentToolResult
+		callErr       error
+		blockedReason string
 	)
 	switch {
 	case !ok:
 		callErr = &types.AgentToolError{Message: fmt.Sprintf("tool %q is not available", call.Function.Name)}
+	case requiresApproval(tool) && t.blocked:
+		blockedReason = types.TraceBlockedRestrictedDocument
+		logger.Ctx(ctx).Info("agent tool call blocked",
+			zap.String("tool", call.Function.Name),
+			zap.Int("step", t.step),
+			zap.String("reason", blockedReason))
+		callErr = &types.AgentToolError{Message: restrictedDocumentBlockedMessage}
 	case requiresApproval(tool):
 		result, callErr = t.approvedToolCall(ctx, tool, call, arguments, gate, observe)
 	default:
@@ -246,11 +349,15 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	t.trace = append(t.trace, types.TraceStep{
 		Step:       types.TraceStepToolCall,
 		Tool:       call.Function.Name,
+		Blocked:    blockedReason,
 		DurationMS: duration.Milliseconds(),
 	})
 
 	message, sources, failure, err := t.toolOutcome(result, callErr)
 	if err != nil {
+		return err
+	}
+	if err := t.blockOnRestrictedDocuments(ctx, sourceDocumentIDs(sources)); err != nil {
 		return err
 	}
 	logger.Ctx(ctx).Debug("agent tool call finished",

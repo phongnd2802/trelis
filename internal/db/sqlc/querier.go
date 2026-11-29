@@ -12,6 +12,13 @@ import (
 
 type Querier interface {
 	AddGroupMember(ctx context.Context, arg AddGroupMemberParams) error
+	// Whether any of the given Documents must count as Restricted. The caller
+	// passes distinct IDs, and the count is compared with their number: an ID that
+	// names no existing Document counts as Restricted, because its content may
+	// already be in the answer. So does one whose Access List does not include
+	// everyone. It is not an Access check: the caller can already read every
+	// Document it names.
+	AnyRestrictedDocument(ctx context.Context, documentIds []uuid.UUID) (bool, error)
 	// Reports whether the Conversation already allows the tool, so the next call
 	// runs without a new Tool Approval.
 	ConversationAllowsTool(ctx context.Context, arg ConversationAllowsToolParams) (bool, error)

@@ -49,8 +49,10 @@ type traceStep struct {
 	Technique  string `json:"technique"`
 	DurationMS int64  `json:"duration_ms"`
 	Model      string `json:"model"`
-	// Tool is the tool name on an Agent Answer's tool_call step.
+	// Tool is the tool name on an Agent Answer's tool_call step, and Blocked
+	// is why that call was refused when it was.
 	Tool       string                `json:"tool"`
+	Blocked    string                `json:"blocked"`
 	Candidates int                   `json:"candidates"`
 	Expanded   []parentExpansionView `json:"expanded"`
 	// RewrittenQuery, Queries, Hypothetical and Usage are on the query stages.

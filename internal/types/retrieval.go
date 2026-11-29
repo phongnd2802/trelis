@@ -417,6 +417,12 @@ const (
 	TraceStepToolCall = "tool_call"
 )
 
+// TraceBlockedRestrictedDocument is the Blocked value of a tool_call step
+// whose External Tool call was refused because the answer had read a
+// Restricted Document, so its content could have reached the tool's
+// arguments (ADR-0004).
+const TraceBlockedRestrictedDocument = "restricted_document"
+
 // TraceStep is one step of a retrieval run, timed so a caller can see where
 // the latency went. The optional fields depend on the step.
 type TraceStep struct {
@@ -432,6 +438,11 @@ type TraceStep struct {
 	Model string `json:"model,omitempty"`
 	// Tool is the tool name, on an Agent Answer's tool_call step.
 	Tool string `json:"tool,omitempty"`
+	// Blocked is why an Agent Answer refused this tool call, on its tool_call
+	// step: "restricted_document" when the answer had read a Restricted
+	// Document and External Tools were blocked for the rest of it. A call that
+	// ran leaves it empty.
+	Blocked string `json:"blocked,omitempty"`
 	// Candidate count fields below keep their pointer shape so a step that
 	// has no count leaves the field out.
 	//

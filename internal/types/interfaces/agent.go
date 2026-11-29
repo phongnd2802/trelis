@@ -9,7 +9,10 @@ import (
 
 // ApprovalRequired is an optional interface on an AgentTool whose calls wait
 // for a Tool Approval before they run. The engine checks for it with a type
-// assertion, so a tool that does not implement it never asks.
+// assertion, so a tool that does not implement it never asks. Any tool that
+// can carry content out of Trelis must implement it: both the Tool Approval
+// and the Restricted Document block (ADR-0004 rule 4) key on this interface,
+// so a tool without it would bypass the block.
 type ApprovalRequired interface {
 	// RequiresApproval reports whether a call waits for a Tool Approval.
 	RequiresApproval() bool

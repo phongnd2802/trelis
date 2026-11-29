@@ -86,6 +86,18 @@ DELETE FROM document_groups WHERE document_id = $1;
 -- name: GetDocumentEveryone :one
 SELECT everyone FROM documents WHERE id = $1;
 
+-- Whether any of the given Documents must count as Restricted. The caller
+-- passes distinct IDs, and the count is compared with their number: an ID that
+-- names no existing Document counts as Restricted, because its content may
+-- already be in the answer. So does one whose Access List does not include
+-- everyone. It is not an Access check: the caller can already read every
+-- Document it names.
+-- name: AnyRestrictedDocument :one
+SELECT count(*) <> cardinality(sqlc.arg(document_ids)::uuid[])
+FROM documents
+WHERE id = ANY(sqlc.arg(document_ids)::uuid[])
+  AND everyone;
+
 -- A page of the Documents a Principal can read, newest first.
 -- name: ListReadableDocuments :many
 SELECT * FROM documents
