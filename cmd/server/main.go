@@ -36,6 +36,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
+	"github.com/phongnd2802/trelis/internal/agent"
 	"github.com/phongnd2802/trelis/internal/application/repository"
 	"github.com/phongnd2802/trelis/internal/application/service"
 	"github.com/phongnd2802/trelis/internal/application/service/file"
@@ -302,15 +303,19 @@ func run(configPath string, args []string) (err error) {
 	}
 	// The chat role is optional as well: without it /answer answers service
 	// unavailable instead of inventing an answer.
-	var answerGenerator interfaces.Generator
+	var (
+		answerGenerator interfaces.Generator
+		chatRole        interfaces.ToolCaller
+	)
 	if cfg.Models.Chat.Configured() {
 		chatClient, err := chat.NewChat("models.chat", cfg.Models.Chat)
 		if err != nil {
 			return fmt.Errorf("chat model: %w", err)
 		}
-		answerGenerator = chat.Generator(chatClient)
+		role := chat.Generator(chatClient)
+		answerGenerator, chatRole = role, role
 	} else {
-		logger.Ctx(ctx).Warn("no chat model configured; pipeline answers will answer service unavailable")
+		logger.Ctx(ctx).Warn("no chat model configured; pipeline and agent answers will answer service unavailable")
 	}
 	starter := ingest.NewStarter(temporal, cfg.Temporal.TaskQueue)
 	chunkRepo := repository.NewChunkRepository(dbStore)
@@ -336,12 +341,24 @@ func run(configPath string, args []string) (err error) {
 	docs := handler.NewDocumentHandler(documentService, cfg.Storage.MaxFileSize())
 	retrievalService := service.NewRetrievalService(docRepo, repository.NewChunkSearcher(dbStore), embedder, reranker, answerGenerator,
 		service.WithHistoryBudget(cfg.Conversation.HistoryBudget))
+	chunkReader := repository.NewChunkReader(dbStore)
+	// The Agent Answer registry is built from the same retrieval service and
+	// Chunk reader the routes use; later tickets add their tools here.
+	var agentEngine interfaces.AgentEngine
+	if chatRole != nil {
+		registry := agent.NewRegistry(
+			agent.NewChunkSearchTool(retrievalService),
+			agent.NewDocumentReadTool(chunkReader),
+		)
+		agentEngine = agent.NewEngine(registry, chatRole, cfg.Agent.MaxSteps)
+	}
 	retrieval := handler.NewRetrievalHandler(retrievalService)
 	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo,
-		service.WithHistoryMaxTurns(cfg.Conversation.HistoryMaxTurns))
+		service.WithHistoryMaxTurns(cfg.Conversation.HistoryMaxTurns),
+		service.WithAgentEngine(agentEngine))
 	answers := handler.NewAnswerHandler(answerService)
 	conversations := handler.NewConversationHandler(service.NewConversationService(conversationRepo, docRepo))
-	chunks := handler.NewChunkHandler(service.NewChunkService(repository.NewChunkReader(dbStore)))
+	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},

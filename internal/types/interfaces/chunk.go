@@ -77,6 +77,14 @@ type ChunkReader interface {
 	// the Principal cannot read are the same error, so the answer reveals
 	// nothing about what exists.
 	GetReadableChunk(ctx context.Context, principalID, id uuid.UUID) (*types.Chunk, error)
+
+	// ListReadableDocumentChunks returns a Document's Chunks with Seq at
+	// least fromSeq, in seq order and at most limit of them, when principalID
+	// can read the Document. A Document that does not exist and one the
+	// Principal cannot read are the same repository not-found error, so the
+	// caller cannot tell them apart; a readable Document with no Chunks from
+	// fromSeq is an empty list, not an error.
+	ListReadableDocumentChunks(ctx context.Context, principalID, documentID uuid.UUID, fromSeq, limit int) ([]*types.Chunk, error)
 }
 
 // ChunkService is the Chunk read use case, always on behalf of the Principal

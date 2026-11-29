@@ -114,6 +114,15 @@ conversation:
   # kept ones are compacted into that summary.
   history_budget: 6000
 
+# Agent Answer. With mode agent, POST /answer runs a ReAct loop: the chat role
+# decides which tools to call (chunk_search, document_read) and then answers
+# from their results.
+agent:
+  # How many chat calls may offer tools (1..20). When every one of them asked
+  # for tools, one more call with no tools offered asks for an answer from
+  # what was found, and the answer's finish_reason is max_steps.
+  max_steps: 8
+
 # Reconciler. Every server process runs one pass just after start and then
 # once per interval. A pass restarts the ingest workflow of a Document left
 # pending because starting it failed (starting is not in the upload's

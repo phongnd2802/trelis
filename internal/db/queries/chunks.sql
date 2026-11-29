@@ -51,6 +51,22 @@ FROM chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.id = @id AND can_read_document(d.id, @principal_id::uuid);
 
+-- A Document's Chunks from from_seq on, in seq order, only when the caller
+-- can read the Document (ADR-0004). document_read reads a Document a
+-- chunk_search result named, so the query is ordered by seq and cut to the
+-- caller's limit. The readable check is part of the query, so a Chunk of a
+-- Document the caller cannot read can never be returned.
+-- name: ListReadableDocumentChunks :many
+SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
+       c.start_offset, c.end_offset, c.created_at
+FROM chunks c
+JOIN documents d ON d.id = c.document_id
+WHERE c.document_id = @document_id
+  AND c.seq >= @from_seq
+  AND can_read_document(d.id, @principal_id::uuid)
+ORDER BY c.seq
+LIMIT @chunk_limit;
+
 -- Dense retrieval: rank the Chunks of the readable Documents by cosine
 -- similarity to the query vector. Exact scan on purpose: no HNSW index yet,
 -- so recall is perfect while the eval baseline is built; add the index when

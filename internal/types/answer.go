@@ -1,6 +1,11 @@
 package types
 
-import "github.com/google/uuid"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/uuid"
+)
 
 // AnswerRequest is the body of POST /answer: the fields of a
 // RetrievalRequest, so it accepts exactly what POST /retrieve accepts and
@@ -8,23 +13,67 @@ import "github.com/google/uuid"
 // flag that asks for the retrieved Chunks, the trace and the token usage.
 type AnswerRequest struct {
 	RetrievalRequest
+	// Mode selects the Pipeline Answer (the default when omitted) or the
+	// Agent Answer.
+	Mode AnswerMode `json:"mode,omitempty"`
 	// ConversationID asks the answer to carry the Conversation's last turns
 	// into retrieval and to record this question and answer as its next turn;
 	// nil answers without history and records nothing. The Conversation must
 	// belong to the caller, and an unknown or foreign one is a 404 before any
-	// retrieval or model call.
+	// retrieval or model call. Agent Answers do not support it yet.
 	ConversationID *uuid.UUID `json:"conversation_id,omitempty"`
 	// Debug asks the answer to carry the retrieved Chunks, the trace and the
 	// token usage of every chat call; false leaves the debug object out entirely.
 	Debug bool `json:"debug"`
 }
 
+// AnswerMode selects how POST /answer produces its answer.
+type AnswerMode string
+
+const (
+	// AnswerModePipeline is the fixed retrieve-then-generate Pipeline Answer.
+	AnswerModePipeline AnswerMode = "pipeline"
+	// AnswerModeAgent is the ReAct Agent Answer where the chat role decides,
+	// step by step, which tools to call.
+	AnswerModeAgent AnswerMode = "agent"
+)
+
+// Validate checks the answer request's mode and then the retrieval fields it
+// embeds. An omitted mode becomes pipeline; an unknown mode and a
+// conversation_id with the agent mode are rejected, the latter because Agent
+// Answers do not carry Conversation History yet.
+func (r *AnswerRequest) Validate() error {
+	if err := r.validateMode(); err != nil {
+		return err
+	}
+	return r.RetrievalRequest.Validate()
+}
+
+// validateMode checks the request's mode and fills an omitted one with
+// AnswerModePipeline. The message is fit for the client.
+func (r *AnswerRequest) validateMode() error {
+	if r.Mode == "" {
+		r.Mode = AnswerModePipeline
+	}
+	switch r.Mode {
+	case AnswerModePipeline:
+		return nil
+	case AnswerModeAgent:
+		if r.ConversationID != nil {
+			return fmt.Errorf("conversation_id is not supported with mode agent yet")
+		}
+		return nil
+	default:
+		return fmt.Errorf("mode must be %q or %q, got %q", AnswerModePipeline, AnswerModeAgent, r.Mode)
+	}
+}
+
 // TraceStepGenerate is the answer's step that called the chat role, timed
 // like the retrieval steps so a caller can see where the latency went.
 const TraceStepGenerate = "generate"
 
-// Citation is one source a Pipeline Answer cites: the marker in the answer
-// text and the Chunk and Document it opens.
+// Citation is one source an answer cites: the marker in the answer text and
+// the Chunk and Document it opens.
 type Citation struct {
 	// Marker is the source number the answer text cites, e.g. 2 for [2].
 	Marker int `json:"marker"`
@@ -63,21 +112,25 @@ type AnswerResult struct {
 // AnswerEventType names one kind of Answer Event.
 type AnswerEventType string
 
-// The Answer Event types of a streamed Pipeline Answer, in the order the
-// service emits them. started comes first, token events follow while the chat
-// role streams, one citation event precedes done for every cited source, and
-// done or error is terminal.
+// The Answer Event types of a streamed answer, in the order the service emits
+// them. started comes first. For a Pipeline Answer, token events follow while
+// the chat role streams. For an Agent Answer, one tool_call and one
+// tool_result event per tool call precede the single token event. One
+// citation event precedes done for every cited source, and done or error is
+// terminal.
 const (
-	AnswerEventStarted  AnswerEventType = "started"
-	AnswerEventToken    AnswerEventType = "token"
-	AnswerEventCitation AnswerEventType = "citation"
-	AnswerEventDone     AnswerEventType = "done"
-	AnswerEventError    AnswerEventType = "error"
+	AnswerEventStarted    AnswerEventType = "started"
+	AnswerEventToolCall   AnswerEventType = "tool_call"
+	AnswerEventToolResult AnswerEventType = "tool_result"
+	AnswerEventToken      AnswerEventType = "token"
+	AnswerEventCitation   AnswerEventType = "citation"
+	AnswerEventDone       AnswerEventType = "done"
+	AnswerEventError      AnswerEventType = "error"
 )
 
-// AnswerEvent is one Answer Event: one event of a streamed Pipeline Answer.
-// Seq numbers the events of one answer from 1, so a client resumes with the
-// seq of the last event it saw.
+// AnswerEvent is one Answer Event: one event of a streamed answer. Seq
+// numbers the events of one answer from 1, so a client resumes with the seq
+// of the last event it saw.
 type AnswerEvent struct {
 	Seq  int64
 	Type AnswerEventType
@@ -101,9 +154,33 @@ type AnswerStartedEvent struct {
 	AnswerID uuid.UUID `json:"answer_id"`
 }
 
-// AnswerTokenEvent is one raw text delta from the chat role. Concatenating
-// the token events gives the model's full reply, before citation markers are
-// cleaned.
+// AnswerToolCallEvent is an Agent Answer's event when a tool call starts.
+// Arguments is the JSON object the model passed, or the raw string when it
+// was not valid JSON.
+type AnswerToolCallEvent struct {
+	// Step is the 1-based chat call the call came from.
+	Step      int             `json:"step"`
+	CallID    string          `json:"call_id"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+// AnswerToolResultEvent is an Agent Answer's event when a tool call ends.
+// Sources is never null; a call that failed has an Error and no source.
+type AnswerToolResultEvent struct {
+	// Step is the 1-based chat call the call came from.
+	Step    int        `json:"step"`
+	CallID  string     `json:"call_id"`
+	Tool    string     `json:"tool"`
+	Sources []Citation `json:"sources"`
+	// Error is the short message the model was told, absent when the call
+	// succeeded.
+	Error string `json:"error,omitempty"`
+}
+
+// AnswerTokenEvent is one raw text delta from the chat role, or an Agent
+// Answer's whole final text as one event. Concatenating the token events gives
+// the model's full reply, before citation markers are cleaned.
 type AnswerTokenEvent struct {
 	Text string `json:"text"`
 }

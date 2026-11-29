@@ -1940,7 +1940,7 @@ func TestRetrieveCompactsOlderTurnsWhenTheHistoryExceedsTheBudget(t *testing.T) 
 	if got.Trace[2].Step != types.TraceStepSearch || got.Trace[2].Technique != types.RetrievalTechniqueBM25 {
 		t.Errorf("trace[2] = %+v, want the bm25 search step", got.Trace[2])
 	}
-	if want := addUsage(summaryUsage, rewriteUsage); got.ChatUsage != want {
+	if want := summaryUsage.Add(rewriteUsage); got.ChatUsage != want {
 		t.Errorf("chat usage = %+v, want the compaction and rewrite summed to %+v", got.ChatUsage, want)
 	}
 }

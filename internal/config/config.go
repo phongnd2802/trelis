@@ -35,6 +35,7 @@ type Config struct {
 	Models       Models       `mapstructure:"models"`
 	Chunking     Chunking     `mapstructure:"chunking"`
 	Conversation Conversation `mapstructure:"conversation"`
+	Agent        Agent        `mapstructure:"agent"`
 	Reconciler   Reconciler   `mapstructure:"reconciler"`
 	Log          Log          `mapstructure:"log"`
 }
@@ -230,6 +231,7 @@ func (c *Config) validate() error {
 	errs = append(errs, c.Models.validate()...)
 	errs = append(errs, c.Chunking.validate()...)
 	errs = append(errs, c.Conversation.validate()...)
+	errs = append(errs, c.Agent.validate()...)
 	errs = append(errs, c.Reconciler.validate()...)
 	errs = append(errs, c.Log.validate()...)
 

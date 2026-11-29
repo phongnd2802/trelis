@@ -1139,3 +1139,50 @@ func TestSetParseStatusKeepsAFailureReasonOnlyWhileFailed(t *testing.T) {
 		t.Errorf("SetParseStatus(unknown) = %v, want ErrDocumentNotFound", err)
 	}
 }
+
+func TestListReadableDocumentChunksOrdersBySeqAndHonorsFromSeqAndLimit(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	doc := document(t, s, ids["alice"])
+	stored := replaceChunks(t, s, doc, []chunkSeed{
+		{content: "Điều 1. Phạm vi", header: "Chương I"},
+		{content: "Điều 2. Đối tượng", header: "Chương I"},
+		{content: "Điều 3. Thu nhập", header: "Chương II"},
+		{content: "Điều 4. Điều khoản", header: "Chương II"},
+	})
+	chunks := NewChunkReader(s)
+
+	got, err := chunks.ListReadableDocumentChunks(ctx, ids["alice"], doc.ID, 1, 2)
+	if err != nil {
+		t.Fatalf("ListReadableDocumentChunks: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("ListReadableDocumentChunks(from 1, limit 2) = %+v, want two Chunks", got)
+	}
+	for i, want := range stored[1:3] {
+		chunk := got[i]
+		if chunk.ID != want.ID || chunk.DocumentID != doc.ID || chunk.Seq != want.Seq ||
+			chunk.Content != want.Content || chunk.ContextHeader != want.ContextHeader ||
+			chunk.StartOffset != want.StartOffset || chunk.EndOffset != want.EndOffset {
+			t.Errorf("Chunk %d = %+v, want the stored %+v", i, chunk, want)
+		}
+		if chunk.CreatedAt.IsZero() {
+			t.Errorf("Chunk %d created_at = zero, want the stored creation time", i)
+		}
+	}
+
+	// from_seq past the last Chunk is an empty answer for a readable
+	// Document, not a not-found error.
+	if rest, err := chunks.ListReadableDocumentChunks(ctx, ids["alice"], doc.ID, len(stored), 5); err != nil || len(rest) != 0 {
+		t.Errorf("ListReadableDocumentChunks(from the end) = %+v, %v; want nothing", rest, err)
+	}
+
+	// Bob is not on the Access List, so the Document is the same not-found
+	// error as one that does not exist, and no Chunk content reaches him.
+	if _, err := chunks.ListReadableDocumentChunks(ctx, ids["bob"], doc.ID, 0, 5); !errors.Is(err, ErrDocumentNotFound) {
+		t.Errorf("ListReadableDocumentChunks(as bob) = %v, want ErrDocumentNotFound", err)
+	}
+	if _, err := chunks.ListReadableDocumentChunks(ctx, ids["alice"], uuid.New(), 0, 5); !errors.Is(err, ErrDocumentNotFound) {
+		t.Errorf("ListReadableDocumentChunks(unknown document) = %v, want ErrDocumentNotFound", err)
+	}
+}

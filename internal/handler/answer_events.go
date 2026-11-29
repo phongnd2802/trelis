@@ -70,8 +70,8 @@ func wantsEventStream(r *http.Request) bool {
 // events after Last-Event-ID before carrying on live. Any other Principal
 // gets the same 404 as for an unknown or expired answer ID.
 //
-//	@Summary		Resume a streamed Pipeline Answer
-//	@Description	Streams a Pipeline Answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, token, citation, done or error. started carries {"answer_id"}, token {"text"} (the raw model delta), citation {"marker","chunk_id","document_id"} once per cited source in first-appearance order, and done {"answer","finish_reason","debug"?} or error {"message"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.
+//	@Summary		Resume a streamed answer
+//	@Description	Streams a streamed answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, then pipeline token or agent tool_call and tool_result events, citation, done or error. started carries {"answer_id"}; token {"text"} (the raw model delta in pipeline mode, the final answer as one event in agent mode); tool_call {"step","call_id","tool","arguments"} when an agent tool call starts; tool_result {"step","call_id","tool","sources","error"?} when it ends, with sources as [{"marker","chunk_id","document_id"}] and never any Chunk text; citation {"marker","chunk_id","document_id"} once per cited source in first-appearance order; and done {"answer","finish_reason","debug"?} or error {"message"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.
 //	@Tags			answering
 //	@Produce		text/event-stream
 //	@Security		bearerAuth
