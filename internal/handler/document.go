@@ -198,6 +198,59 @@ func (h *DocumentHandler) ReplaceDocumentFile(w http.ResponseWriter, r *http.Req
 	writeData(r.Context(), w, http.StatusOK, doc)
 }
 
+// ReplaceAccessList answers PUT /documents/{id}/access_list with the whole
+// Access List, replacing the Document's previous Principals and Groups. Only
+// the owner may change it; the owner always stays on the list. Names resolve
+// through the upload's ResolveNames path, so an unknown name is the same 400.
+// The change takes effect on the very next request.
+//
+//	@Summary		Replace a Document's Access List
+//	@Description	Replaces the whole Access List with the named Principals and Groups. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.
+//	@Tags			documents
+//	@Accept			json
+//	@Produce		json
+//	@Security		bearerAuth
+//	@Param			id		path	string				true	"Document ID"	format(uuid)
+//	@Param			request	body	types.AccessList	true	"The whole Access List; both lists are required and may be empty"
+//	@Success		200		{object}	handler.DataResponse{data=types.Document}
+//	@Failure		400		{object}	handler.ErrorResponse	"Invalid Document ID, malformed body, missing principals or groups list, or unknown Principal or Group"
+//	@Failure		401		{object}	router.ErrorResponse	"Missing or invalid API key"
+//	@Failure		403		{object}	handler.ErrorResponse	"The caller can read the Document but is not its owner"
+//	@Failure		404		{object}	handler.ErrorResponse	"No readable Document with that ID"
+//	@Failure		413		{object}	handler.ErrorResponse	"Request body larger than 64 KiB"
+//	@Failure		500		{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
+//	@Router			/documents/{id}/access_list [put]
+func (h *DocumentHandler) ReplaceAccessList(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, r, errors.NewBadRequestError("Invalid Document ID"))
+		return
+	}
+	// Check access and ownership before reading a body the caller may not be
+	// allowed to send, so a non-owner gets 403 rather than 400 or 413.
+	if err := h.service.EnsureCanChangeAccessList(r.Context(), id); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, jsonBodyLimit)
+	req, appErr := decodeJSONRequest[types.AccessList](r)
+	if appErr != nil {
+		writeError(w, r, appErr)
+		return
+	}
+	if req.Principals == nil || req.Groups == nil {
+		writeError(w, r, errors.NewBadRequestError("Invalid access list").
+			WithDetails("principals and groups are required lists"))
+		return
+	}
+	doc, err := h.service.ReplaceAccessList(r.Context(), id, *req)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeData(r.Context(), w, http.StatusOK, doc)
+}
+
 // parseSingleFileUpload caps the request body, parses its multipart form and
 // returns its one "file" part. A malformed or oversized request is answered
 // here and reported as false. The caller removes the form's temporary files

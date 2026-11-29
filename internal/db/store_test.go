@@ -34,7 +34,7 @@ func exists(ctx context.Context, t *testing.T, s db.Store, name string) bool {
 func TestExecTxCommitsWhenFnSucceeds(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	err := s.ExecTx(ctx, func(ctx context.Context) error {
-		_, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+		_, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 		return err
 	})
 	if err != nil {
@@ -49,7 +49,7 @@ func TestExecTxRollsBackWhenFnFails(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	boom := errors.New("boom")
 	err := s.ExecTx(ctx, func(ctx context.Context) error {
-		if _, err := s.Querier(ctx).CreatePrincipal(ctx, "alice"); err != nil {
+		if _, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"}); err != nil {
 			return err
 		}
 		if !exists(ctx, t, s, "alice") {
@@ -74,7 +74,7 @@ func TestExecTxRollsBackAndRepanicsWhenFnPanics(t *testing.T) {
 			}
 		}()
 		_ = s.ExecTx(ctx, func(ctx context.Context) error {
-			if _, err := s.Querier(ctx).CreatePrincipal(ctx, "alice"); err != nil {
+			if _, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"}); err != nil {
 				t.Fatal(err)
 			}
 			panic("boom")
@@ -90,7 +90,7 @@ func TestANestedExecTxJoinsTheOuterTransaction(t *testing.T) {
 	boom := errors.New("outer fails after inner succeeded")
 	err := s.ExecTx(ctx, func(ctx context.Context) error {
 		if err := s.ExecTx(ctx, func(ctx context.Context) error {
-			_, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+			_, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 			return err
 		}); err != nil {
 			return err
@@ -108,7 +108,7 @@ func TestANestedExecTxJoinsTheOuterTransaction(t *testing.T) {
 func TestOutsideExecTxTheQuerierDoesNotSeeUncommittedRows(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	_ = s.ExecTx(ctx, func(txCtx context.Context) error {
-		if _, err := s.Querier(txCtx).CreatePrincipal(txCtx, "alice"); err != nil {
+		if _, err := s.Querier(txCtx).CreatePrincipal(txCtx, sqlc.CreatePrincipalParams{Name: "alice"}); err != nil {
 			t.Fatal(err)
 		}
 		if exists(ctx, t, s, "alice") {
@@ -120,10 +120,10 @@ func TestOutsideExecTxTheQuerierDoesNotSeeUncommittedRows(t *testing.T) {
 
 func TestIsUniqueViolation(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
-	if _, err := s.Querier(ctx).CreatePrincipal(ctx, "alice"); err != nil {
+	if _, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	_, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if !db.IsUniqueViolation(err) {
 		t.Errorf("IsUniqueViolation(%v) = false for a duplicate name", err)
 	}
@@ -150,7 +150,7 @@ func TestTwoStoresKeepTheirTransactionsApart(t *testing.T) {
 	pool := dbtest.Migrated(t)
 	a, b, ctx := db.NewStore(pool), db.NewStore(pool), context.Background()
 	_ = a.ExecTx(ctx, func(txCtx context.Context) error {
-		if _, err := a.Querier(txCtx).CreatePrincipal(txCtx, "alice"); err != nil {
+		if _, err := a.Querier(txCtx).CreatePrincipal(txCtx, sqlc.CreatePrincipalParams{Name: "alice"}); err != nil {
 			t.Fatal(err)
 		}
 		// b was not asked to run in a's transaction, so it uses the pool.

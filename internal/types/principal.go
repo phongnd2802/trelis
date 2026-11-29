@@ -9,9 +9,12 @@ import (
 
 // Principal is the identity a request is made as.
 type Principal struct {
-	ID     uuid.UUID `json:"id"`
-	Name   string    `json:"name"`
-	Groups []Group   `json:"groups"`
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+	// Operator is true when this Principal may add and remove Group members
+	// through the HTTP API. Only the admin CLI sets it.
+	Operator bool    `json:"operator"`
+	Groups   []Group `json:"groups"`
 }
 
 // Group is a named set of Principals that access can be granted to at once.

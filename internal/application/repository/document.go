@@ -137,6 +137,19 @@ func (r *documentRepository) GetDocumentByID(ctx context.Context, id uuid.UUID) 
 	return fromRow(row), nil
 }
 
+// LockDocument locks the Document row until ctx's transaction ends; a missing
+// row is ErrDocumentNotFound.
+func (r *documentRepository) LockDocument(ctx context.Context, id uuid.UUID) error {
+	_, err := r.store.Querier(ctx).LockDocument(ctx, id)
+	if errors.Is(err, db.ErrNotFound) {
+		return ErrDocumentNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock document %s: %w", id, err)
+	}
+	return nil
+}
+
 // GetDocumentUploadID returns the Document's current upload ID without
 // locking. An activity calls it after its event insert already holds the row
 // lock.
@@ -283,6 +296,30 @@ func (r *documentRepository) ListDocumentUploads(ctx context.Context, ids []uuid
 		}
 	}
 	return uploads, nil
+}
+
+// ReplaceAccessList deletes every grant of doc and inserts grants. It starts
+// no transaction: the caller runs it in one, so a failed insert leaves the
+// previous Access List in place. Inserting a repeated id is a no-op.
+func (r *documentRepository) ReplaceAccessList(ctx context.Context, documentID uuid.UUID, grants types.AccessGrants) error {
+	q := r.store.Querier(ctx)
+	if err := q.DeleteDocumentPrincipalGrants(ctx, documentID); err != nil {
+		return fmt.Errorf("clear principals of document %s: %w", documentID, err)
+	}
+	if err := q.DeleteDocumentGroupGrants(ctx, documentID); err != nil {
+		return fmt.Errorf("clear groups of document %s: %w", documentID, err)
+	}
+	for _, p := range grants.PrincipalIDs {
+		if err := q.GrantDocumentToPrincipal(ctx, sqlc.GrantDocumentToPrincipalParams{DocumentID: documentID, PrincipalID: p}); err != nil {
+			return fmt.Errorf("grant document to principal %s: %w", p, err)
+		}
+	}
+	for _, g := range grants.GroupIDs {
+		if err := q.GrantDocumentToGroup(ctx, sqlc.GrantDocumentToGroupParams{DocumentID: documentID, GroupID: g}); err != nil {
+			return fmt.Errorf("grant document to group %s: %w", g, err)
+		}
+	}
+	return nil
 }
 
 // GetAccessList returns the names on a Document's Access List, sorted.

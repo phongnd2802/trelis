@@ -655,6 +655,101 @@
                 }
             }
         },
+        "/documents/{id}/access_list": {
+            "put": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Replaces the whole Access List with the named Principals and Groups. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "documents"
+                ],
+                "summary": "Replace a Document's Access List",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Document ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "The whole Access List; both lists are required and may be empty",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/types.AccessList"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/types.Document"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid Document ID, malformed body, missing principals or groups list, or unknown Principal or Group",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "The caller can read the Document but is not its owner",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No readable Document with that ID",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body larger than 64 KiB",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/documents/{id}/events": {
             "get": {
                 "security": [
@@ -876,6 +971,141 @@
                 }
             }
         },
+        "/groups/{name}/members": {
+            "post": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Adds the named Principal to the named Group. Only an operator may change Group membership: any other caller gets 403 before the body is read or either name is looked up. For an operator, an unknown Group or Principal is a 404 naming which one. Adding an existing member again is a no-op, and the route answers 204.",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "groups"
+                ],
+                "summary": "Add a Group member",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Group name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "The Principal to add",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handler.GroupMemberRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Malformed body or missing principal",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "The caller is not an operator",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No Group or Principal with that name; the message names which",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body larger than 64 KiB",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/groups/{name}/members/{principal}": {
+            "delete": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Removes the named Principal from the named Group. Only an operator may change Group membership: any other caller gets 403 before either name is looked up. For an operator, an unknown Group or Principal is a 404 naming which one. Removing an absent member is a no-op, and the route answers 204.",
+                "tags": [
+                    "groups"
+                ],
+                "summary": "Remove a Group member",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Group name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Principal name",
+                        "name": "principal",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "The caller is not an operator",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No Group or Principal with that name; the message names which",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/healthz": {
             "get": {
                 "description": "Answers 200 while the process is serving requests, whatever its dependencies are.",
@@ -903,7 +1133,7 @@
                         "bearerAuth": []
                     }
                 ],
-                "description": "Returns the Principal the API key belongs to, with its Groups, as the bare Principal rather than the response envelope.",
+                "description": "Returns the Principal the API key belongs to, with its Groups and its operator flag, as the bare Principal rather than the response envelope.",
                 "produces": [
                     "application/json"
                 ],
@@ -1144,6 +1374,14 @@
                 },
                 "success": {
                     "type": "boolean"
+                }
+            }
+        },
+        "handler.GroupMemberRequest": {
+            "type": "object",
+            "properties": {
+                "principal": {
+                    "type": "string"
                 }
             }
         },
@@ -1523,6 +1761,10 @@
                 },
                 "name": {
                     "type": "string"
+                },
+                "operator": {
+                    "description": "Operator is true when this Principal may add and remove Group members\nthrough the HTTP API. Only the admin CLI sets it.",
+                    "type": "boolean"
                 }
             }
         },

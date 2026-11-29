@@ -16,10 +16,16 @@ import (
 // adminUsage is printed for `trelis admin` with bad arguments.
 const adminUsage = `usage: trelis [-config file] admin <command>
 
-  principal create <name>            create a Principal, print its ID
+  principal create [--operator] <name>
+                                     create a Principal, print its ID; --operator
+                                     lets it manage Group membership through the API
+  principal set-operator <name> --on|--off
+                                     make a Principal an operator, or not one
   group create <name>                create a Group, print its ID
   group add-member <group> <principal>
                                      add a Principal to a Group
+  group remove-member <group> <principal>
+                                     remove a Principal from a Group
   key create <principal>             issue an API key, print "<id>\t<key>"; the
                                      key is stored hashed and cannot be shown again
   key list <principal>               print "<id>\t<created>\t<active|revoked <time>>"
@@ -29,9 +35,36 @@ const adminUsage = `usage: trelis [-config file] admin <command>
 // errUsage marks a bad admin command line.
 var errUsage = errors.New(adminUsage)
 
+// adminCall is one parsed admin command line: the two-word command, its
+// positional arguments and the flags that change how it runs.
+type adminCall struct {
+	command  string
+	args     []string
+	operator bool
+}
+
+// parseAdminCall splits args into the command, its arguments and the
+// --operator flag principal create accepts, so runCommand and operatorErr
+// read the same parse.
+func parseAdminCall(args []string) (adminCall, error) {
+	if len(args) < 2 {
+		return adminCall{}, errUsage
+	}
+	call := adminCall{command: args[0] + " " + args[1], args: args[2:]}
+	if call.command == "principal create" && len(call.args) > 0 && call.args[0] == "--operator" {
+		call.operator = true
+		call.args = call.args[1:]
+	}
+	return call, nil
+}
+
 // admin runs one operator command through s and writes its result to out.
 func admin(ctx context.Context, s interfaces.PrincipalService, args []string, out io.Writer) error {
-	return operatorErr(runCommand(ctx, s, args, out), args)
+	call, err := parseAdminCall(args)
+	if err != nil {
+		return err
+	}
+	return operatorErr(runCommand(ctx, s, call, out), call)
 }
 
 // operatorError is a domain error worded as operators have always seen it,
@@ -46,14 +79,15 @@ func (e *operatorError) Error() string { return e.msg }
 func (e *operatorError) Unwrap() error { return e.err }
 
 // operatorErr rewords the repository's not-found and already-exists errors
-// for the names on the command line; other errors pass through.
-func operatorErr(err error, args []string) error {
-	if err == nil || len(args) < 3 {
+// for the names on the parsed command line; other errors pass through.
+func operatorErr(err error, call adminCall) error {
+	if err == nil || len(call.args) == 0 {
 		return err
 	}
-	name := args[2]
-	if args[0] == "group" && args[1] == "add-member" && errors.Is(err, repository.ErrPrincipalNotFound) && len(args) > 3 {
-		name = args[3]
+	name := call.args[0]
+	if (call.command == "group add-member" || call.command == "group remove-member") &&
+		errors.Is(err, repository.ErrPrincipalNotFound) && len(call.args) > 1 {
+		name = call.args[1]
 	}
 	for _, m := range []struct {
 		sentinel   error
@@ -76,11 +110,8 @@ func operatorErr(err error, args []string) error {
 	return err
 }
 
-func runCommand(ctx context.Context, s interfaces.PrincipalService, args []string, out io.Writer) error {
-	cmd, rest := "", args
-	if len(args) >= 2 {
-		cmd, rest = args[0]+" "+args[1], args[2:]
-	}
+func runCommand(ctx context.Context, s interfaces.PrincipalService, call adminCall, out io.Writer) error {
+	cmd, rest := call.command, call.args
 	need := func(n int) error {
 		if len(rest) != n {
 			return errUsage
@@ -93,12 +124,24 @@ func runCommand(ctx context.Context, s interfaces.PrincipalService, args []strin
 		if err := need(1); err != nil {
 			return err
 		}
-		p, err := s.CreatePrincipal(ctx, rest[0])
+		p, err := s.CreatePrincipal(ctx, rest[0], call.operator)
 		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintln(out, p.ID)
 		return err
+	case "principal set-operator":
+		if err := need(2); err != nil {
+			return err
+		}
+		switch rest[1] {
+		case "--on":
+			return s.SetOperator(ctx, rest[0], true)
+		case "--off":
+			return s.SetOperator(ctx, rest[0], false)
+		default:
+			return errUsage
+		}
 	case "group create":
 		if err := need(1); err != nil {
 			return err
@@ -114,6 +157,11 @@ func runCommand(ctx context.Context, s interfaces.PrincipalService, args []strin
 			return err
 		}
 		return s.AddMember(ctx, rest[0], rest[1])
+	case "group remove-member":
+		if err := need(2); err != nil {
+			return err
+		}
+		return s.RemoveMember(ctx, rest[0], rest[1])
 	case "key create":
 		if err := need(1); err != nil {
 			return err

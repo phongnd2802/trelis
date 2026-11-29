@@ -19,9 +19,10 @@ import (
 // so orchestrators can probe them, as are /swagger/* (the UI and its spec)
 // when swagger is true. Everything else, unknown paths and methods included,
 // needs an API key that authn accepts, so a caller without one cannot map
-// the routes. principals serves /me, docs /documents, retrieval /retrieve,
-// answers /answer and /answers, conversations /conversations, chunks
-// /chunks; any may be nil only where its routes are never called.
+// the routes. principals serves /me and Group membership, docs /documents,
+// retrieval /retrieve, answers /answer and /answers, conversations
+// /conversations, chunks /chunks; any may be nil only where its routes are
+// never called.
 //
 //	@title						Trelis API
 //	@version					0.1.0
@@ -66,6 +67,9 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Delete("/documents/{id}", docs.DeleteDocument)
 		r.Get("/documents/{id}/file", docs.DownloadDocumentFile)
 		r.Put("/documents/{id}/file", docs.ReplaceDocumentFile)
+		r.Put("/documents/{id}/access_list", docs.ReplaceAccessList)
+		r.Post("/groups/{name}/members", principals.AddGroupMember)
+		r.Delete("/groups/{name}/members/{principal}", principals.RemoveGroupMember)
 		r.Post("/retrieve", retrieval.Retrieve)
 		r.Post("/answer", answers.Answer)
 		r.Get("/answers/{answer_id}/events", answers.StreamAnswerEvents)

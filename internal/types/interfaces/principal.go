@@ -21,18 +21,41 @@ type AuthService interface {
 // no Principal or has been revoked.
 var ErrUnauthenticated = errors.New("unauthenticated")
 
-// PrincipalService is the operator's use cases on Principals, Groups and API
-// keys, run by the admin CLI, and the caller's view of themselves for
-// GET /me. Unknown and duplicate names are the PrincipalRepository's and
-// APIKeyRepository's errors, wrapped.
+// PrincipalService is the use cases on Principals, Groups and API keys: the
+// admin CLI's, the caller's view of themselves for GET /me, and the
+// operator's Group membership changes through the HTTP API. Unknown and
+// duplicate names are the PrincipalRepository's and APIKeyRepository's
+// errors, wrapped.
 type PrincipalService interface {
-	// CreatePrincipal adds a Principal with a unique name.
-	CreatePrincipal(ctx context.Context, name string) (types.Principal, error)
+	// CreatePrincipal adds a Principal with a unique name. operator makes it
+	// one that may manage Group membership through the HTTP API.
+	CreatePrincipal(ctx context.Context, name string, operator bool) (types.Principal, error)
+	// SetOperator makes the named Principal an operator, or no longer one. An
+	// unknown name is ErrPrincipalNotFound, wrapped with the name.
+	SetOperator(ctx context.Context, principal string, operator bool) error
+	// EnsureOperator returns a forbidden error unless the caller is an
+	// operator. A handler calls it before reading a body it would have to
+	// reject.
+	EnsureOperator(ctx context.Context) error
 	// CreateGroup adds a Group with a unique name.
 	CreateGroup(ctx context.Context, name string) (types.Group, error)
-	// AddMember puts the named Principal in the named Group. Adding an
-	// existing member again is a no-op.
+	// AddMember puts the named Principal in the named Group for the admin CLI.
+	// Adding an existing member again is a no-op.
 	AddMember(ctx context.Context, group, principal string) error
+	// RemoveMember takes the named Principal out of the named Group for the
+	// admin CLI. Removing an absent member is a no-op.
+	RemoveMember(ctx context.Context, group, principal string) error
+	// AddGroupMember puts the named Principal in the named Group for the
+	// operator acting through the HTTP API. A caller that is not an operator
+	// gets a forbidden error before either name is looked up; an operator gets
+	// a not-found error naming the unknown Group or Principal. Adding an
+	// existing member again is a no-op.
+	AddGroupMember(ctx context.Context, group, principal string) error
+	// RemoveGroupMember takes the named Principal out of the named Group for
+	// the operator acting through the HTTP API, with the same operator check
+	// and not-found errors as AddGroupMember. Removing an absent member is a
+	// no-op.
+	RemoveGroupMember(ctx context.Context, group, principal string) error
 	// CreateAPIKey issues a new key for the named Principal and returns its
 	// description and the key. Only its hash is stored, so this is the only
 	// time the key can be read.
@@ -55,9 +78,12 @@ type PrincipalRepository interface {
 	// name is ErrPrincipalNotFound or ErrGroupNotFound, wrapped with the
 	// name. It is the one place Access List names are resolved.
 	ResolveNames(ctx context.Context, list types.AccessList) (types.AccessGrants, error)
-	// CreatePrincipal inserts a Principal, with no Groups. A taken name is
-	// ErrPrincipalExists.
-	CreatePrincipal(ctx context.Context, name string) (types.Principal, error)
+	// CreatePrincipal inserts a Principal, with no Groups, and with the
+	// operator flag set as asked. A taken name is ErrPrincipalExists.
+	CreatePrincipal(ctx context.Context, name string, operator bool) (types.Principal, error)
+	// SetOperator sets the Principal's operator flag, or returns
+	// ErrPrincipalNotFound when no Principal has that ID.
+	SetOperator(ctx context.Context, principalID uuid.UUID, operator bool) error
 	// CreateGroup inserts a Group. A taken name is ErrGroupExists.
 	CreateGroup(ctx context.Context, name string) (types.Group, error)
 	// GetPrincipalByName returns the Principal, without their Groups, or
@@ -67,6 +93,9 @@ type PrincipalRepository interface {
 	GetGroupByName(ctx context.Context, name string) (types.Group, error)
 	// AddMember puts the Principal in the Group; doing it twice is a no-op.
 	AddMember(ctx context.Context, groupID, principalID uuid.UUID) error
+	// RemoveMember takes the Principal out of the Group; an absent membership
+	// is a no-op.
+	RemoveMember(ctx context.Context, groupID, principalID uuid.UUID) error
 	// ListGroups returns the Groups a Principal belongs to, by name, as an
 	// empty, non-nil list when there are none.
 	ListGroups(ctx context.Context, principalID uuid.UUID) ([]types.Group, error)

@@ -66,13 +66,13 @@ func get(t *testing.T, h http.Handler, path, authorization string) *httptest.Res
 	return rec
 }
 
-func TestMeReturnsTheCallingPrincipalAndGroups(t *testing.T) {
+func TestMeReturnsTheCallingPrincipalGroupsAndOperatorFlag(t *testing.T) {
 	h := newRouter(keyring{"trelis_alice": alice})
 	rec := get(t, h, "/me", "Bearer trelis_alice")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /me = %d %s, want 200", rec.Code, rec.Body)
 	}
-	want := `{"id":"0190d2a8-0000-7000-8000-000000000001","name":"alice","groups":[` +
+	want := `{"id":"0190d2a8-0000-7000-8000-000000000001","name":"alice","operator":false,"groups":[` +
 		`{"id":"0190d2a8-0000-7000-8000-0000000000a1","name":"legal"},` +
 		`{"id":"0190d2a8-0000-7000-8000-0000000000a2","name":"tax"}]}` + "\n"
 	if rec.Body.String() != want {

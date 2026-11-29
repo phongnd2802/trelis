@@ -87,6 +87,26 @@ func (q *Queries) DeleteDocument(ctx context.Context, id uuid.UUID) (uuid.UUID, 
 	return upload_id, err
 }
 
+const deleteDocumentGroupGrants = `-- name: DeleteDocumentGroupGrants :exec
+DELETE FROM document_groups WHERE document_id = $1
+`
+
+func (q *Queries) DeleteDocumentGroupGrants(ctx context.Context, documentID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteDocumentGroupGrants, documentID)
+	return err
+}
+
+const deleteDocumentPrincipalGrants = `-- name: DeleteDocumentPrincipalGrants :exec
+DELETE FROM document_principals WHERE document_id = $1
+`
+
+// Replacing an Access List clears both grant tables first and inserts the new
+// grants; the caller names the owner too, so it stays on the list.
+func (q *Queries) DeleteDocumentPrincipalGrants(ctx context.Context, documentID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteDocumentPrincipalGrants, documentID)
+	return err
+}
+
 const getDocumentByID = `-- name: GetDocumentByID :one
 SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq FROM documents WHERE id = $1
 `
@@ -424,6 +444,20 @@ func (q *Queries) ListReadableDocuments(ctx context.Context, arg ListReadableDoc
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockDocument = `-- name: LockDocument :one
+SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE
+`
+
+// Locking the Document row serializes an Access List replacement with a
+// concurrent re-upload or delete, and with another replacement: the row is
+// still there or the caller answers not-found, and two grant replacements
+// cannot interleave.
+func (q *Queries) LockDocument(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockDocument, id)
+	err := row.Scan(&id)
+	return id, err
 }
 
 const lockDocumentUploadID = `-- name: LockDocumentUploadID :one

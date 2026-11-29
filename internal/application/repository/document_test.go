@@ -12,6 +12,7 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	"github.com/phongnd2802/trelis/internal/db/sqlc"
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -169,6 +170,19 @@ func TestReplaceDocumentUploadAppliesOnlyWhileThePreviousUploadIsCurrent(t *test
 	}
 }
 
+func TestLockDocumentReportsAMissingDocument(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	docs := NewDocumentRepository(s)
+	doc := document(t, s, ids["alice"])
+	if err := docs.LockDocument(ctx, doc.ID); err != nil {
+		t.Errorf("LockDocument(%s) = %v, want nil", doc.ID, err)
+	}
+	if err := docs.LockDocument(ctx, uuid.New()); !errors.Is(err, ErrDocumentNotFound) {
+		t.Errorf("LockDocument(unknown) = %v, want ErrDocumentNotFound", err)
+	}
+}
+
 func TestGetAndLockDocumentUploadID(t *testing.T) {
 	s, ids := seeded(t)
 	ctx := context.Background()
@@ -191,15 +205,48 @@ func TestGetAndLockDocumentUploadID(t *testing.T) {
 	}
 }
 
+func TestReplaceAccessListReplacesEveryGrant(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	doc := documentGranted(t, s, ids["alice"], types.AccessGrants{
+		PrincipalIDs: []uuid.UUID{ids["bob"]},
+		GroupIDs:     []uuid.UUID{ids["legal"]},
+	})
+	docs := NewDocumentRepository(s)
+
+	err := docs.ReplaceAccessList(ctx, doc.ID, types.AccessGrants{
+		PrincipalIDs: []uuid.UUID{ids["alice"], ids["bob"], ids["bob"]},
+		GroupIDs:     []uuid.UUID{ids["tax"]},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceAccessList: %v", err)
+	}
+	got, err := docs.GetAccessList(ctx, doc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &types.AccessList{Principals: []string{"alice", "bob"}, Groups: []string{"tax"}}
+	if !slices.Equal(got.Principals, want.Principals) || !slices.Equal(got.Groups, want.Groups) {
+		t.Errorf("access list = %+v, want %+v", got, want)
+	}
+
+	if err := docs.ReplaceAccessList(ctx, doc.ID, types.AccessGrants{}); err != nil {
+		t.Fatalf("ReplaceAccessList(empty): %v", err)
+	}
+	if got, err = docs.GetAccessList(ctx, doc.ID); err != nil || len(got.Principals)+len(got.Groups) != 0 {
+		t.Errorf("access list after an empty replacement = %+v, %v; want no grants", got, err)
+	}
+}
+
 func TestDeleteDocumentRemovesItsChunksParentChunksAndAccessList(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	s := db.NewStore(pool)
-	owner, err := s.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := s.Querier(ctx).CreatePrincipal(ctx, "bob")
+	reader, err := s.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "bob"})
 	if err != nil {
 		t.Fatal(err)
 	}

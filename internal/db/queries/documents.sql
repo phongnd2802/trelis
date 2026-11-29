@@ -61,6 +61,21 @@ ON CONFLICT DO NOTHING;
 INSERT INTO document_groups (document_id, group_id) VALUES ($1, $2)
 ON CONFLICT DO NOTHING;
 
+-- Locking the Document row serializes an Access List replacement with a
+-- concurrent re-upload or delete, and with another replacement: the row is
+-- still there or the caller answers not-found, and two grant replacements
+-- cannot interleave.
+-- name: LockDocument :one
+SELECT id FROM documents WHERE id = $1 FOR NO KEY UPDATE;
+
+-- Replacing an Access List clears both grant tables first and inserts the new
+-- grants; the caller names the owner too, so it stays on the list.
+-- name: DeleteDocumentPrincipalGrants :exec
+DELETE FROM document_principals WHERE document_id = $1;
+
+-- name: DeleteDocumentGroupGrants :exec
+DELETE FROM document_groups WHERE document_id = $1;
+
 -- A page of the Documents a Principal can read, newest first.
 -- name: ListReadableDocuments :many
 SELECT * FROM documents

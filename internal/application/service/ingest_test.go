@@ -357,7 +357,7 @@ func TestParseAndChunkStoresParentChunksOnlyWhenTheModeIsOn(t *testing.T) {
 func TestCompleteRefusesWhileAChunkHasNoEmbedding(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(dbtest.Migrated(t))
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func isDeadlock(err error) bool {
 func TestAFailedChunkWriteLeavesNoParseFinishedEvent(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(dbtest.Migrated(t))
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +539,7 @@ func TestParseAndChunkMapsAMissingEventDocumentToNotFound(t *testing.T) {
 func TestEmbedBatchWritesOneFinishedEventPerStoredBatch(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(dbtest.Migrated(t))
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,7 +596,7 @@ func TestEmbedBatchAndDocumentDeleteDoNotDeadlock(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.Migrated(t)
 	store := db.NewStore(pool)
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestEmbedBatchAndDocumentDeleteDoNotDeadlock(t *testing.T) {
 func TestMarkFailedWritesTheFailedEventWithItsSafeReason(t *testing.T) {
 	ctx := context.Background()
 	store := db.NewStore(dbtest.Migrated(t))
-	owner, err := store.Querier(ctx).CreatePrincipal(ctx, "alice")
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}

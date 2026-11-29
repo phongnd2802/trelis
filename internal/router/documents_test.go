@@ -164,7 +164,7 @@ func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, princi
 	c := &server{t: t, principals: principalSvc, keys: map[string]string{}, ctx: context.Background(),
 		store: store, pool: pool}
 	for _, name := range principals {
-		if _, err := c.principals.CreatePrincipal(c.ctx, name); err != nil {
+		if _, err := c.principals.CreatePrincipal(c.ctx, name, false); err != nil {
 			t.Fatal(err)
 		}
 		_, key, err := c.principals.CreateAPIKey(c.ctx, name)

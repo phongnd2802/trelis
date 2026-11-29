@@ -67,18 +67,25 @@ func (q *Queries) CreateGroup(ctx context.Context, name string) (CreateGroupRow,
 }
 
 const createPrincipal = `-- name: CreatePrincipal :one
-INSERT INTO principals (name) VALUES ($1) RETURNING id, name
+INSERT INTO principals (name, is_operator) VALUES ($1, $2)
+RETURNING id, name, is_operator
 `
 
-type CreatePrincipalRow struct {
-	ID   uuid.UUID
-	Name string
+type CreatePrincipalParams struct {
+	Name       string
+	IsOperator bool
 }
 
-func (q *Queries) CreatePrincipal(ctx context.Context, name string) (CreatePrincipalRow, error) {
-	row := q.db.QueryRow(ctx, createPrincipal, name)
+type CreatePrincipalRow struct {
+	ID         uuid.UUID
+	Name       string
+	IsOperator bool
+}
+
+func (q *Queries) CreatePrincipal(ctx context.Context, arg CreatePrincipalParams) (CreatePrincipalRow, error) {
+	row := q.db.QueryRow(ctx, createPrincipal, arg.Name, arg.IsOperator)
 	var i CreatePrincipalRow
-	err := row.Scan(&i.ID, &i.Name)
+	err := row.Scan(&i.ID, &i.Name, &i.IsOperator)
 	return i, err
 }
 
@@ -99,37 +106,39 @@ func (q *Queries) GetGroupByName(ctx context.Context, name string) (GetGroupByNa
 }
 
 const getPrincipalByKeyHash = `-- name: GetPrincipalByKeyHash :one
-SELECT p.id, p.name
+SELECT p.id, p.name, p.is_operator
 FROM api_keys k
 JOIN principals p ON p.id = k.principal_id
 WHERE k.key_hash = $1 AND k.revoked_at IS NULL
 `
 
 type GetPrincipalByKeyHashRow struct {
-	ID   uuid.UUID
-	Name string
+	ID         uuid.UUID
+	Name       string
+	IsOperator bool
 }
 
 func (q *Queries) GetPrincipalByKeyHash(ctx context.Context, keyHash []byte) (GetPrincipalByKeyHashRow, error) {
 	row := q.db.QueryRow(ctx, getPrincipalByKeyHash, keyHash)
 	var i GetPrincipalByKeyHashRow
-	err := row.Scan(&i.ID, &i.Name)
+	err := row.Scan(&i.ID, &i.Name, &i.IsOperator)
 	return i, err
 }
 
 const getPrincipalByName = `-- name: GetPrincipalByName :one
-SELECT id, name FROM principals WHERE name = $1
+SELECT id, name, is_operator FROM principals WHERE name = $1
 `
 
 type GetPrincipalByNameRow struct {
-	ID   uuid.UUID
-	Name string
+	ID         uuid.UUID
+	Name       string
+	IsOperator bool
 }
 
 func (q *Queries) GetPrincipalByName(ctx context.Context, name string) (GetPrincipalByNameRow, error) {
 	row := q.db.QueryRow(ctx, getPrincipalByName, name)
 	var i GetPrincipalByNameRow
-	err := row.Scan(&i.ID, &i.Name)
+	err := row.Scan(&i.ID, &i.Name, &i.IsOperator)
 	return i, err
 }
 
@@ -199,6 +208,20 @@ func (q *Queries) ListPrincipalGroups(ctx context.Context, principalID uuid.UUID
 	return items, nil
 }
 
+const removeGroupMember = `-- name: RemoveGroupMember :exec
+DELETE FROM group_members WHERE group_id = $1 AND principal_id = $2
+`
+
+type RemoveGroupMemberParams struct {
+	GroupID     uuid.UUID
+	PrincipalID uuid.UUID
+}
+
+func (q *Queries) RemoveGroupMember(ctx context.Context, arg RemoveGroupMemberParams) error {
+	_, err := q.db.Exec(ctx, removeGroupMember, arg.GroupID, arg.PrincipalID)
+	return err
+}
+
 const revokeAPIKey = `-- name: RevokeAPIKey :execrows
 UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
 `
@@ -206,6 +229,23 @@ UPDATE api_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
 // Revoking twice keeps the first revocation time.
 func (q *Queries) RevokeAPIKey(ctx context.Context, id uuid.UUID) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeAPIKey, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPrincipalOperator = `-- name: SetPrincipalOperator :execrows
+UPDATE principals SET is_operator = $1 WHERE id = $2
+`
+
+type SetPrincipalOperatorParams struct {
+	IsOperator bool
+	ID         uuid.UUID
+}
+
+func (q *Queries) SetPrincipalOperator(ctx context.Context, arg SetPrincipalOperatorParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPrincipalOperator, arg.IsOperator, arg.ID)
 	if err != nil {
 		return 0, err
 	}

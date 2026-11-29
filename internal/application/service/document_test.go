@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/chunker"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
+	"github.com/phongnd2802/trelis/internal/db/sqlc"
 	werrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
@@ -74,7 +77,7 @@ func documentServiceFor(store db.Store, files interfaces.FileService, starter *f
 // as it.
 func principalContext(t *testing.T, store db.Store, principalName string) (context.Context, types.Principal) {
 	t.Helper()
-	p, err := store.Querier(context.Background()).CreatePrincipal(context.Background(), principalName)
+	p, err := store.Querier(context.Background()).CreatePrincipal(context.Background(), sqlc.CreatePrincipalParams{Name: principalName})
 	if err != nil {
 		t.Fatalf("create principal %s: %v", principalName, err)
 	}
@@ -325,6 +328,214 @@ func TestReplaceDocumentFileAnswers412WhenTheUploadChanged(t *testing.T) {
 	}
 	if len(starter.terminates) != 0 || len(starter.starts) != 0 {
 		t.Errorf("workflow calls = %v, %v; want none for the losing upload", starter.terminates, starter.starts)
+	}
+}
+
+// documentWithGrants stores one Document of owner with grants, so the
+// ReplaceAccessList tests start from a list they can change.
+func documentWithGrants(t *testing.T, store db.Store, owner types.Principal, grants types.AccessGrants) *types.Document {
+	t.Helper()
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		OwnerID:   owner.ID,
+		Title:     "luat.txt",
+		FileName:  "luat.txt",
+		FileType:  "txt",
+		FileSize:  11,
+		FileHash:  uuid.NewString(),
+		UploadID:  uploadID,
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	if err := store.ExecTx(context.Background(), func(ctx context.Context) error {
+		return repository.NewDocumentRepository(store).CreateDocument(ctx, doc, grants)
+	}); err != nil {
+		t.Fatalf("create the Document: %v", err)
+	}
+	return doc
+}
+
+func TestOwnerReplacesTheAccessListAndStaysOnIt(t *testing.T) {
+	ctx := context.Background()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	_, reader := principalContext(t, store, "bob")
+	tax, err := store.Querier(ctx).CreateGroup(ctx, "tax")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legal, err := store.Querier(ctx).CreateGroup(ctx, "legal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{
+		PrincipalIDs: []uuid.UUID{reader.ID},
+		GroupIDs:     []uuid.UUID{tax.ID},
+	})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	// The list names bob twice and never names the owner; the upload's
+	// ResolveNames path deduplicates, and the owner stays on the list.
+	got, err := svc.ReplaceAccessList(ownerCtx, doc.ID, types.AccessList{
+		Principals: []string{"bob", "bob"}, Groups: []string{"legal"},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceAccessList: %v", err)
+	}
+	want := []string{"alice", "bob"}
+	if got.AccessList == nil || !slices.Equal(got.AccessList.Principals, want) ||
+		!slices.Equal(got.AccessList.Groups, []string{"legal"}) {
+		t.Errorf("returned Access List = %+v, want principals %v and group legal", got.AccessList, want)
+	}
+	stored, err := repository.NewDocumentRepository(store).GetAccessList(ctx, doc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Principals, want) || !slices.Equal(stored.Groups, []string{legal.Name}) {
+		t.Errorf("stored Access List = %+v, want principals %v and group legal", stored, want)
+	}
+
+	// Empty lists are legal and leave only the owner on it.
+	if got, err = svc.ReplaceAccessList(ownerCtx, doc.ID, types.AccessList{}); err != nil {
+		t.Fatalf("ReplaceAccessList(empty): %v", err)
+	}
+	if got.AccessList == nil || !slices.Equal(got.AccessList.Principals, []string{"alice"}) ||
+		len(got.AccessList.Groups) != 0 {
+		t.Errorf("Access List after empty lists = %+v, want only alice", got.AccessList)
+	}
+}
+
+func TestReplacingTheAccessListIsOwnerOnly(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	readerCtx, reader := principalContext(t, store, "bob")
+	outsiderCtx, _ := principalContext(t, store, "carol")
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{PrincipalIDs: []uuid.UUID{reader.ID}})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	_, err := svc.ReplaceAccessList(readerCtx, doc.ID, types.AccessList{})
+	appErr, ok := werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrForbidden || appErr.HTTPCode != 403 {
+		t.Errorf("reader ReplaceAccessList = %v, want 403", err)
+	}
+	_, err = svc.ReplaceAccessList(outsiderCtx, doc.ID, types.AccessList{})
+	appErr, ok = werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrNotFound || appErr.HTTPCode != 404 {
+		t.Errorf("outsider ReplaceAccessList = %v, want 404", err)
+	}
+	_, err = svc.ReplaceAccessList(ownerCtx, uuid.New(), types.AccessList{})
+	appErr, ok = werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrNotFound || appErr.HTTPCode != 404 {
+		t.Errorf("missing Document ReplaceAccessList = %v, want 404", err)
+	}
+}
+
+func TestReplacingTheAccessListLogsIDsAndCountsWithoutNames(t *testing.T) {
+	ctx, logs := observedContext()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerRow, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := types.Principal{ID: ownerRow.ID, Name: ownerRow.Name}
+	reader, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Querier(ctx).CreateGroup(ctx, "legal"); err != nil {
+		t.Fatal(err)
+	}
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{PrincipalIDs: []uuid.UUID{reader.ID}})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	if _, err := svc.ReplaceAccessList(types.WithPrincipal(ctx, owner), doc.ID, types.AccessList{
+		Principals: []string{"bob"}, Groups: []string{"legal"},
+	}); err != nil {
+		t.Fatalf("ReplaceAccessList: %v", err)
+	}
+	entries := logs.FilterMessage("document access list replaced").All()
+	if len(entries) != 1 {
+		t.Fatalf("logger saw %d access list lines, want 1", len(entries))
+	}
+	entry := entries[0]
+	fields := entry.ContextMap()
+	want := map[string]any{
+		"document":   doc.ID.String(),
+		"principal":  owner.ID.String(),
+		"principals": int64(2),
+		"groups":     int64(1),
+	}
+	for k, v := range want {
+		if fields[k] != v {
+			t.Errorf("%s = %v, want %v", k, fields[k], v)
+		}
+	}
+	if record := fmt.Sprintf("%s %v", entry.Message, fields); strings.Contains(record, "alice") ||
+		strings.Contains(record, "bob") || strings.Contains(record, "legal") {
+		t.Errorf("the log record names a Principal or Group: %s", record)
+	}
+}
+
+// deletingBeforeLock deletes the Document outside the replacement
+// transaction, between the service's read and its row lock.
+type deletingBeforeLock struct {
+	interfaces.DocumentRepository
+	documentID uuid.UUID
+}
+
+func (d *deletingBeforeLock) LockDocument(ctx context.Context, id uuid.UUID) error {
+	if _, err := d.DeleteDocument(context.Background(), d.documentID); err != nil {
+		return err
+	}
+	return d.DocumentRepository.LockDocument(ctx, id)
+}
+
+func TestReplacingTheAccessListAnswers404WhenTheDocumentIsDeletedFirst(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+	svc.repo = &deletingBeforeLock{
+		DocumentRepository: repository.NewDocumentRepository(store),
+		documentID:         doc.ID,
+	}
+
+	_, err := svc.ReplaceAccessList(ownerCtx, doc.ID, types.AccessList{})
+	appErr, ok := werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrNotFound || appErr.HTTPCode != 404 {
+		t.Errorf("ReplaceAccessList after the delete = %v, want 404", err)
+	}
+}
+
+func TestReplacingTheAccessListRejectsUnknownNamesAndKeepsTheOldList(t *testing.T) {
+	ctx := context.Background()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerCtx, owner := principalContext(t, store, "alice")
+	_, reader := principalContext(t, store, "bob")
+	doc := documentWithGrants(t, store, owner, types.AccessGrants{PrincipalIDs: []uuid.UUID{reader.ID}})
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	for _, tc := range []struct {
+		list types.AccessList
+		name string
+	}{
+		{types.AccessList{Principals: []string{"ghost"}}, "ghost"},
+		{types.AccessList{Groups: []string{"nobody"}}, "nobody"},
+	} {
+		_, err := svc.ReplaceAccessList(ownerCtx, doc.ID, tc.list)
+		appErr, ok := werrors.IsAppError(err)
+		if !ok || appErr.Code != werrors.ErrBadRequest || appErr.HTTPCode != 400 {
+			t.Errorf("ReplaceAccessList(%+v) = %v, want 400", tc.list, err)
+		} else if !strings.Contains(appErr.Message, tc.name) {
+			t.Errorf("400 message = %q, want it to name %q", appErr.Message, tc.name)
+		}
+		stored, getErr := repository.NewDocumentRepository(store).GetAccessList(ctx, doc.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if !slices.Equal(stored.Principals, []string{"alice", "bob"}) || len(stored.Groups) != 0 {
+			t.Errorf("Access List after the rejected change = %+v, want alice and bob kept", stored)
+		}
 	}
 }
 
