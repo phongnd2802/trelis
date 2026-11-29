@@ -1,13 +1,16 @@
 # Full stack: `docker compose up --build` (or `make stack-up`), with trelis
-# built from the Dockerfile. For day-to-day work, run only the dependencies
-# (compose.dev.yaml, `make dev-up`) and Trelis on the host (`make dev`).
+# and web built from their Dockerfiles. For day-to-day work, run only the
+# dependencies (compose.dev.yaml, `make dev-up`) and Trelis on the host
+# (`make dev`), with the Vite app on another terminal (`make web-dev`).
 #
 #   trelis       http://localhost:8080   (/healthz liveness, /readyz dependencies)
+#   web          http://localhost:3000   (Ask screen; nginx proxies /api to trelis)
 #   + everything in compose.dev.yaml (Postgres, Neo4j, Temporal and its UI, silo)
 #
 # Credentials are development defaults; override them through a .env file
 # next to this one (see .env.example).
 #
+# Open the Ask screen at http://localhost:3000 and paste an API key.
 # Every trelis route except the probes needs an API key. Create one with:
 #   docker compose run --rm trelis admin principal create alice
 #   docker compose run --rm trelis admin key create alice   # prints <id> <key>
@@ -48,6 +51,18 @@ services:
     volumes:
       - trelis-logs:/var/log/trelis
     restart: on-failure
+
+  web:
+    image: trelis-web:dev
+    build: ./web
+    depends_on:
+      trelis: { condition: service_started }
+    ports: ["127.0.0.1:3000:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   trelis-logs:

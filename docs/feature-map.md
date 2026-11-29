@@ -98,6 +98,12 @@ A provider status 401, 402, 403 or 429 — its credentials, credit, permission o
 | Swagger UI and generated spec | done | `internal/apidocs/` (generated), swag annotations on handlers | `/swagger/index.html`, `/swagger/doc.json`; `server.swagger`; `make swagger` | `internal/router/swagger_test.go` | #117 |
 | Request ID, access log, panic recoverer | done | `internal/router/logging.go` | `X-Request-Id` response header | `internal/router/logging_test.go` | ADR-0008, #119 |
 
+## Frontend
+
+| Feature | Status | Where | Entry points | Tests | Decisions / issues |
+|---|---|---|---|---|---|
+| Ask screen: ask questions and stream one Pipeline Answer per question, turn each cited `[n]` into a source button that opens its Chunk and Document, and run in compose behind nginx | done | `web/`, `web/src/api/client.ts`, `web/src/api/sse.ts`, `web/src/answer.ts`, `web/src/components/AskScreen.tsx`, `web/src/components/ChunkPanel.tsx`, `web/src/components/KeyScreen.tsx`, `web/Dockerfile`, `web/nginx.conf` | `make web-dev`, http://localhost:3000 | `web/src/api/sse.test.ts`, `web/src/answer.test.ts`, `web/src/components/AskScreen.test.tsx`, `web/src/components/KeyScreen.test.tsx`, `web/src/App.test.tsx` | #83; Figures #106 |
+
 ## Eval harness
 
 The harness is an external Python program (ADR-0001) that calls the public
@@ -140,4 +146,4 @@ One line per roadmap milestone (#1); the issues hold the detail.
 - **Agent Answer, tools, MCP server**: the Agent Answer loop with `chunk_search` and `document_read` is [done](#answering) (#66); the graph and wiki tools, the MCP server and External Tools are Week 5–6 (#6), #67, #69–#73.
 - **Wiki** (Summary, Entity and Index Pages), **MCP client** with Tool Approval: Week 6 (#7), #62–#65, #71–#73.
 - **Eval harness** (external Python, Golden Set, Ablation Matrix): the skeleton is in [Eval harness](#eval-harness) (#38), Retrieval Ablation Runs are done (#39), the record/replay proxy is done (#41), the Ablation Matrix report with its Slices, Failure Attribution, Tokens and Cost per Correct Answer sections is done (#40, #50, #51) and the Grader registry with answer correctness, faithfulness, citation precision and answer Ablation Runs is done (#48, #49), Ablation Runs under an `agent:` config with their matrix row are done (#68) and judge Calibration is done (#52), the Leakage rate and the versioned adversarial access set are done (#55), with #53, #81, #82 and #88 remaining.
-- **Frontend, demo**: Week 8 (#9), #83, #84, #86, #87, #89.
+- **Frontend, demo**: the Ask screen with streamed Pipeline Answers and clickable citations is [done](#frontend) (#83); the remaining demo work is Week 8 (#9), #84, #86, #87, #89, and Figures are #106.
