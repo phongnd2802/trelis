@@ -100,6 +100,21 @@ chunking:
   # at least twice chunk_size.
   parent_chunk_size: 2048
 
+# Figures. An image taken out of a Document when it is parsed becomes a
+# Figure, stored in the bucket and reachable through the API only by a
+# Principal who can read that Document (ADR-0006). With enabled off, ingest
+# takes no images out of a Document at all.
+figures:
+  enabled: true
+  # Skip an image under this many pixels on either side, when its bytes can
+  # be decoded, and one smaller than this many bytes. Fixed pixel sizes and
+  # byte counts are what keep logos, bullets and spacer images out.
+  min_side_px: 64
+  min_bytes: 2048
+  # Keep at most this many Figures per Document, in document order; later
+  # images are skipped. It must be at least 1 while figures are enabled.
+  max_per_document: 200
+
 # Conversations. A follow-up question carries the Conversation's earlier turns
 # into retrieval so a query rewrite can resolve what it refers to. A long
 # conversation keeps working: history_budget bounds the turns carried verbatim

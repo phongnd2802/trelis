@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/phongnd2802/trelis/internal/application/repository"
 	"github.com/phongnd2802/trelis/internal/application/service/file"
@@ -67,6 +69,7 @@ func documentServiceFor(store db.Store, files interfaces.FileService, starter *f
 		principals: repository.NewPrincipalRepository(store),
 		events:     repository.NewIngestEventRepository(store),
 		chunks:     repository.NewChunkRepository(store),
+		figures:    repository.NewFigureRepository(store),
 		fileSvc:    files,
 		ingest:     starter,
 		cleanup:    starter,
@@ -147,7 +150,7 @@ func TestReplaceDocumentFileReplacesTheRowChunksAndUpload(t *testing.T) {
 
 	files := filetest.NewMemory()
 	oldKey := file.SourceKey(doc.ID, doc.UploadID)
-	files.PutObject(oldKey, []byte("old version"), time.Now())
+	files.SeedObject(oldKey, []byte("old version"), time.Now())
 	starter := &fakeIngestControl{}
 	svc := documentServiceFor(store, files, starter)
 
@@ -237,7 +240,7 @@ func TestReplaceDocumentFileRemovesTheNewObjectAndKeepsTheRowOnFailure(t *testin
 
 	files := filetest.NewMemory()
 	oldKey := file.SourceKey(doc.ID, doc.UploadID)
-	files.PutObject(oldKey, []byte("old version"), time.Now())
+	files.SeedObject(oldKey, []byte("old version"), time.Now())
 	starter := &fakeIngestControl{}
 	svc := documentServiceFor(store, files, starter)
 	svc.chunks = &failingChunkDelete{err: errors.New("delete chunks failed")}
@@ -291,7 +294,7 @@ func TestReplaceDocumentFileAnswers412WhenTheUploadChanged(t *testing.T) {
 
 	files := filetest.NewMemory()
 	oldKey := file.SourceKey(doc.ID, doc.UploadID)
-	files.PutObject(oldKey, []byte("old version"), time.Now())
+	files.SeedObject(oldKey, []byte("old version"), time.Now())
 	racingUpload := uuid.New()
 	wrapped := &savingThenRacing{FileService: files}
 	wrapped.onSave = func() {
@@ -832,11 +835,11 @@ func TestDeleteSupersededUploadsRemovesEarlierUploadsButKeepsNewerOnes(t *testin
 	staleKey := file.SourceKey(doc.ID, staleUpload)
 	newerKey := file.SourceKey(doc.ID, newerUpload)
 	now := time.Now()
-	files.PutObject(staleKey, []byte("stale"), now.Add(-2*time.Hour))
-	files.PutObject(currentKey, []byte("current"), now.Add(-time.Hour))
+	files.SeedObject(staleKey, []byte("stale"), now.Add(-2*time.Hour))
+	files.SeedObject(currentKey, []byte("current"), now.Add(-time.Hour))
 	// A later re-upload may have written its object before its row commits;
 	// it is newer than the current upload and must survive.
-	files.PutObject(newerKey, []byte("newer"), now)
+	files.SeedObject(newerKey, []byte("newer"), now)
 	svc := NewIngestService(store, repository.NewDocumentRepository(store),
 		repository.NewChunkRepository(store), repository.NewIngestEventRepository(store),
 		files, nil, nil, chunker.DefaultConfig())
@@ -851,7 +854,7 @@ func TestDeleteSupersededUploadsRemovesEarlierUploadsButKeepsNewerOnes(t *testin
 	}
 
 	// A stale run must not delete the current upload's objects.
-	files.PutObject(staleKey, []byte("stale again"), now)
+	files.SeedObject(staleKey, []byte("stale again"), now)
 	err := svc.DeleteSupersededUploads(ctx, doc.ID, staleUpload)
 	var superseded *types.SupersededUploadError
 	if !errors.As(err, &superseded) {
@@ -875,7 +878,7 @@ func TestDeleteSupersededUploadsLeavesEverythingWhenTheCurrentUploadHasNoObjects
 	staleUpload := uuid.New()
 	files := filetest.NewMemory()
 	staleKey := file.SourceKey(doc.ID, staleUpload)
-	files.PutObject(staleKey, []byte("stale"), time.Now().Add(-2*time.Hour))
+	files.SeedObject(staleKey, []byte("stale"), time.Now().Add(-2*time.Hour))
 	svc := NewIngestService(store, repository.NewDocumentRepository(store),
 		repository.NewChunkRepository(store), repository.NewIngestEventRepository(store),
 		files, nil, nil, chunker.DefaultConfig())
@@ -890,4 +893,173 @@ func TestDeleteSupersededUploadsLeavesEverythingWhenTheCurrentUploadHasNoObjects
 	if warns := logs.FilterMessage("ingest: current upload has no objects; leaving replaced uploads"); warns.Len() != 1 {
 		t.Errorf("warnings = %v, want one about the missing current upload objects", logs.All())
 	}
+}
+
+// seedFigure stores one Figure of doc with its bytes, so a test can read it
+// back through the service.
+func seedFigure(t *testing.T, store db.Store, files interfaces.FileService,
+	doc *types.Document, content []byte, mediaType, ext string,
+) *types.Figure {
+	t.Helper()
+	ctx := context.Background()
+	width, height := 70, 70
+	figure := &types.Figure{
+		ID:         uuid.NewSHA1(doc.UploadID, []byte("1")),
+		DocumentID: doc.ID,
+		UploadID:   doc.UploadID,
+		Seq:        1,
+		MediaType:  mediaType,
+		ObjectKey:  file.FigureKey(doc.ID, doc.UploadID, 1, ext),
+		Alt:        "chart",
+		Section:    "Results",
+		SizeBytes:  int64(len(content)),
+		Width:      &width,
+		Height:     &height,
+	}
+	if err := store.ExecTx(ctx, func(ctx context.Context) error {
+		return repository.NewFigureRepository(store).ReplaceFigures(ctx, doc.ID, doc.UploadID, []*types.Figure{figure})
+	}); err != nil {
+		t.Fatalf("ReplaceFigures: %v", err)
+	}
+	if err := files.PutObject(ctx, figure.ObjectKey, content, mediaType); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	return figure
+}
+
+// assertFigureNotFound checks err is the one not-found error a Figure read
+// answers: the same whether the Document is unreadable, the Figure is missing
+// or its object is gone.
+func assertFigureNotFound(t *testing.T, err error) {
+	t.Helper()
+	appErr, ok := werrors.IsAppError(err)
+	if !ok {
+		t.Fatalf("error = %v, want an *errors.AppError", err)
+	}
+	if appErr.Code != werrors.ErrNotFound || appErr.Message != "Figure not found" {
+		t.Errorf("error = %d %q, want the not-found code with %q", appErr.Code, appErr.Message, "Figure not found")
+	}
+}
+
+func TestGetFigureServesAReadableDocumentsCurrentFigure(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	figure := seedFigure(t, store, files, doc, []byte("png bytes"), "image/png", "png")
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	got, body, err := svc.GetFigure(ctx, doc.ID, figure.ID)
+	if err != nil {
+		t.Fatalf("GetFigure: %v", err)
+	}
+	if got.ID != figure.ID || got.DocumentID != doc.ID || got.Seq != 1 ||
+		got.MediaType != "image/png" || got.Alt != "chart" || got.Section != "Results" {
+		t.Errorf("Figure = %+v, want the stored row", got)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "png bytes" {
+		t.Errorf("body = %q, want the stored object", data)
+	}
+}
+
+func TestGetFigureAnswersTheSameNotFoundForEveryMiss(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	aliceCtx, owner := principalContext(t, store, "alice")
+	bobCtx, _ := principalContext(t, store, "bob")
+	doc := ingestDocument(t, store, owner.ID)
+	other := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	figure := seedFigure(t, store, files, doc, []byte("png bytes"), "image/png", "png")
+	otherFigure := seedFigure(t, store, files, other, []byte("other bytes"), "image/png", "png")
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	cases := map[string]struct {
+		ctx      context.Context
+		document uuid.UUID
+		figure   uuid.UUID
+	}{
+		"a Principal off the Access List": {ctx: bobCtx, document: doc.ID, figure: figure.ID},
+		"an unknown Figure":               {ctx: aliceCtx, document: doc.ID, figure: uuid.New()},
+		"another Document's Figure":       {ctx: aliceCtx, document: doc.ID, figure: otherFigure.ID},
+		"an unknown Document":             {ctx: aliceCtx, document: uuid.New(), figure: figure.ID},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := svc.GetFigure(tc.ctx, tc.document, tc.figure)
+			assertFigureNotFound(t, err)
+		})
+	}
+}
+
+func TestGetFigureAnswersNotFoundWhenItsObjectIsGone(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	figure := seedFigure(t, store, files, doc, []byte("png bytes"), "image/png", "png")
+	if err := files.DeleteFile(ctx, figure.ObjectKey); err != nil {
+		t.Fatal(err)
+	}
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, _, err := svc.GetFigure(ctx, doc.ID, figure.ID)
+	assertFigureNotFound(t, err)
+}
+
+func TestGetFigureLogsItsIDsWithoutTheAltSectionOrBytes(t *testing.T) {
+	ctx, logs := observedContext()
+	store := db.NewStore(dbtest.Migrated(t))
+	_, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	figure := seedFigure(t, store, files, doc, []byte("png bytes"), "image/png", "png")
+	if err := files.DeleteFile(ctx, figure.ObjectKey); err != nil {
+		t.Fatal(err)
+	}
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, _, err := svc.GetFigure(types.WithPrincipal(ctx, owner), doc.ID, figure.ID)
+	assertFigureNotFound(t, err)
+
+	entries := logs.FilterMessage("figure missing from object storage").All()
+	if len(entries) != 1 {
+		t.Fatalf("logger saw %d missing-object lines, want 1: %v", len(entries), logs.All())
+	}
+	entry := entries[0]
+	if entry.Level != zapcore.ErrorLevel {
+		t.Errorf("level = %v, want error", entry.Level)
+	}
+	fields := entry.ContextMap()
+	if fields["document"] != doc.ID.String() {
+		t.Errorf("document = %v, want %s", fields["document"], doc.ID)
+	}
+	if fields["figure"] != figure.ID.String() {
+		t.Errorf("figure = %v, want %s", fields["figure"], figure.ID)
+	}
+	record := fmt.Sprintf("%s %v", entry.Message, fields)
+	for _, leaked := range []string{"chart", "Results", "png bytes"} {
+		if strings.Contains(record, leaked) {
+			t.Errorf("the log record carries %q: %s", leaked, record)
+		}
+	}
+}
+
+func TestGetFigureAnswersNotFoundForASupersededUpload(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	stale := seedFigure(t, store, files, doc, []byte("old bytes"), "image/png", "png")
+	moveDocumentToUpload(t, store, doc, uuid.New())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, _, err := svc.GetFigure(ctx, doc.ID, stale.ID)
+	assertFigureNotFound(t, err)
 }

@@ -319,12 +319,19 @@ func run(configPath string, args []string) (err error) {
 	}
 	starter := ingest.NewStarter(temporal, cfg.Temporal.TaskQueue)
 	chunkRepo := repository.NewChunkRepository(dbStore)
+	figureRepo := repository.NewFigureRepository(dbStore)
 	// One Starter serves both roles: the ingest start and the delete cleanup.
 	documentService := service.NewDocumentService(dbStore, docRepo, principalRepo, eventRepo,
-		chunkRepo, files, starter, starter)
+		chunkRepo, figureRepo, files, starter, starter)
 	ingestActivities := ingest.NewActivities(service.NewIngestService(dbStore, docRepo,
-		chunkRepo, eventRepo, files, parser.NewFormatRouter(false), embedder,
-		cfg.Chunking.SplitterConfig()), documentService)
+		chunkRepo, eventRepo, files, parser.NewFormatRouter(cfg.Figures.Enabled), embedder,
+		cfg.Chunking.SplitterConfig(),
+		service.WithFigures(figureRepo, service.FigureSettings{
+			Enabled:        cfg.Figures.Enabled,
+			MinSidePx:      cfg.Figures.MinSidePx,
+			MinBytes:       cfg.Figures.MinBytes,
+			MaxPerDocument: cfg.Figures.MaxPerDocument,
+		})), documentService)
 	stopIngestWorker := startWorker(ctx, "ingest", cfg.Temporal.TaskQueue, func() worker.Worker {
 		return ingest.NewWorker(temporal, cfg.Temporal.TaskQueue, cfg.Temporal.ModelTaskQueue,
 			cfg.Models.Embedding.BatchSize, ingestActivities)

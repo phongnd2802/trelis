@@ -30,6 +30,10 @@ type FileService interface {
 	SaveFile(ctx context.Context, file *multipart.FileHeader, documentID, uploadID uuid.UUID) (string, error)
 	// GetFile opens the object at key. A missing object is ErrFileNotFound.
 	GetFile(ctx context.Context, key string) (io.ReadCloser, error)
+	// PutObject stores data at key, replacing any object already there. The
+	// contentType is what the store records; a Figure is served from its
+	// stored media type, never from the object's.
+	PutObject(ctx context.Context, key string, data []byte, contentType string) error
 	// DeleteFile deletes the object at key; deleting a missing one is not an
 	// error.
 	DeleteFile(ctx context.Context, key string) error

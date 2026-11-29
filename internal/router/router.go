@@ -67,6 +67,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Delete("/documents/{id}", docs.DeleteDocument)
 		r.Get("/documents/{id}/file", docs.DownloadDocumentFile)
 		r.Put("/documents/{id}/file", docs.ReplaceDocumentFile)
+		r.Get("/documents/{id}/figures/{figure_id}", docs.GetDocumentFigure)
 		r.Put("/documents/{id}/access_list", docs.ReplaceAccessList)
 		r.Post("/groups/{name}/members", principals.AddGroupMember)
 		r.Delete("/groups/{name}/members/{principal}", principals.RemoveGroupMember)

@@ -748,6 +748,90 @@ func TestAParentChunkSizeIsIgnoredWhenParentChildIsOff(t *testing.T) {
 	}
 }
 
+func TestFiguresDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Figures{Enabled: true, MinSidePx: 64, MinBytes: 2048, MaxPerDocument: 200}
+	if cfg.Figures != want {
+		t.Errorf("Figures = %+v, want %+v", cfg.Figures, want)
+	}
+}
+
+func TestFiguresIsReadFromEnv(t *testing.T) {
+	for key, value := range map[string]string{
+		"TRELIS_FIGURES_ENABLED":          "false",
+		"TRELIS_FIGURES_MIN_SIDE_PX":      "32",
+		"TRELIS_FIGURES_MIN_BYTES":        "1024",
+		"TRELIS_FIGURES_MAX_PER_DOCUMENT": "10",
+	} {
+		t.Setenv(key, value)
+	}
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Figures{Enabled: false, MinSidePx: 32, MinBytes: 1024, MaxPerDocument: 10}
+	if cfg.Figures != want {
+		t.Errorf("Figures = %+v, want the env values %+v", cfg.Figures, want)
+	}
+}
+
+func TestFiguresIsReadFromYAML(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML+`
+figures:
+  enabled: false
+  min_side_px: 16
+  min_bytes: 512
+  max_per_document: 5
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Figures{Enabled: false, MinSidePx: 16, MinBytes: 512, MaxPerDocument: 5}
+	if cfg.Figures != want {
+		t.Errorf("Figures = %+v, want %+v", cfg.Figures, want)
+	}
+}
+
+func TestLoadRejectsInvalidFigures(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantMsg string
+	}{
+		{"negative min side", map[string]string{"TRELIS_FIGURES_MIN_SIDE_PX": "-1"}, "figures.min_side_px"},
+		{"negative min bytes", map[string]string{"TRELIS_FIGURES_MIN_BYTES": "-1"}, "figures.min_bytes"},
+		{"negative max", map[string]string{"TRELIS_FIGURES_MAX_PER_DOCUMENT": "-1"}, "figures.max_per_document"},
+		{"zero max while enabled", map[string]string{"TRELIS_FIGURES_MAX_PER_DOCUMENT": "0"}, "figures.max_per_document"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := Load(writeConfig(t, validYAML))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error %q does not mention %q", err, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestAZeroFigureLimitIsAcceptedWhileFiguresAreOff(t *testing.T) {
+	t.Setenv("TRELIS_FIGURES_ENABLED", "false")
+	t.Setenv("TRELIS_FIGURES_MAX_PER_DOCUMENT", "0")
+
+	if _, err := Load(writeConfig(t, validYAML)); err != nil {
+		t.Errorf("Load = %v, want figures.max_per_document 0 accepted while figures are off", err)
+	}
+}
+
 func TestReconcilerIntervalDefaultsToOneMinute(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML))
 	if err != nil {

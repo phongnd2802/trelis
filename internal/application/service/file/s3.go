@@ -10,6 +10,7 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -197,6 +198,25 @@ func (s *S3FileService) SaveFile(ctx context.Context,
 		return "", fmt.Errorf("s3: put source file %s: %w", key, err)
 	}
 	return key, nil
+}
+
+// PutObject stores data at key, overwriting an object an earlier attempt
+// wrote there. It is how ingest writes a Figure, whose key and ID are the
+// same on every retry of the parse.
+func (s *S3FileService) PutObject(ctx context.Context, key string, data []byte, contentType string) error {
+	ctx, cancel := transferContext(ctx)
+	defer cancel()
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(s.bucketName),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(data),
+		ContentLength: aws.Int64(int64(len(data))),
+		ContentType:   aws.String(contentType),
+	})
+	if err != nil {
+		return fmt.Errorf("s3: put object %s: %w", key, err)
+	}
+	return nil
 }
 
 // GetFile opens the object at key.

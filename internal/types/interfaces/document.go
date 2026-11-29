@@ -53,6 +53,11 @@ type DocumentService interface {
 	// read, with the same not-found error as GetDocumentByID. The caller
 	// closes the reader.
 	GetDocumentFile(ctx context.Context, id uuid.UUID) (*types.Document, io.ReadCloser, error)
+	// GetFigure opens one Figure of a Document the caller can read. Every
+	// miss answers one not-found error: a Document they cannot read, a Figure
+	// of another Document or of a superseded upload, an unknown Figure ID,
+	// and a row whose object is gone. The caller closes the reader.
+	GetFigure(ctx context.Context, documentID, figureID uuid.UUID) (*types.Figure, io.ReadCloser, error)
 	// DeleteDocument removes a Document the caller owns and everything derived
 	// from it. Only the owner may delete it: a caller who can read it but is
 	// not its owner gets a forbidden error, and one who cannot read it gets

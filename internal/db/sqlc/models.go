@@ -92,6 +92,23 @@ type DocumentPrincipal struct {
 	PrincipalID uuid.UUID
 }
 
+type Figure struct {
+	ID         uuid.UUID
+	DocumentID uuid.UUID
+	UploadID   uuid.UUID
+	// Position of the Figure in its Document, from 1
+	Seq       int32
+	MediaType string
+	// Key of the Figure bytes in the object store
+	ObjectKey string
+	Alt       string
+	Section   string
+	SizeBytes int64
+	Width     pgtype.Int4
+	Height    pgtype.Int4
+	CreatedAt time.Time
+}
+
 type Group struct {
 	ID        uuid.UUID
 	Name      string
