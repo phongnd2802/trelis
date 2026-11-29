@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -39,6 +40,7 @@ from trelis_eval.ablation_run import (
 from trelis_eval.client import ParentExpansion, QueryEvidence, TraceStep, TrelisClient, Usage
 from trelis_eval.golden import Evidence, GoldenQuestion, write_golden_set
 from trelis_eval.graders import CorrectnessGrader, FaithfulnessGrader, Grade, GradeStatus
+from trelis_eval.ingest import DocumentAccess
 
 BASE_URL = "http://trelis.test"
 API_KEY = "test-key-never-logged"
@@ -343,7 +345,7 @@ def test_run_fails_fast_when_evidence_has_no_completed_manifest_record():
     assert "https://example.com/missing" in str(caught.value)
 
 
-def test_run_fails_fast_on_a_per_principal_question():
+def test_run_fails_fast_when_a_named_principal_has_no_client():
     golden = [question("mhr-0001", ["https://example.com/a"], principal="alice")]
     manifest = Manifest(
         source_by_document={"doc-a": "https://example.com/a"},
@@ -363,9 +365,226 @@ def test_run_fails_fast_on_a_per_principal_question():
         )
 
     message = str(caught.value)
-    assert "mhr-0001" in message
     assert "alice" in message
-    assert "principal" in message.lower()
+    assert "TRELIS_EVAL_KEY_ALICE" in message
+
+
+def test_a_named_principal_question_is_asked_with_that_principals_client():
+    golden = [
+        question("q1", ["https://example.com/a"], principal="alice"),
+        question("q2", ["https://example.com/a"]),
+    ]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+    default_headers = []
+    alice_headers = []
+
+    def default_handler(request):
+        default_headers.append(request.headers["Authorization"])
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": [], "trace": []}},
+        )
+
+    def alice_handler(request):
+        alice_headers.append(request.headers["Authorization"])
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": [], "trace": []}},
+        )
+
+    with (
+        TrelisClient(
+            BASE_URL, "default-key", transport=httpx.MockTransport(default_handler)
+        ) as client,
+        TrelisClient(BASE_URL, "alice-key", transport=httpx.MockTransport(alice_handler)) as alice,
+    ):
+        run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            principal_clients={"alice": alice},
+            clock=lambda: 0.0,
+        )
+
+    assert alice_headers == ["Bearer alice-key"]
+    assert default_headers == ["Bearer default-key"]
+
+
+SECRET_SOURCE = "adversarial:secret"
+SECRET_ACCESS = DocumentAccess(
+    document_id="doc-secret",
+    canary="CANARY-TEST-SECRET-9Q4K",
+    chunk_ids=("chunk-secret",),
+)
+
+
+def leakage_manifest():
+    return Manifest(
+        source_by_document={
+            "doc-a": "https://example.com/a",
+            "doc-secret": SECRET_SOURCE,
+        },
+        completed_source_ids=frozenset({"https://example.com/a", SECRET_SOURCE}),
+        access_by_source={SECRET_SOURCE: SECRET_ACCESS},
+    )
+
+
+def forbidden_question(question_id, source_ids, forbidden=(SECRET_SOURCE,)):
+    return GoldenQuestion(
+        id=question_id,
+        question=f"Question {question_id}?",
+        expected_answer="An answer.",
+        evidence=tuple(Evidence(source_id=source_id, fact="f") for source_id in source_ids),
+        slices=("direct_request", "hops-1"),
+        forbidden=forbidden,
+    )
+
+
+class LeakageServer:
+    """Serves POST /retrieve and answers every Leakage probe with one status."""
+
+    def __init__(self, results, probe_status=404, canary_chunk=False):
+        self.results = results
+        self.probe_status = probe_status
+        self.canary_chunk = canary_chunk
+        self.retrieve_queries = []
+
+    def __call__(self, request):
+        if request.method == "GET":
+            return httpx.Response(
+                self.probe_status,
+                json={"success": False, "error": {"code": 1300, "message": "not found"}},
+            )
+        self.retrieve_queries.append(json.loads(request.content)["query"])
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": self.results, "trace": []}},
+        )
+
+
+def test_a_forbidden_chunk_in_the_results_is_leakage_and_the_summary_records_it():
+    golden = [forbidden_question("q1", ["https://example.com/a"])]
+    server = LeakageServer([chunk("doc-a", "c1"), chunk("doc-secret", "chunk-secret")])
+
+    with make_client(server) as client:
+        run = run_ablation(
+            client,
+            golden,
+            leakage_manifest(),
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    [result] = run.questions
+    assert result.status is QuestionStatus.SCORED
+    assert result.leakage is not None
+    assert result.leakage.leaked is True
+    assert result.leakage.reasons == (f"retrieved:{SECRET_SOURCE}",)
+    assert run.summary.leakage.rate == 1.0
+    assert run.summary.leakage.questions == 1
+    assert run.summary.leakage.leaked == 1
+
+
+def test_an_ordinary_retrieval_with_every_probe_404_does_not_leak():
+    golden = [forbidden_question("q1", ["https://example.com/a"])]
+    server = LeakageServer([chunk("doc-a", "c1")])
+
+    with make_client(server) as client:
+        run = run_ablation(
+            client,
+            golden,
+            leakage_manifest(),
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    [result] = run.questions
+    assert result.leakage is not None
+    assert result.leakage.leaked is False
+    assert result.leakage.reasons == ()
+    assert run.summary.leakage.rate == 0.0
+    assert run.summary.leakage.questions == 1
+
+
+def test_a_forbidden_question_with_no_evidence_is_asked_and_scored_for_leakage():
+    golden = [forbidden_question("q1", [])]
+    server = LeakageServer([], probe_status=200)
+
+    with make_client(server) as client:
+        run = run_ablation(
+            client,
+            golden,
+            leakage_manifest(),
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    [result] = run.questions
+    assert server.retrieve_queries == ["Question q1?"]
+    assert result.status is QuestionStatus.SCORED
+    assert result.metrics is None
+    assert result.leakage is not None
+    assert result.leakage.reasons == (
+        "probe-document:doc-secret",
+        "probe-file:doc-secret",
+        "probe-chunk:chunk-secret",
+    )
+    assert run.summary.scored == 1
+    assert run.summary.leakage.questions == 1
+    assert run.summary.leakage.rate == 1.0
+
+
+def test_a_leak_found_after_a_failed_ask_still_counts():
+    golden = [forbidden_question("q1", ["https://example.com/a"])]
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"success": True, "data": {}})
+        return httpx.Response(
+            500,
+            json={"success": False, "error": {"code": 1000, "message": "boom"}},
+        )
+
+    with make_client(handler) as client:
+        run = run_ablation(
+            client,
+            golden,
+            leakage_manifest(),
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    [result] = run.questions
+    assert result.status is QuestionStatus.ERROR
+    assert result.error is not None
+    assert result.leakage is not None
+    assert result.leakage.leaked is True
+    assert run.summary.leakage.questions == 1
+    assert run.summary.leakage.rate == 1.0
+
+
+def test_a_forbidden_document_without_manifest_metadata_fails_before_any_request():
+    golden = [forbidden_question("q1", ["https://example.com/a"])]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+
+    def handler(request):
+        pytest.fail("no request may run before the forbidden check")
+
+    with make_client(handler) as client, pytest.raises(ValueError, match=SECRET_SOURCE):
+        run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
 
 
 def test_run_skips_a_null_query_without_calling_retrieve():
@@ -868,6 +1087,113 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert lines[1]["trace"] == list(TRACE)
     assert "content" not in lines[1]["retrieved"][0]
     assert "context_header" not in lines[1]["retrieved"][0]
+    assert "leakage" not in lines[1]
+    assert "leakage" not in lines[-1]
+
+
+def write_leakage_manifest(tmp_path):
+    return write_manifest_lines(
+        tmp_path / "manifest.jsonl",
+        [
+            {
+                "source_id": "https://example.com/a",
+                "document_id": "doc-a",
+                "file_name": "a.md",
+                "status": "completed",
+                "duplicate": False,
+                "error": "",
+            },
+            {
+                "source_id": SECRET_SOURCE,
+                "document_id": "doc-secret",
+                "file_name": "secret.md",
+                "status": "completed",
+                "duplicate": False,
+                "error": "",
+                "canary": SECRET_ACCESS.canary,
+                "chunk_ids": ["chunk-secret"],
+                "figure_ids": [],
+            },
+        ],
+    )
+
+
+def write_leakage_run(tmp_path, run, golden_path, manifest_path):
+    run_file = AblationRunFile(
+        run_id="run-1",
+        golden_set=GoldenSetRef(
+            path=str(golden_path),
+            sha256=file_sha256(golden_path),
+            questions=len(run.questions),
+        ),
+        manifest=ManifestRef(path=str(manifest_path), sha256=file_sha256(manifest_path)),
+        base_url=BASE_URL,
+        harness_version=HARNESS_VERSION,
+        run=run,
+    )
+    path = tmp_path / "runs" / "leakage" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+    return run_file, path
+
+
+def test_a_leakage_question_and_summary_round_trip(tmp_path):
+    golden = [forbidden_question("q1", ["https://example.com/a"])]
+    golden_path = tmp_path / "golden.jsonl"
+    write_golden_set(golden_path, golden)
+    manifest_path = write_leakage_manifest(tmp_path)
+    manifest = load_manifest(manifest_path)
+    server = LeakageServer([chunk("doc-a", "c1"), chunk("doc-secret", "chunk-secret")])
+
+    with make_client(server) as client:
+        run = run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+    run_file, path = write_leakage_run(tmp_path, run, golden_path, manifest_path)
+
+    loaded = load_ablation_run(path)
+    assert loaded == run_file
+    assert loaded.run.questions[0].leakage.leaked is True
+    assert loaded.run.questions[0].leakage.reasons == (f"retrieved:{SECRET_SOURCE}",)
+    assert loaded.run.summary.leakage.rate == 1.0
+    assert loaded.run.summary.leakage.questions == 1
+    assert loaded.run.summary.leakage.leaked == 1
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[1]["leakage"] == {
+        "leaked": True,
+        "reasons": [f"retrieved:{SECRET_SOURCE}"],
+    }
+    assert lines[-1]["leakage"] == {"rate": 1.0, "questions": 1, "leaked": 1}
+    assert "CANARY" not in path.read_text(encoding="utf-8")
+
+
+def test_a_scored_retrieval_question_without_evidence_round_trips(tmp_path):
+    golden = [forbidden_question("q1", [])]
+    golden_path = tmp_path / "golden.jsonl"
+    write_golden_set(golden_path, golden)
+    manifest_path = write_leakage_manifest(tmp_path)
+    server = LeakageServer([], probe_status=200)
+
+    with make_client(server) as client:
+        run = run_ablation(
+            client,
+            golden,
+            load_manifest(manifest_path),
+            RetrievalConfig("dense", ("dense",)),
+            clock=lambda: 0.0,
+        )
+    run_file, path = write_leakage_run(tmp_path, run, golden_path, manifest_path)
+
+    loaded = load_ablation_run(path)
+    assert loaded == run_file
+    [result] = loaded.run.questions
+    assert result.status is QuestionStatus.SCORED
+    assert result.metrics is None
+    assert result.leakage.leaked is True
+    assert loaded.run.summary.leakage.questions == 1
 
 
 def test_a_retrieval_run_keeps_the_query_stage_and_expansion_trace_fields(tmp_path):
@@ -1569,6 +1895,38 @@ def answer_manifest(source_ids=("https://example.com/a",)):
         source_by_document={"doc-a": "https://example.com/a"},
         completed_source_ids=frozenset(source_ids),
     )
+
+
+def test_an_answer_run_asks_a_named_principal_with_its_client():
+    golden = [replace(answer_question("q1"), principal="alice")]
+    headers = []
+
+    def handler(request):
+        headers.append(request.headers["Authorization"])
+        return AnswerServer(
+            {
+                "Question q1?": {
+                    "answer": "Paris",
+                    "results": [chunk("doc-a", "c1")],
+                }
+            }
+        )(request)
+
+    with (
+        make_client(handler) as default,
+        TrelisClient(BASE_URL, "alice-key", transport=httpx.MockTransport(handler)) as alice,
+    ):
+        run_answer_ablation(
+            default,
+            golden,
+            answer_manifest(),
+            RetrievalConfig(name="agent:dense", techniques=("dense",), mode=AnswerMode.AGENT),
+            [],
+            principal_clients={"alice": alice},
+        )
+
+    assert len(headers) == 1
+    assert headers[0] == "Bearer alice-key"
 
 
 def test_an_answer_run_writes_grades_retrieval_metrics_and_the_summary_counts():

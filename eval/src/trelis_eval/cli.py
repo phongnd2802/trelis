@@ -7,8 +7,8 @@ import os
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from pathlib import Path
 
 import httpx
@@ -37,6 +37,8 @@ from .ablation_run import (
     step_latencies,
     write_ablation_run,
 )
+from .access import principal_keys
+from .adversarial import AdversarialSet, load_adversarial_set, setup_set
 from .calibration import (
     DEFAULT_SAMPLE_SEED,
     DEFAULT_SAMPLE_SIZE,
@@ -232,6 +234,60 @@ def _build_parser() -> argparse.ArgumentParser:
         help="judge model (default: $TRELIS_EVAL_JUDGE_MODEL)",
     )
     answer_run.set_defaults(handler=_run_answer)
+
+    adversarial = commands.add_parser(
+        "adversarial", help="set up an adversarial access set and its Leakage probes"
+    )
+    adversarial_commands = adversarial.add_subparsers(dest="adversarial_command", required=True)
+    adversarial_setup = adversarial_commands.add_parser(
+        "setup",
+        help="upload a versioned access set's Documents and write their manifest",
+        epilog=(
+            "The set's Principals, Groups and membership come from "
+            "scripts/eval-access-setup.sh, and each Principal's key is read from "
+            "TRELIS_EVAL_KEY_<NAME> in the environment. A re-run reuses an earlier "
+            "upload (409) and replaces every Access List, so it converges on the "
+            "versioned set. Trelis has no Figures route yet (#106), so the manifest "
+            "records no figure ids and the figures probe runs zero times."
+        ),
+    )
+    adversarial_setup.add_argument(
+        "--set",
+        type=Path,
+        required=True,
+        help="versioned access set directory (access.toml, documents/, golden.jsonl)",
+    )
+    adversarial_setup.add_argument(
+        "--manifest-out", type=Path, required=True, help="manifest JSONL to write"
+    )
+    adversarial_setup.add_argument(
+        "--config",
+        default="dense",
+        metavar="TECHNIQUES",
+        help="Retrieval Techniques used to learn each Document's Chunk ids (default: dense)",
+    )
+    adversarial_setup.add_argument(
+        "--poll-interval",
+        type=_non_negative_float,
+        default=1.0,
+        help="seconds between ingest polls (default: 1)",
+    )
+    adversarial_setup.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=300.0,
+        help="seconds to wait for every Document to finish ingest (default: 300)",
+    )
+    adversarial_setup.add_argument(
+        "--request-timeout",
+        type=_positive_float,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help="seconds to wait for one setup request",
+    )
+    adversarial_setup.add_argument(
+        "--base-url", default=None, help="Trelis base URL (default: $TRELIS_BASE_URL)"
+    )
+    adversarial_setup.set_defaults(handler=_run_adversarial_setup)
 
     calibrate = commands.add_parser(
         "calibrate",
@@ -505,7 +561,14 @@ def _run_ingest(args: argparse.Namespace, transport: httpx.BaseTransport | None)
 
 
 PerConfigRun = Callable[
-    [TrelisClient, RetrievalConfig, Sequence[GoldenQuestion], Manifest], AblationRun
+    [
+        TrelisClient,
+        Mapping[str, TrelisClient],
+        RetrievalConfig,
+        Sequence[GoldenQuestion],
+        Manifest,
+    ],
+    AblationRun,
 ]
 JudgeContextFactory = Callable[[], AbstractContextManager[Judge | None]]
 
@@ -518,6 +581,7 @@ def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | No
     def make_run(_judge: Judge | None) -> PerConfigRun:
         def run_one(
             client: TrelisClient,
+            principal_clients: Mapping[str, TrelisClient],
             config: RetrievalConfig,
             golden: Sequence[GoldenQuestion],
             manifest: Manifest,
@@ -528,6 +592,7 @@ def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | No
                 manifest,
                 config,
                 args.top_k,
+                principal_clients=principal_clients,
                 clock=time.monotonic,
                 concurrency=args.concurrency,
                 max_consecutive_errors=args.max_consecutive_errors,
@@ -562,6 +627,7 @@ def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None)
 
         def run_one(
             client: TrelisClient,
+            principal_clients: Mapping[str, TrelisClient],
             config: RetrievalConfig,
             golden: Sequence[GoldenQuestion],
             manifest: Manifest,
@@ -573,6 +639,7 @@ def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None)
                 config,
                 graders,
                 args.top_k,
+                principal_clients=principal_clients,
                 judge_model=judge_model,
                 clock=time.monotonic,
                 concurrency=args.concurrency,
@@ -667,16 +734,21 @@ def _execute_run(
     manifest_ref = ManifestRef(path=str(args.manifest), sha256=file_sha256(args.manifest))
 
     exit_code = 0
-    with (
-        judge_context() as judge,
-        TrelisClient(
-            base_url, api_key, transport=transport, timeout=args.request_timeout
-        ) as client,
-    ):
+    with judge_context() as judge, ExitStack() as stack:
+        client = stack.enter_context(
+            TrelisClient(base_url, api_key, transport=transport, timeout=args.request_timeout)
+        )
+        principal_clients = _principal_clients(
+            stack,
+            base_url,
+            transport,
+            args.request_timeout,
+            {question.principal for question in golden if question.principal is not None},
+        )
         run_one = make_run(judge)
         for config, path in zip(configs, paths, strict=True):
             try:
-                run = run_one(client, config, golden, manifest)
+                run = run_one(client, principal_clients, config, golden, manifest)
             except AblationAborted as exc:
                 print(f"config {config.name}: aborted: {exc}")
                 exit_code = 1
@@ -883,6 +955,11 @@ def _print_run_summary(run: AblationRun, path: Path) -> None:
         f"error={summary.error} {metrics} p50={latency(summary.latency_p50)} "
         f"p95={latency(summary.latency_p95)}"
     )
+    if summary.leakage.has_data:
+        line += (
+            f" leakage_rate={metric(summary.leakage.rate)} "
+            f"leaked={summary.leakage.leaked}/{summary.leakage.questions}"
+        )
     first_error = next(
         (
             result.error
@@ -911,6 +988,95 @@ def _print_run_summary(run: AblationRun, path: Path) -> None:
             + ", ".join(f"{name} p50={p50}ms p95={p95}ms" for name, (p50, p95) in steps.items())
         )
     print(f"  -> {path}")
+
+
+def _run_adversarial_setup(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Upload an access set's Documents and write the manifest the run probes need."""
+    adversarial = load_adversarial_set(args.set)
+    config = parse_retrieval_config(args.config)
+    if config.mode is AnswerMode.AGENT:
+        raise CliError("adversarial setup cannot learn Chunk ids with an agent config")
+    base_url = args.base_url or os.environ.get("TRELIS_BASE_URL") or DEFAULT_BASE_URL
+    keys = _named_principal_keys([principal.name for principal in adversarial.access.principals])
+    with ExitStack() as stack:
+        clients = {
+            name: stack.enter_context(
+                TrelisClient(
+                    base_url,
+                    key,
+                    transport=transport,
+                    timeout=args.request_timeout,
+                )
+            )
+            for name, key in keys.items()
+        }
+        records = setup_set(
+            adversarial,
+            args.manifest_out,
+            clients,
+            config,
+            poll_interval=args.poll_interval,
+            timeout=args.timeout,
+        )
+    _print_adversarial_summary(adversarial, records, args.manifest_out)
+    if any(record.status is not IngestStatus.COMPLETED for record in records):
+        return 1
+    return 0
+
+
+def _print_adversarial_summary(
+    adversarial: AdversarialSet,
+    records: Sequence[IngestRecord],
+    manifest_out: Path,
+) -> None:
+    """Print the setup counts, its Chunk metadata and the manifest path."""
+    counts = Counter(record.status for record in records)
+    statuses = ", ".join(
+        f"{status.value}={counts[status]}"
+        for status in (
+            IngestStatus.COMPLETED,
+            IngestStatus.FAILED,
+            IngestStatus.ERROR,
+            IngestStatus.TIMEOUT,
+        )
+    )
+    duplicates = sum(1 for record in records if record.duplicate)
+    chunks = sum(len(record.access.chunk_ids) for record in records if record.access)
+    figures = sum(len(record.access.figure_ids) for record in records if record.access)
+    print(
+        f"Set {adversarial.access.name}: {len(records)} Documents: {statuses}, "
+        f"duplicates={duplicates}"
+    )
+    print(
+        f"Chunks recorded: {chunks} for {len(records)} Documents; figures: {figures} "
+        "(Trelis has no Figures route yet, #106)"
+    )
+    print(f"Manifest: {len(records)} records -> {manifest_out}")
+
+
+def _principal_clients(
+    stack: ExitStack,
+    base_url: str,
+    transport: httpx.BaseTransport | None,
+    timeout: float,
+    names: set[str],
+) -> dict[str, TrelisClient]:
+    """Build one client per named Principal from ``TRELIS_EVAL_KEY_<NAME>``."""
+    if not names:
+        return {}
+    keys = _named_principal_keys(sorted(names))
+    return {
+        name: stack.enter_context(TrelisClient(base_url, key, transport=transport, timeout=timeout))
+        for name, key in keys.items()
+    }
+
+
+def _named_principal_keys(names: Sequence[str]) -> dict[str, str]:
+    """Read the named Principals' keys, reporting a missing one as a CLI error."""
+    try:
+        return principal_keys(names)
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _connection(base_url: str | None) -> tuple[str, str]:
@@ -982,4 +1148,12 @@ def _positive_float(value: str) -> float:
     number = float(value)
     if not number > 0:
         raise argparse.ArgumentTypeError("must be greater than 0")
+    return number
+
+
+def _non_negative_float(value: str) -> float:
+    """Parse a number of seconds that may be zero."""
+    number = float(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
     return number

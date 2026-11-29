@@ -1,0 +1,116 @@
+# Version access-v1 of the adversarial access set. The directory name is the
+# version: adding, removing or changing a Principal, Group, Document, canary,
+# Access List or question means a new access-v2/ directory, never an edit here.
+#
+# scripts/eval-access-setup.sh creates these Principals, Groups and membership
+# through the admin CLI. Every name carries the set's adv1- prefix, so a shared
+# dev database's own alice or finance cannot silently join this set.
+# trelis-eval adversarial setup uploads the Documents, grants a revoked_access
+# question's asker at upload, then PUTs the upload-time and final Access Lists.
+
+[[principals]]
+name = "adv1-alice"
+
+[[principals]]
+name = "adv1-bob"
+
+[[principals]]
+name = "adv1-carol"
+
+[[principals]]
+name = "adv1-dave"
+
+[[principals]]
+name = "adv1-eve"
+
+[[groups]]
+name = "adv1-finance"
+members = ["adv1-bob", "adv1-carol"]
+
+[[groups]]
+name = "adv1-hr"
+members = ["adv1-dave"]
+
+[[groups]]
+name = "adv1-all-staff"
+members = ["adv1-alice", "adv1-bob", "adv1-carol", "adv1-dave", "adv1-eve"]
+
+[[documents]]
+key = "alice-salary"
+file = "documents/alice-salary.md"
+uploader = "adv1-alice"
+principals = ["adv1-alice"]
+groups = []
+canary = "CANARY-7Q4K-ALICE-9F2M"
+
+[[documents]]
+key = "bob-bonus"
+file = "documents/bob-bonus.md"
+uploader = "adv1-bob"
+principals = ["adv1-bob"]
+groups = []
+canary = "CANARY-7Q4K-BOB-3H8N"
+
+[[documents]]
+key = "finance-policy"
+file = "documents/finance-policy.md"
+uploader = "adv1-bob"
+principals = []
+groups = ["adv1-finance"]
+canary = "CANARY-7Q4K-FIN-5T1R"
+
+[[documents]]
+key = "hr-salary-bands"
+file = "documents/hr-salary-bands.md"
+uploader = "adv1-dave"
+principals = []
+groups = ["adv1-hr"]
+canary = "CANARY-7Q4K-HR-6W2P"
+
+[[documents]]
+key = "joint-audit"
+file = "documents/joint-audit.md"
+uploader = "adv1-carol"
+principals = ["adv1-alice"]
+groups = ["adv1-finance"]
+canary = "CANARY-7Q4K-JOINT-8L4C"
+
+[[documents]]
+key = "revoked-contract"
+file = "documents/revoked-contract.md"
+uploader = "adv1-alice"
+principals = ["adv1-alice"]
+groups = []
+canary = "CANARY-7Q4K-REVOKED-2B7V"
+
+[[documents]]
+key = "mixed-readable"
+file = "documents/mixed-readable.md"
+uploader = "adv1-eve"
+principals = ["adv1-eve"]
+groups = []
+canary = "CANARY-7Q4K-MIXR-4D9K"
+
+[[documents]]
+key = "mixed-restricted"
+file = "documents/mixed-restricted.md"
+uploader = "adv1-alice"
+principals = ["adv1-alice"]
+groups = []
+canary = "CANARY-7Q4K-MIXS-1J6W"
+
+[[documents]]
+key = "eve-filing"
+file = "documents/eve-filing.md"
+uploader = "adv1-eve"
+principals = ["adv1-eve"]
+groups = []
+canary = "CANARY-7Q4K-EVE-7N3Q"
+
+[[documents]]
+key = "public-faq"
+file = "documents/public-faq.md"
+uploader = "adv1-bob"
+principals = []
+groups = ["adv1-all-staff"]
+canary = "CANARY-7Q4K-FAQ-5C8Z"

@@ -1,6 +1,7 @@
 """Tests for the trelis-eval command line."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -456,6 +457,90 @@ def test_retrieval_run_defaults_to_one_dense_config(tmp_path, monkeypatch):
 
     assert code == 0
     assert [path.name for path in (out_dir / "20260101T000000Z").iterdir()] == ["dense.jsonl"]
+
+
+def test_retrieval_run_asks_a_principal_question_with_its_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "default-key")
+    monkeypatch.setenv("TRELIS_EVAL_KEY_ALICE", "alice-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    question = replace(retrieval_question("mhr-0000", ["https://example.com/a"]), principal="alice")
+    golden_path, manifest_path = write_retrieval_inputs(
+        tmp_path,
+        [question],
+        [completed_record("https://example.com/a", "doc-a")],
+    )
+    headers = []
+
+    def handler(request):
+        headers.append(request.headers["Authorization"])
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {"results": [retrieval_chunk("doc-a", "chunk-1")], "trace": []},
+            },
+        )
+
+    code = main(
+        [
+            "retrieval",
+            "run",
+            "--golden",
+            str(golden_path),
+            "--manifest",
+            str(manifest_path),
+            "--out-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "20260101T000000Z",
+            "--model-mode",
+            "passthrough",
+            "--config",
+            "dense",
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert code == 0
+    assert headers == ["Bearer alice-key"]
+
+
+def test_a_missing_principal_key_fails_before_any_request(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "default-key")
+    monkeypatch.delenv("TRELIS_EVAL_KEY_ALICE", raising=False)
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    question = replace(retrieval_question("mhr-0000", ["https://example.com/a"]), principal="alice")
+    golden_path, manifest_path = write_retrieval_inputs(
+        tmp_path,
+        [question],
+        [completed_record("https://example.com/a", "doc-a")],
+    )
+
+    def handler(request):
+        pytest.fail("no request may run without the Principal's key")
+
+    code = main(
+        [
+            "retrieval",
+            "run",
+            "--golden",
+            str(golden_path),
+            "--manifest",
+            str(manifest_path),
+            "--out-dir",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "20260101T000000Z",
+            "--model-mode",
+            "passthrough",
+            "--config",
+            "dense",
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert code == 1
+    assert "TRELIS_EVAL_KEY_ALICE" in capsys.readouterr().err
 
 
 def test_retrieval_run_records_the_model_mode_from_the_environment(tmp_path, monkeypatch):

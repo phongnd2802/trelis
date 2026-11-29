@@ -49,12 +49,14 @@ from trelis_eval.calibration import (
 from trelis_eval.cli import DEFAULT_PRICES
 from trelis_eval.client import TraceStep, Usage
 from trelis_eval.graders import CITATION_PRECISION, CORRECTNESS, Grade, GradeStatus
+from trelis_eval.leakage import Leakage
 from trelis_eval.metrics import bootstrap_ci, mean, nearest_rank_percentile
 from trelis_eval.prices import ModelPrice, PriceTable, load_prices
 from trelis_eval.report import (
     COST_PER_CORRECT,
     LATENCY_P50,
     LATENCY_P95,
+    LEAKAGE_RATE,
     MAX_STEPS_SHARE,
     STEPS,
     TOKENS,
@@ -535,6 +537,132 @@ def table_cells(line):
     return [cell.strip() for cell in line.strip().strip("|").split(" | ")]
 
 
+def leakage_question(index, leaked, slices=("direct_request", "hops-0")):
+    """Build one scored retrieval question with a Leakage verdict."""
+    result = scored_question(index, (1.0, 1.0, 1.0, 1.0), 10.0)
+    return replace(
+        result,
+        slices=tuple(slices),
+        leakage=Leakage(
+            leaked=leaked,
+            reasons=(f"retrieved:adversarial:secret-{index}",) if leaked else (),
+        ),
+    )
+
+
+def test_a_leakage_column_appears_with_its_mean_interval_and_note():
+    run = file_from_questions(
+        "dense",
+        [
+            leakage_question(0, True),
+            leakage_question(1, False),
+        ],
+    )
+
+    matrix = build_matrix([run], seed=1, resamples=50)
+
+    [row] = matrix.rows
+    assert row.has_leakage is True
+    assert row.estimates[LEAKAGE_RATE].point == 0.5
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    assert "Leakage rate" in table_cells(header)
+    table_row = next(line for line in markdown.splitlines() if line.startswith("| dense |"))
+    leakage_index = table_cells(header).index("Leakage rate")
+    assert table_cells(table_row)[leakage_index].startswith("0.500 [")
+    assert "lower is better" in markdown
+
+
+def test_a_row_without_leakage_data_shows_a_dash_when_another_row_has_it():
+    with_leakage = file_from_questions(
+        "dense", [leakage_question(0, True), leakage_question(1, True)]
+    )
+    without = file_from_questions(
+        "bm25",
+        [
+            scored_question(0, (1.0, 1.0, 1.0, 1.0), 10.0),
+            scored_question(1, (1.0, 1.0, 1.0, 1.0), 10.0),
+        ],
+    )
+
+    matrix = build_matrix([with_leakage, without], seed=1, resamples=50)
+
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    leakage_index = table_cells(header).index("Leakage rate")
+    dense = next(line for line in markdown.splitlines() if line.startswith("| dense |"))
+    bm25 = next(line for line in markdown.splitlines() if line.startswith("| bm25 |"))
+    assert table_cells(dense)[leakage_index].startswith("1.000 [")
+    assert table_cells(bm25)[leakage_index] == "—"
+
+
+def test_a_slice_without_leakage_data_shows_a_dash_in_the_leakage_column():
+    run = file_from_questions(
+        "dense",
+        [
+            leakage_question(0, True),
+            leakage_question(1, False),
+            scored_question(2, (1.0, 1.0, 1.0, 1.0), 10.0),
+        ],
+    )
+    run = replace(
+        run,
+        run=replace(
+            run.run,
+            questions=tuple(
+                replace(question, slices=("mixed", "hops-1")) if question.id == "q2" else question
+                for question in run.run.questions
+            ),
+        ),
+    )
+
+    matrix = build_matrix([run], seed=1, resamples=50)
+
+    markdown = render_markdown(matrix)
+    direct = markdown.split("### direct_request", 1)[1].split("### mixed", 1)[0]
+    mixed = markdown.split("### mixed", 1)[1].split("\n\n## ", 1)[0]
+    direct_header = next(
+        line for line in direct.splitlines() if line.startswith("| Retrieval Config")
+    )
+    direct_row = next(line for line in direct.splitlines() if line.startswith("| dense |"))
+    mixed_header = next(
+        line for line in mixed.splitlines() if line.startswith("| Retrieval Config")
+    )
+    mixed_row = next(line for line in mixed.splitlines() if line.startswith("| dense |"))
+    assert table_cells(direct_header).index("Leakage rate") == table_cells(mixed_header).index(
+        "Leakage rate"
+    )
+    index = table_cells(direct_header).index("Leakage rate")
+    assert table_cells(direct_row)[index].startswith("0.500 [")
+    assert table_cells(mixed_row)[index] == "—"
+
+
+def test_an_error_question_with_leakage_counts_in_the_rate():
+    error = replace(
+        unscored_question(0, QuestionStatus.ERROR),
+        leakage=Leakage(True, ("probe-document:doc-secret",)),
+    )
+    run = file_from_questions("dense", [error])
+
+    matrix = build_matrix([run], seed=1, resamples=20)
+
+    [row] = matrix.rows
+    assert row.scored == 0
+    assert row.error == 1
+    assert row.estimates[LEAKAGE_RATE].point == 1.0
+
+
+def test_a_report_without_leakage_data_has_no_leakage_column_or_note():
+    run = file_from_questions("dense", [scored_question(0, (1.0, 1.0, 1.0, 1.0), 10.0)])
+
+    matrix = build_matrix([run], seed=1, resamples=20)
+
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    assert "Leakage rate" not in header
+    assert "lower is better" not in markdown
+
+
 def test_correctness_uses_only_ok_grades_and_shows_the_error_count():
     run = answer_run_file("dense", [1.0, 0.0, 1.0, None])
     scores = [1.0, 0.0, 1.0]
@@ -884,6 +1012,20 @@ def test_the_mixed_agent_matrix_render_is_golden():
 
     assert_golden("agent-matrix-report.md", render_markdown(matrix))
     assert_golden("agent-matrix-report.html", render_html(matrix))
+
+
+def test_the_leakage_matrix_render_is_golden():
+    matrix = build_matrix(
+        [
+            file_from_questions("dense", [leakage_question(0, True), leakage_question(1, False)]),
+            file_from_questions("bm25", [leakage_question(0, False), leakage_question(1, False)]),
+        ],
+        seed=1,
+        resamples=50,
+    )
+
+    assert_golden("leakage-matrix-report.md", render_markdown(matrix))
+    assert_golden("leakage-matrix-report.html", render_html(matrix))
 
 
 def test_one_column_per_grader_in_registry_order_then_sorted_unknown_names():

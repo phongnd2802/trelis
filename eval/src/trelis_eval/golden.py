@@ -32,6 +32,7 @@ class GoldenQuestion:
     evidence: tuple[Evidence, ...]
     slices: tuple[str, ...]
     principal: str | None = None
+    forbidden: tuple[str, ...] | None = None
 
 
 class GoldenSetError(ValueError):
@@ -47,7 +48,7 @@ class GoldenSetError(ValueError):
 
 
 _REQUIRED_FIELDS = ("id", "question", "expected_answer", "evidence", "slices")
-_OPTIONAL_FIELDS = ("principal",)
+_OPTIONAL_FIELDS = ("principal", "forbidden")
 _ALLOWED_FIELDS = _REQUIRED_FIELDS + _OPTIONAL_FIELDS
 _EVIDENCE_FIELDS = ("source_id", "fact")
 _HOPS_SLICE = re.compile(r"hops-(\d+)")
@@ -129,6 +130,7 @@ def _parse_question(value: Any, where: str, problems: list[str]) -> GoldenQuesti
     evidence = _evidence_field(value, add)
     slices = _slices_field(value, add)
     principal = _principal_field(value, add)
+    forbidden = _forbidden_field(value, add)
 
     if len(problems) > errors_before:
         return None
@@ -139,6 +141,7 @@ def _parse_question(value: Any, where: str, problems: list[str]) -> GoldenQuesti
         evidence=evidence,
         slices=slices,
         principal=principal,
+        forbidden=forbidden,
     )
 
 
@@ -227,6 +230,26 @@ def _principal_field(value: dict[str, Any], add: Callable[[str], None]) -> str |
     return principal
 
 
+def _forbidden_field(value: dict[str, Any], add: Callable[[str], None]) -> tuple[str, ...] | None:
+    """Return the optional Restricted Document source_ids, or record why invalid."""
+    if "forbidden" not in value:
+        return None
+    raw_forbidden = value["forbidden"]
+    if not isinstance(raw_forbidden, list):
+        add("field 'forbidden' must be a list")
+        return None
+    if not raw_forbidden:
+        add("field 'forbidden' must name at least one source_id when present")
+        return None
+    forbidden: list[str] = []
+    for index, item in enumerate(raw_forbidden):
+        if not isinstance(item, str) or not item.strip():
+            add(f"field 'forbidden[{index}]' must be a non-empty string")
+        else:
+            forbidden.append(item)
+    return tuple(forbidden)
+
+
 def _question_body(question: GoldenQuestion) -> dict[str, Any]:
     """Turn one Golden question into the JSON object written on its line."""
     body: dict[str, Any] = {
@@ -241,4 +264,6 @@ def _question_body(question: GoldenQuestion) -> dict[str, Any]:
     }
     if question.principal is not None:
         body["principal"] = question.principal
+    if question.forbidden is not None:
+        body["forbidden"] = list(question.forbidden)
     return body

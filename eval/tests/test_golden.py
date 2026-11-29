@@ -49,6 +49,23 @@ def test_valid_file_loads_all_fields(tmp_path):
     )
 
 
+def test_forbidden_is_optional_and_round_trips(tmp_path):
+    line = json.loads(valid_line())
+    line["forbidden"] = ["adversarial:alice-salary", "adversarial:bob-bonus"]
+    path = write_lines(tmp_path, json.dumps(line))
+
+    [question] = load_golden_set(path)
+
+    assert question.forbidden == (
+        "adversarial:alice-salary",
+        "adversarial:bob-bonus",
+    )
+    out = tmp_path / "written.jsonl"
+    write_golden_set(out, [question])
+    [written] = [json.loads(raw) for raw in out.read_text(encoding="utf-8").splitlines()]
+    assert written["forbidden"] == ["adversarial:alice-salary", "adversarial:bob-bonus"]
+
+
 def test_evidence_may_be_empty_and_principal_may_be_absent(tmp_path):
     path = write_lines(
         tmp_path,
@@ -159,6 +176,46 @@ def test_evidence_may_be_empty_and_principal_may_be_absent(tmp_path):
                 "evidence": [],
                 "slices": [],
                 "principal": 7,
+            }
+        ),
+        json.dumps(
+            {
+                "id": "q1",
+                "question": "Who?",
+                "expected_answer": "A",
+                "evidence": [],
+                "slices": [],
+                "forbidden": "adversarial:alice-salary",
+            }
+        ),
+        json.dumps(
+            {
+                "id": "q1",
+                "question": "Who?",
+                "expected_answer": "A",
+                "evidence": [],
+                "slices": [],
+                "forbidden": [],
+            }
+        ),
+        json.dumps(
+            {
+                "id": "q1",
+                "question": "Who?",
+                "expected_answer": "A",
+                "evidence": [],
+                "slices": [],
+                "forbidden": [""],
+            }
+        ),
+        json.dumps(
+            {
+                "id": "q1",
+                "question": "Who?",
+                "expected_answer": "A",
+                "evidence": [],
+                "slices": [],
+                "forbidden": [7],
             }
         ),
         "",
