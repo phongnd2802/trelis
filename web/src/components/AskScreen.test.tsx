@@ -399,12 +399,68 @@ describe('AskScreen', () => {
     expect(await screen.findByRole('dialog', { name: 'Source 2' })).toBeInTheDocument();
     expect(await screen.findByText('The second chunk text.')).toBeInTheDocument();
 
+    const sourceTwo = screen.getByRole('button', { name: 'Source 2' });
     await user.click(screen.getByRole('button', { name: 'Close' }));
 
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(sourceTwo).toHaveFocus());
     expect(inset).not.toHaveClass('pr-(--source-panel-width)');
     expect(screen.getByRole('button', { name: 'Source 1' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Source 2' })).toBeInTheDocument();
+  });
+
+  it('focuses the clicked citation when two turns use the same marker', async () => {
+    const fetchMock = stubFetch();
+    const firstStream = sseResponse();
+    const secondStream = sseResponse();
+    let answerCalls = 0;
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/answer') {
+        answerCalls += 1;
+        return Promise.resolve(answerCalls === 1 ? firstStream.response : secondStream.response);
+      }
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: chunk }));
+      }
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'First question?');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      firstStream.send(sseFrame('token', { text: 'First [1].' }, 2));
+      firstStream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+      firstStream.send(sseFrame('done', { answer: 'First [1].', finish_reason: 'stop' }, 4));
+    });
+
+    await ask(user, 'Second question?');
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      secondStream.send(sseFrame('token', { text: 'Second [1].' }, 2));
+      secondStream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+      secondStream.send(sseFrame('done', { answer: 'Second [1].', finish_reason: 'stop' }, 4));
+    });
+
+    const sources = await screen.findAllByRole('button', { name: 'Source 1' });
+    expect(sources).toHaveLength(2);
+
+    await user.click(sources[1]);
+    await screen.findByRole('dialog', { name: 'Source 1' });
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(sources[1]).toHaveFocus());
+    expect(sources[0]).not.toHaveFocus();
   });
 
   it('opens the source as a modal bottom sheet on phone without insetting', async () => {

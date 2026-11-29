@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 
 import {
   describeError,
@@ -47,7 +47,15 @@ export function AskScreen({
   const [streaming, setStreaming] = useState(false);
   const [selectedSource, setSelectedSource] = useState<SelectedSource | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const sourceButtonRef = useRef<HTMLButtonElement | null>(null);
   const nextId = useRef(0);
+
+  useEffect(() => {
+    if (selectedSource) return;
+    if (sourceButtonRef.current?.isConnected) {
+      sourceButtonRef.current.focus();
+    }
+  }, [selectedSource]);
 
   function updateTurn(id: string, update: (turn: Turn) => Turn) {
     setTurns((current) =>
@@ -166,13 +174,14 @@ export function AskScreen({
                       size="xs"
                       className="mx-0.5 h-6 px-1.5 align-baseline font-normal"
                       aria-label={`Source ${segment.marker}`}
-                      onClick={() =>
+                      onClick={(event) => {
+                        sourceButtonRef.current = event.currentTarget;
                         setSelectedSource({
                           marker: segment.marker,
                           chunkId: segment.chunkId,
                           documentId: segment.documentId,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {segment.text}
                     </Button>
