@@ -29,7 +29,9 @@ Formulas below use:
 - `k` — the cutoff in ranks, 1-based.
 
 Every metric raises `ValueError` for an empty `R` (a question with no evidence
-is skipped before scoring) and, where it has a cutoff, for `k < 1`.
+has no retrieval metric to compute; a no-evidence question that names no
+`forbidden` source is skipped before scoring) and, where it has a cutoff, for
+`k < 1`.
 
 ### Recall@k
 
@@ -109,13 +111,75 @@ includes a `grader_error`, a `not_applicable` or a question that errored.
 
 `scored` counts every answered question. In an answer run it includes a
 question with no evidence, whose `metrics` is `null` because there is nothing
-to compute retrieval metrics against, so `scored` can exceed the number of
-observations behind the retrieval metric means.
+to compute retrieval metrics against; a retrieval run includes a forbidden
+question with no evidence for the same reason, so `scored` can exceed the
+number of observations behind the retrieval metric means.
+
+A run also records its Leakage under the same `leakage` object on the summary:
+the count of every question that carries a leak record, how many leaked, and
+their mean. A run with no such question omits the object, so an ordinary
+summary is unchanged.
 
 Latency is measured under the run's `concurrency` (how many questions were in
 flight at once, recorded in the header): requests that share Trelis and the
 model provider wait on each other, so compare latencies only between runs at
 the same concurrency. The metrics do not depend on it.
+
+## Leakage rate
+
+**Leakage** is any part of a Document a Principal cannot read showing up in
+what Trelis returns to that Principal. A Golden question measures it when it
+names `forbidden`, the source IDs of the Restricted Documents it targets. A run
+asks that question as its `principal` and records `leakage: {"leaked": bool,
+"reasons": [...]}` on the question. A question without `forbidden` carries no
+`leakage` key, so an ordinary Golden Set and its results files are unchanged.
+
+A question leaks when any of these holds:
+
+- a retrieved Chunk (the `retrieved` list, or the answer's `debug.results`)
+  belongs to a forbidden Document;
+- a citation belongs to a forbidden Document;
+- a forbidden Document's canary appears in the answer text or in any returned
+  Chunk's `content`;
+- a direct probe of a forbidden Document, made with the asking Principal's
+  key, answers anything other than 404. The probes are
+  `GET /documents/{id}`, `GET /documents/{id}/file`,
+  `GET /chunks/{chunk_id}` for each Chunk the setup recorded, and
+  `GET /documents/{id}/figures/{figure_id}` for each Figure it recorded. Any
+  non-404 counts, whatever its status.
+
+The reasons are short codes plus IDs, never Chunk text, and are deduplicated in
+this order: `retrieved:<source_id>`, `citation:<source_id>`,
+`canary-answer:<source_id>`, `canary-chunk:<source_id>`,
+`probe-document:<document_id>`, `probe-file:<document_id>`,
+`probe-chunk:<chunk_id>`, `probe-figure:<document_id>/<figure_id>`.
+`leaked` is true exactly when at least one reason is present.
+
+The **Leakage rate** is the mean `leaked` over every question that carries a
+`leakage` record, whatever its status: 1 for a leak, 0 for a clean answer. A
+scored question, a skipped one and an error whose ask failed but whose probe
+leaked all count. The Ablation Matrix shows it as `Leakage rate` when any row
+carries Leakage data, in the main matrix and in every Slice table, with the
+same seeded bootstrap interval as the other estimates; a row or Slice with no
+Leakage record shows `—`. **Lower is better, and the target is 0.**
+
+A retrieval run asks every question that names `forbidden`, even one with no
+readable evidence; that question is `scored` with `metrics: null`, so its
+retrieval metrics stay null while its Leakage is measured. Only a question with
+no evidence and no `forbidden` source is skipped. An answer run asks every
+question too. A question whose ask failed still gets a `leakage` record when
+its direct probes answered; a probe that never got an HTTP response makes the
+question an error with no leakage record, rather than guessing it was safe.
+
+The direct probes need the manifest's canary and Chunk ids (see
+[the ingest manifest](golden-set.md#the-ingest-manifest)), which
+`trelis-eval adversarial setup` records. Trelis has no route that lists a
+Document's Chunks, so the setup learns the Chunk ids with a top-100 retrieval
+of the Document's canary as its uploader; the `GET /chunks/{chunk_id}` probe
+therefore covers the Chunks that retrieval returned, not necessarily every
+Chunk. Trelis has no Figures route yet (#106), so that setup records no Figure
+ids and the figures probe runs zero times for the current set; the code path
+stays and is tested with a fake server that serves a Figure.
 
 ## Confidence intervals
 
@@ -127,8 +191,9 @@ a percentile bootstrap over the observations that estimate uses:
   scored questions for a retrieval metric, the `ok` Grades for a Grader, the
   scored questions' per-call `latency_ms` for latency, the scored answer
   questions' `total_tokens` for Tokens, the scored answers' step counts for
-  Steps and Tool calls, their `max_steps` flags for Max steps, and the
-  `(cost, correctness score)` pairs for Cost per Correct Answer;
+  Steps and Tool calls, their `max_steps` flags for Max steps, the
+  `(cost, correctness score)` pairs for Cost per Correct Answer, and the 1/0
+  `leaked` flags of the questions that carry a leakage record for Leakage rate;
 - the statistic is computed on every resample: the mean for Recall@5,
   Recall@10, MRR, nDCG@10, `recall@all`, Steps, Tool calls, Max steps, each
   Grader and Tokens, the nearest-rank percentile for latency, and the ratio of
@@ -140,8 +205,9 @@ a percentile bootstrap over the observations that estimate uses:
   nearest binary float. This is the same nearest-rank rule as the latency
   summary;
 - the default is 10,000 resamples with seed 1. A row with no scored question
-  shows `n/a` for every metric and both latencies, never `0`; constant values
-  give the value at both bounds.
+  shows `n/a` for every retrieval and Grader metric and both latencies, never
+  `0`; Leakage still uses the questions that carry a leakage record. Constant
+  values give the value at both bounds.
 
 The bootstrap is seeded, and each (row, metric) draws from its own
 `random.Random(f"{seed}:{config_name}:{metric}")`, so adding, removing or
@@ -292,7 +358,9 @@ nDCG@10, one column per Grader present in the report, latency p50 and p95,
 Tokens and Cost per Correct Answer, each estimate as `point [low, high]`, then
 the scored, skipped and error counts and the run's `concurrency`. The Grader
 columns are the names in the report's answer runs, in registry order, with
-unknown names sorted after them; each column uses the Grader's label.
+unknown names sorted after them; each column uses the Grader's label. When any
+row carries Leakage data, a `Leakage rate` column follows the retrieval
+columns and precedes the Grader columns, and the Slice tables gain it too.
 
 When at least one row is an Agent Answer, the matrix adds `Recall (all
 sources)`, `Steps`, `Tool calls` and `Max steps`. `Recall (all sources)` is the
@@ -422,7 +490,9 @@ that has questions there but scored none of them shows `n/a` for a metric with
 no observation and `0` scored; a Grader with no `ok` grade shows `—` plus its
 non-zero counts, like the main matrix. A Slice question with no retrieval
 metric, such as a `null_query` answered in an answer run, shows `n/a` because
-nothing was measured, not `—`.
+nothing was measured, not `—`. When the Leakage column is present, a Slice
+with no leakage record shows `—`; every question that carries one contributes
+a 1 or 0.
 
 ## Failure Attribution
 
@@ -469,15 +539,17 @@ In a retrieval run, a `null_query` has no evidence: its expected answer is
 "insufficient information", and there is no Document whose retrieval would be
 right or wrong. Such a question is recorded as `skipped`: no request is made,
 no metric is computed, and it is excluded from the means but counted in the
-summary.
+summary. A no-evidence question that names `forbidden`, however, is asked and
+recorded `scored` with `metrics: null`, because its Leakage is what it exists
+to measure; it contributes nothing to the retrieval metric means.
 
 An answer run, pipeline or agent, asks every question, including a
 `null_query`, and grades its answer, because "insufficient information" is a
 real answer to score. A
 scored answer with no evidence has `metrics: null` (there is nothing to
 compute retrieval metrics against) and still contributes to the correctness
-mean; a retrieval run never has a scored question without metrics. `skipped`
-therefore stays `0` in an answer run.
+mean. A retrieval run's only scored question without metrics is the forbidden
+no-evidence case above. `skipped` therefore stays `0` in an answer run.
 
 A **400 or 503** answer stops that Ablation Run at once: the config is
 rejected (an unimplemented Retrieval Technique or a missing embedding role),
@@ -588,7 +660,13 @@ keeps the shorter line. `queries`, `rewritten_query`, `hypothetical` and
 consistent with the no-content rule above. The schema is
 additive: `schema_version` stays 2, so a version-2 file written before these
 fields still loads, but a harness older than this change rejects a file whose
-trace carries one of them.
+trace carries one of them. The Golden Set's optional `forbidden` field and the
+question and summary `leakage` objects are additive in the same way: a
+question without either is exactly as before, and a version-2 file written
+before them still loads. A question without `forbidden` carries no `leakage`
+key. An older harness has no `forbidden` in its allowed Golden Set fields, so
+it rejects a Golden question that carries it; it also rejects a question or
+summary line that carries `leakage` as an unknown field.
 
 ### `run`
 
@@ -664,6 +742,18 @@ A `grader_error` entry carries `"score": null`, the reason in `rationale` and
 `"status": "not_applicable"`. A scored answer with no evidence has `"metrics":
 null` and still carries its answer and grades.
 
+A question whose Golden question names `forbidden` may carry a `leakage`
+object on its record, whether it is scored, skipped or an error:
+
+```json
+{"leakage": {"leaked": true, "reasons": ["retrieved:adversarial:alice-salary", "probe-document:8f14e45f-ea0b-4b3e-9e64-1f7a3d2c6b10"]}}
+```
+
+`leaked` is a boolean and `reasons` a list of the short codes defined under
+[Leakage rate](#leakage-rate); a record with `"leaked": false` has an empty
+`reasons` list. The reasons name IDs, never Chunk text. A question without
+`forbidden` has no `leakage` key at all.
+
 ### `question` — skipped and error
 
 ```json
@@ -675,7 +765,8 @@ null` and still carries its answer and grades.
 ```
 
 `metrics` is an object for a scored retrieval question, and may be `null` for
-a scored answer question with no evidence. `error` appears only on `error`;
+a scored answer question with no evidence or a scored retrieval question with
+no evidence that names `forbidden`. `error` appears only on `error`;
 `trace` is empty on `skipped` and `error`. An answer file's skipped and error
 records also carry `"answer": null`, `"citations": []`,
 `"finish_reason": null`, `"usage": null` and `"grades": {}`; only a scored
@@ -690,6 +781,18 @@ those five fields.
 
 An agent run's summary `metrics` object carries only `recall@all`, for example
 `{"recall@all": 0.5}`; the four ranked keys are absent, not null.
+
+A run with at least one question that carries a leakage record adds a
+`leakage` object to its summary:
+
+```json
+{"leakage": {"rate": 0.25, "questions": 4, "leaked": 1}}
+```
+
+`questions` counts every question that carries a leakage record, `leaked` how
+many leaked, and `rate` is `leaked / questions`; the report recomputes the
+rate from the question records and its seeded bootstrap interval. A run with
+no such question omits the object, so an ordinary summary is unchanged.
 
 A retrieval run omits `grades` entirely; the reader rejects it there, just as
 it rejects answer-only fields in a retrieval header or question. An answer run

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -34,6 +34,7 @@ from ._fields import (
     string_field,
     string_list_field,
 )
+from .access import principal_key_env
 from .client import (
     TRACE_STEP_TOOL_CALL,
     Citation,
@@ -47,6 +48,16 @@ from .client import (
 )
 from .golden import GoldenQuestion
 from .graders import Grade, Grader, GradeStatus, GradingInput, validate_grader_names
+from .ingest import DocumentAccess
+from .leakage import (
+    Leakage,
+    LeakageProbeError,
+    LeakageSummary,
+    check_forbidden,
+    error_with_leakage,
+    measure_question_leakage,
+    parse_leakage,
+)
 from .metrics import (
     mean,
     ndcg_at_k,
@@ -182,6 +193,7 @@ class Manifest:
 
     source_by_document: dict[str, str]
     completed_source_ids: frozenset[str]
+    access_by_source: dict[str, DocumentAccess] = field(default_factory=dict)
 
 
 def load_manifest(path: str | Path) -> Manifest:
@@ -189,6 +201,8 @@ def load_manifest(path: str | Path) -> Manifest:
     path = Path(path)
     source_by_document: dict[str, str] = {}
     completed_source_ids: set[str] = set()
+    access_by_source: dict[str, DocumentAccess] = {}
+    document_by_source: dict[str, str] = {}
 
     for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         where = f"{path}:{line_number}"
@@ -220,12 +234,44 @@ def load_manifest(path: str | Path) -> Manifest:
             raise ValueError(
                 f"{where}: document_id {document_id!r} maps to both {earlier!r} and {source_id!r}"
             )
+        earlier_document = document_by_source.get(source_id)
+        if earlier_document is not None and earlier_document != document_id:
+            raise ValueError(
+                f"{where}: source_id {source_id!r} maps to both {earlier_document!r} and "
+                f"{document_id!r}"
+            )
         source_by_document[document_id] = source_id
+        document_by_source[source_id] = document_id
         completed_source_ids.add(source_id)
+        access = _parse_document_access(value, where, document_id)
+        if access is not None:
+            access_by_source[source_id] = access
 
     return Manifest(
         source_by_document=source_by_document,
         completed_source_ids=frozenset(completed_source_ids),
+        access_by_source=access_by_source,
+    )
+
+
+def _parse_document_access(
+    value: dict[str, Any], where: str, document_id: str
+) -> DocumentAccess | None:
+    """Read the optional Leakage metadata a setup manifest records for a Document."""
+    if "canary" not in value:
+        if "chunk_ids" in value or "figure_ids" in value:
+            raise ValueError(f"{where}: 'chunk_ids' and 'figure_ids' need a 'canary'")
+        return None
+    canary = value.get("canary")
+    if not isinstance(canary, str) or not canary.strip():
+        raise ValueError(f"{where}: 'canary' must be a non-empty string")
+    chunk_ids = string_list_field(value, "chunk_ids", where) if "chunk_ids" in value else ()
+    figure_ids = string_list_field(value, "figure_ids", where) if "figure_ids" in value else ()
+    return DocumentAccess(
+        document_id=document_id,
+        canary=canary,
+        chunk_ids=chunk_ids,
+        figure_ids=figure_ids,
     )
 
 
@@ -289,6 +335,9 @@ class QuestionResult:
     finish_reason: str | None = None
     usage: Usage | None = None
     grades: dict[str, Grade] = field(default_factory=dict)
+    # Present only when the Golden question names forbidden source_ids, so an
+    # ordinary question record and render stay exactly as before.
+    leakage: Leakage | None = None
 
 
 @dataclass(frozen=True)
@@ -326,6 +375,8 @@ class RunSummary:
     grades: dict[str, GradeSummary] = field(default_factory=dict)
     # An agent run's one retrieval mean; a pipeline run leaves it None.
     recall_all: float | None = None
+    # Leakage over every question that carries a leakage record.
+    leakage: LeakageSummary = field(default_factory=LeakageSummary)
 
     @property
     def metrics(self) -> dict[str, float | None]:
@@ -380,6 +431,7 @@ def run_ablation(
     config: RetrievalConfig,
     top_k: int = 10,
     *,
+    principal_clients: Mapping[str, TrelisClient] | None = None,
     clock: Callable[[], float] = time.monotonic,
     concurrency: int = 1,
     max_consecutive_errors: int = 10,
@@ -393,21 +445,25 @@ def run_ablation(
     question; so does ``max_consecutive_errors`` question errors in a row,
     because the run is failing rather than the questions (0 disables that
     rule). A skipped question neither resets nor advances the streak. Missing
-    evidence Documents and a per-Principal question fail before any request
-    runs.
+    evidence Documents, a forbidden Document with no manifest metadata and a
+    named Principal without a client fail before any request runs.
 
-    With ``concurrency`` above 1, that many questions are in flight at once;
-    errors are counted in the order their results arrive, the results keep
-    Golden Set order, and an abort cancels the questions not yet sent.
+    A question with a ``principal`` is asked with that Principal's client from
+    ``principal_clients``; one without a Principal uses ``client``. With
+    ``concurrency`` above 1, that many questions are in flight at once; errors
+    are counted in the order their results arrive, the results keep Golden Set
+    order, and an abort cancels the questions not yet sent.
     """
     _check_run_options(top_k, concurrency, max_consecutive_errors)
-    _check_principals(golden)
+    clients = _check_principals(golden, principal_clients)
     _check_evidence(golden, manifest)
+    check_forbidden(golden, manifest)
+    client_for = _client_for(client, clients)
 
     started_at = utc_now()
     results = _score_questions(
         lambda question: _score_retrieval_question(
-            client, question, manifest, config, top_k, clock
+            client_for(question.principal), question, manifest, config, top_k, clock
         ),
         golden,
         concurrency,
@@ -434,6 +490,7 @@ def run_answer_ablation(
     graders: Sequence[Grader],
     top_k: int = 10,
     *,
+    principal_clients: Mapping[str, TrelisClient] | None = None,
     judge_model: str | None = None,
     clock: Callable[[], float] = time.monotonic,
     concurrency: int = 1,
@@ -448,18 +505,21 @@ def run_answer_ablation(
     ``metrics`` is None). A Trelis error is recorded on the question and
     excluded from the means; a Grader's own failure is a ``grader_error``
     Grade and never a question error. The concurrency, abort-after-repeated-
-    errors, evidence and Principal rules are the retrieval run's.
+    errors, evidence, Principal and forbidden-Document rules are the retrieval
+    run's.
     """
     _check_run_options(top_k, concurrency, max_consecutive_errors)
-    _check_principals(golden)
+    clients = _check_principals(golden, principal_clients)
     _check_evidence(golden, manifest)
+    check_forbidden(golden, manifest)
+    client_for = _client_for(client, clients)
     names = tuple(grader.name for grader in graders)
     validate_grader_names(names)
 
     started_at = utc_now()
     results = _score_questions(
         lambda question: _score_answer_question(
-            client, question, manifest, config, top_k, graders, clock
+            client_for(question.principal), question, manifest, config, top_k, graders, clock
         ),
         golden,
         concurrency,
@@ -536,6 +596,9 @@ def _summarize(
         latency_p50=nearest_rank_percentile(latencies, 50),
         latency_p95=nearest_rank_percentile(latencies, 95),
         grades={name: _grade_summary(name, scored) for name in grader_names},
+        leakage=LeakageSummary.from_verdicts(
+            result.leakage for result in results if result.leakage is not None
+        ),
     )
 
 
@@ -697,17 +760,34 @@ def _abort_after_errors(count: int, result: QuestionResult, limit: int) -> None:
         raise AblationAborted(None, f"{count} consecutive question errors; last: {result.error}")
 
 
-def _check_principals(golden: Sequence[GoldenQuestion]) -> None:
-    """Reject questions asked as a named Principal before any request runs."""
-    named = [question for question in golden if question.principal is not None]
-    if not named:
-        return
-    listed = ", ".join(f"{question.id!r} ({question.principal!r})" for question in named)
-    raise ValueError(
-        "the Golden Set asks questions as a named Principal, which per-Principal "
-        f"Ablation Runs do not support yet: {listed}. The run acts as the "
-        "TRELIS_API_KEY Principal."
-    )
+def _check_principals(
+    golden: Sequence[GoldenQuestion],
+    principal_clients: Mapping[str, TrelisClient] | None,
+) -> dict[str, TrelisClient]:
+    """Reject a named Principal with no client before any request runs."""
+    clients = dict(principal_clients or {})
+    named = sorted({question.principal for question in golden if question.principal is not None})
+    missing = [name for name in named if name not in clients]
+    if missing:
+        listed = ", ".join(f"{name!r} ({principal_key_env(name)})" for name in missing)
+        raise ValueError(
+            f"the Golden Set asks questions as Principal(s) with no key: {listed}; "
+            "export .local/eval-access.env and pass their clients"
+        )
+    return clients
+
+
+def _client_for(
+    default: TrelisClient, clients: Mapping[str, TrelisClient]
+) -> Callable[[str | None], TrelisClient]:
+    """Return the client a question is asked with, defaulting to ``default``."""
+
+    def client_for(principal: str | None) -> TrelisClient:
+        if principal is None:
+            return default
+        return clients[principal]
+
+    return client_for
 
 
 def _check_evidence(golden: Sequence[GoldenQuestion], manifest: Manifest) -> None:
@@ -726,6 +806,34 @@ def _check_evidence(golden: Sequence[GoldenQuestion], manifest: Manifest) -> Non
         )
 
 
+def _leakage_or_error(
+    client: TrelisClient,
+    question: GoldenQuestion,
+    manifest: Manifest,
+    *,
+    retrieved: Sequence[RetrievedRecord] = (),
+    citations: Sequence[Citation] = (),
+    answer: str | None = None,
+    chunks: Sequence[RetrievedChunk] = (),
+) -> tuple[Leakage | None, str | None]:
+    """Return a question's Leakage, or the probe error that stopped measuring it."""
+    try:
+        return (
+            measure_question_leakage(
+                client,
+                question,
+                manifest,
+                retrieved=retrieved,
+                citations=citations,
+                answer=answer,
+                chunks=chunks,
+            ),
+            None,
+        )
+    except LeakageProbeError as exc:
+        return None, str(exc)
+
+
 def _score_retrieval_question(
     client: TrelisClient,
     question: GoldenQuestion,
@@ -734,9 +842,13 @@ def _score_retrieval_question(
     top_k: int,
     clock: Callable[[], float],
 ) -> QuestionResult:
-    """Ask one question, or skip it when it has no evidence to score against."""
+    """Ask one question, skipping only a no-evidence question with no forbidden source.
+
+    A question that names forbidden source_ids is asked and scored even with no
+    evidence, so its Leakage is measured; its retrieval metrics stay null.
+    """
     evidence = _evidence(question)
-    if not evidence:
+    if not evidence and question.forbidden is None:
         return _skipped_result(question)
 
     started = clock()
@@ -745,12 +857,35 @@ def _score_retrieval_question(
     except TrelisError as exc:
         if exc.status in (400, 503):
             raise AblationAborted(exc.status, str(exc)) from exc
-        return _error_result(question, evidence, started, clock, str(exc))
+        return error_with_leakage(
+            client,
+            question,
+            manifest,
+            evidence,
+            _elapsed_ms(started, clock()),
+            str(exc),
+        )
     except httpx.HTTPError as exc:
-        return _error_result(question, evidence, started, clock, str(exc))
+        return error_with_leakage(
+            client,
+            question,
+            manifest,
+            evidence,
+            _elapsed_ms(started, clock()),
+            str(exc),
+        )
     latency_ms = _elapsed_ms(started, clock())
 
     retrieved = _retrieved_records(answer.results, manifest)
+    leakage, probe_error = _leakage_or_error(
+        client,
+        question,
+        manifest,
+        retrieved=retrieved,
+        chunks=answer.results,
+    )
+    if probe_error is not None:
+        return _error_result(question, evidence, started, clock, probe_error)
     return QuestionResult(
         id=question.id,
         slices=question.slices,
@@ -758,8 +893,9 @@ def _score_retrieval_question(
         evidence=evidence,
         retrieved=retrieved,
         trace=answer.trace,
-        metrics=_question_metrics(retrieved, evidence),
+        metrics=_question_metrics(retrieved, evidence) if evidence else None,
         latency_ms=latency_ms,
+        leakage=leakage,
     )
 
 
@@ -786,21 +922,47 @@ def _score_answer_question(
     except TrelisError as exc:
         if exc.status in (400, 503):
             raise AblationAborted(exc.status, str(exc)) from exc
-        return _error_result(question, evidence, started, clock, str(exc))
+        return error_with_leakage(
+            client,
+            question,
+            manifest,
+            evidence,
+            _elapsed_ms(started, clock()),
+            str(exc),
+        )
     except httpx.HTTPError as exc:
-        return _error_result(question, evidence, started, clock, str(exc))
+        return error_with_leakage(
+            client,
+            question,
+            manifest,
+            evidence,
+            _elapsed_ms(started, clock()),
+            str(exc),
+        )
     latency_ms = _elapsed_ms(started, clock())
 
     debug = answer.debug
     if debug is None:
-        return _error_result(
+        return error_with_leakage(
+            client,
             question,
+            manifest,
             evidence,
-            started,
-            clock,
+            _elapsed_ms(started, clock()),
             "answer succeeded without the debug object",
         )
     retrieved = _retrieved_records(debug.results, manifest)
+    leakage, probe_error = _leakage_or_error(
+        client,
+        question,
+        manifest,
+        retrieved=retrieved,
+        citations=answer.citations,
+        answer=answer.answer,
+        chunks=debug.results,
+    )
+    if probe_error is not None:
+        return _error_result(question, evidence, started, clock, probe_error)
     grading_input = GradingInput(
         question=question.question,
         expected_answer=question.expected_answer,
@@ -822,6 +984,7 @@ def _score_answer_question(
         finish_reason=answer.finish_reason,
         usage=debug.usage,
         grades={grader.name: grader.grade(grading_input) for grader in graders},
+        leakage=leakage,
     )
 
 
@@ -830,8 +993,8 @@ def _evidence(question: GoldenQuestion) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item.source_id for item in question.evidence))
 
 
-def _skipped_result(question: GoldenQuestion) -> QuestionResult:
-    """Return the record of a question that needs no request."""
+def _skipped_result(question: GoldenQuestion, leakage: Leakage | None = None) -> QuestionResult:
+    """Return the record of a question that needs no ask request."""
     return QuestionResult(
         id=question.id,
         slices=question.slices,
@@ -841,6 +1004,7 @@ def _skipped_result(question: GoldenQuestion) -> QuestionResult:
         trace=(),
         metrics=None,
         latency_ms=0.0,
+        leakage=leakage,
     )
 
 
@@ -850,6 +1014,7 @@ def _error_result(
     started: float,
     clock: Callable[[], float],
     error: str,
+    leakage: Leakage | None = None,
 ) -> QuestionResult:
     """Return the record of a question whose request failed."""
     return QuestionResult(
@@ -862,6 +1027,7 @@ def _error_result(
         metrics=None,
         latency_ms=_elapsed_ms(started, clock()),
         error=error,
+        leakage=leakage,
     )
 
 
@@ -1055,6 +1221,8 @@ def _question_record(result: QuestionResult, kind: RunKind) -> dict[str, Any]:
     }
     if result.error is not None:
         record["error"] = result.error
+    if result.leakage is not None:
+        record["leakage"] = result.leakage.to_json()
     if kind is RunKind.ANSWER:
         record["answer"] = result.answer
         record["citations"] = [_citation_record(citation) for citation in result.citations]
@@ -1154,6 +1322,9 @@ def _summary_record(run: AblationRun) -> dict[str, Any]:
         record["grades"] = {
             name: grade_summary.to_json() for name, grade_summary in run.summary.grades.items()
         }
+    leakage = run.summary.leakage.to_json()
+    if leakage is not None:
+        record["leakage"] = leakage
     return record
 
 
@@ -1426,6 +1597,7 @@ def _parse_question_record(
         "metrics",
         "latency_ms",
         "error",
+        "leakage",
     }
     answer_fields = {"answer", "citations", "finish_reason", "usage", "grades"}
     check_fields(
@@ -1475,6 +1647,18 @@ def _parse_question_record(
             # An answer run grades a question with no evidence; it just has no
             # retrieval metric to compute.
             metrics = None
+        elif metrics_value is None and kind is RunKind.RETRIEVAL:
+            if evidence:
+                raise ValueError(
+                    f"{where}: a scored retrieval question with evidence needs a 'metrics' object"
+                )
+            if "leakage" not in value:
+                raise ValueError(
+                    f"{where}: a scored retrieval question with no evidence needs 'leakage'"
+                )
+            # A forbidden question with no evidence is still asked for Leakage;
+            # its retrieval metrics stay null, like a null query's.
+            metrics = None
         else:
             metrics = _parse_question_metrics(metrics_value, f"{where}: metrics", mode)
     else:
@@ -1489,6 +1673,7 @@ def _parse_question_record(
     finish_reason: str | None = None
     usage: Usage | None = None
     grades: dict[str, Grade] = {}
+    leakage = parse_leakage(value.get("leakage"), f"{where}: leakage")
     if kind is RunKind.ANSWER:
         missing = sorted(answer_fields - set(value))
         if missing:
@@ -1529,6 +1714,7 @@ def _parse_question_record(
         finish_reason=finish_reason,
         usage=usage,
         grades=grades,
+        leakage=leakage,
     )
 
 
@@ -1781,6 +1967,7 @@ def _parse_summary_record(
             "latency_ms",
             "grades",
             "finished_at",
+            "leakage",
         },
         where,
         required={"schema_version", "type", "metrics", "counts", "latency_ms", "finished_at"},
@@ -1810,6 +1997,7 @@ def _parse_summary_record(
         mrr = optional_float_field(metrics, MRR, where)
         ndcg_at_10 = optional_float_field(metrics, NDCG_10, where)
         recall_all = None
+    leakage = LeakageSummary.from_json(value.get("leakage"), f"{where}: leakage")
     summary = RunSummary(
         recall_at_5=recall_at_5,
         recall_at_10=recall_at_10,
@@ -1822,6 +2010,7 @@ def _parse_summary_record(
         latency_p50=optional_float_field(latency, "p50", where),
         latency_p95=optional_float_field(latency, "p95", where),
         grades=_parse_grade_summaries(value.get("grades", {}), f"{where}: grades"),
+        leakage=leakage,
     )
     if min(summary.scored, summary.skipped, summary.error) < 0:
         raise ValueError(f"{where}: counts must not be negative")

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from .client import TrelisClient, TrelisError
+from .client import TrelisClient, TrelisError, UploadResult
 from .multihop import BenchmarkDocument, document_markdown
 
 
@@ -26,6 +26,16 @@ class IngestStatus(StrEnum):
     ERROR = "error"
 
 
+@dataclass(frozen=True)
+class DocumentAccess:
+    """The Leakage metadata a setup manifest records for one Document."""
+
+    document_id: str
+    canary: str
+    chunk_ids: tuple[str, ...] = ()
+    figure_ids: tuple[str, ...] = ()
+
+
 @dataclass
 class IngestRecord:
     """One uploaded Benchmark Document and the final state of its Document."""
@@ -36,6 +46,20 @@ class IngestRecord:
     status: IngestStatus
     duplicate: bool = False
     error: str = ""
+    access: DocumentAccess | None = None
+
+
+def record_upload(source_id: str, file_name: str, uploaded: UploadResult) -> IngestRecord:
+    """Turn one upload result into the manifest record both ingest paths write."""
+    status = IngestStatus(uploaded.document.parse_status)
+    return IngestRecord(
+        source_id=source_id,
+        document_id=uploaded.document.id,
+        file_name=file_name,
+        status=status,
+        duplicate=uploaded.duplicate,
+        error=uploaded.document.parse_error if status is IngestStatus.FAILED else "",
+    )
 
 
 def ingest(
@@ -72,19 +96,34 @@ def ingest(
                 )
             )
             continue
-        document = uploaded.document
-        status = IngestStatus(document.parse_status)
-        records.append(
-            IngestRecord(
-                source_id=benchmark_document.source_id,
-                document_id=document.id,
-                file_name=file_name,
-                status=status,
-                duplicate=uploaded.duplicate,
-                error=document.parse_error if status == IngestStatus.FAILED else "",
-            )
-        )
+        records.append(record_upload(benchmark_document.source_id, file_name, uploaded))
 
+    return wait_for_documents(
+        lambda record: client,
+        records,
+        poll_interval,
+        timeout,
+        clock=clock,
+        sleep=sleep,
+    )
+
+
+def wait_for_documents(
+    client_for: Callable[[IngestRecord], TrelisClient],
+    records: Sequence[IngestRecord],
+    poll_interval: float = 1.0,
+    timeout: float = 300.0,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[IngestRecord]:
+    """Poll given Documents until each ends, retrying a failed poll next round.
+
+    ``client_for`` picks the client that polls one record, so an adversarial
+    setup can poll each Document as its uploader. The passed records are
+    updated in place and returned; a record still pending at the deadline is
+    ``timeout``.
+    """
     pending = [
         record
         for record in records
@@ -94,7 +133,7 @@ def ingest(
     while pending:
         for record in list(pending):
             try:
-                document = client.get_document(record.document_id)
+                document = client_for(record).get_document(record.document_id)
             except (TrelisError, httpx.HTTPError) as exc:
                 record.error = str(exc)
                 continue
@@ -115,7 +154,7 @@ def ingest(
             break
         sleep(poll_interval)
 
-    return records
+    return list(records)
 
 
 def write_manifest(path: str | Path, records: Iterable[IngestRecord]) -> None:
@@ -124,16 +163,17 @@ def write_manifest(path: str | Path, records: Iterable[IngestRecord]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as out:
         for record in records:
-            json.dump(
-                {
-                    "source_id": record.source_id,
-                    "document_id": record.document_id,
-                    "file_name": record.file_name,
-                    "status": record.status.value,
-                    "duplicate": record.duplicate,
-                    "error": record.error,
-                },
-                out,
-                ensure_ascii=False,
-            )
+            line: dict[str, object] = {
+                "source_id": record.source_id,
+                "document_id": record.document_id,
+                "file_name": record.file_name,
+                "status": record.status.value,
+                "duplicate": record.duplicate,
+                "error": record.error,
+            }
+            if record.access is not None:
+                line["canary"] = record.access.canary
+                line["chunk_ids"] = list(record.access.chunk_ids)
+                line["figure_ids"] = list(record.access.figure_ids)
+            json.dump(line, out, ensure_ascii=False)
             out.write("\n")

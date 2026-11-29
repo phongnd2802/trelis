@@ -70,6 +70,8 @@ TOOL_CALLS = "tool_calls"
 """The estimate key of the mean number of tool_call trace steps."""
 MAX_STEPS_SHARE = "max_steps_share"
 """The estimate key of the share of answers that hit the agent step limit."""
+LEAKAGE_RATE = "leakage_rate"
+"""The estimate key of the share of scored forbidden questions that leaked."""
 
 _MEASURED_MODEL_MODES = frozenset({ModelMode.LIVE, ModelMode.PASSTHROUGH})
 
@@ -125,6 +127,7 @@ class MatrixRow:
     grader_outcomes: dict[str, GradeOutcomes]
     estimates: dict[str, MetricEstimate | None]
     cost: CostObservations = CostObservations()
+    has_leakage: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,7 @@ class SliceRow:
     graders: frozenset[str]
     grader_outcomes: dict[str, GradeOutcomes]
     estimates: dict[str, MetricEstimate | None]
+    has_leakage: bool = False
 
 
 @dataclass(frozen=True)
@@ -233,11 +237,14 @@ def build_matrix(
         metric_values, latencies, grader_outcomes = _observations(
             run.questions, grader_names, run_graders, metric_names
         )
+        leakage_values, has_leakage = _leakage_observations(run.questions)
         series: list[_Series] = [
             *_mean_series(metric_values, grader_outcomes),
             (LATENCY_P50, latencies, _resample_percentile(50)),
             (LATENCY_P95, latencies, _resample_percentile(95)),
         ]
+        if has_leakage:
+            series.append((LEAKAGE_RATE, leakage_values, _resample_mean))
         if run.mode is AnswerMode.AGENT:
             series += [
                 (STEPS, _step_count_values(run, TRACE_STEP_AGENT_STEP), _resample_mean),
@@ -272,6 +279,7 @@ def build_matrix(
                 grader_outcomes=grader_outcomes,
                 estimates=estimates,
                 cost=cost,
+                has_leakage=has_leakage,
             )
         )
 
@@ -281,6 +289,10 @@ def build_matrix(
             slice_metric_values, _, slice_outcomes = _observations(
                 questions, grader_names, run_graders, metric_names
             )
+            slice_leakage_values, slice_has_leakage = _leakage_observations(questions)
+            slice_series = _mean_series(slice_metric_values, slice_outcomes)
+            if slice_has_leakage:
+                slice_series.append((LEAKAGE_RATE, slice_leakage_values, _resample_mean))
             slice_rows[name].append(
                 SliceRow(
                     config=config,
@@ -290,12 +302,13 @@ def build_matrix(
                     graders=run_graders,
                     grader_outcomes=slice_outcomes,
                     estimates=_row_estimates(
-                        _mean_series(slice_metric_values, slice_outcomes),
+                        slice_series,
                         grader_names,
                         key_parts=(str(seed), config, name),
                         resamples=resamples,
                         confidence=confidence,
                     ),
+                    has_leakage=slice_has_leakage,
                 )
             )
 
@@ -357,6 +370,14 @@ def _observations(
         name: grade_outcomes(results, name) for name in grader_names if name in run_graders
     }
     return metric_values, latencies, grader_outcomes
+
+
+def _leakage_observations(results: Sequence[QuestionResult]) -> tuple[list[float], bool]:
+    """Return the 1/0 Leakage values and whether any question carried a record."""
+    values = [
+        1.0 if result.leakage.leaked else 0.0 for result in results if result.leakage is not None
+    ]
+    return values, any(result.leakage is not None for result in results)
 
 
 def _token_values(run: AblationRun) -> list[float]:
@@ -462,7 +483,7 @@ def _row_estimates(
         )
         for name, observations, statistic in series
     }
-    for name in (*METRIC_NAMES, RECALL_ALL):
+    for name in (*METRIC_NAMES, RECALL_ALL, LEAKAGE_RATE):
         estimates.setdefault(name, None)
     for name in grader_names:
         estimates.setdefault(name, None)
@@ -847,6 +868,11 @@ def _has_agent_rows(rows: Sequence[MatrixRow]) -> bool:
     return any(row.mode is AnswerMode.AGENT for row in rows)
 
 
+def _has_leakage_rows(rows: Sequence[MatrixRow]) -> bool:
+    """Say whether any row carries Leakage data, which adds the column."""
+    return any(row.has_leakage for row in rows)
+
+
 def _mode_cell(
     name: str,
     applies_to: AnswerMode,
@@ -880,6 +906,20 @@ def _tokens_cell(row: MatrixRow) -> str:
     if row.kind is not RunKind.ANSWER:
         return "—"
     return _format_one_decimal(row.estimates.get(TOKENS))
+
+
+def _leakage_cell(row: MatrixRow) -> str:
+    """Return a Leakage rate cell; a row with no forbidden question is a dash."""
+    if not row.has_leakage:
+        return "—"
+    return _format_metric(row.estimates.get(LEAKAGE_RATE))
+
+
+def _slice_leakage_cell(row: SliceRow) -> str:
+    """Return a Slice Leakage cell; no question or no data in the Slice is a dash."""
+    if row.questions == 0 or not row.has_leakage:
+        return "—"
+    return _format_metric(row.estimates.get(LEAKAGE_RATE))
 
 
 def _cost_cell(row: MatrixRow) -> str:
@@ -958,12 +998,19 @@ _AGENT_NOTE = (
     f"finish_reason is {FINISH_REASON_MAX_STEPS}."
 )
 
+_LEAKAGE_NOTE = (
+    "Leakage rate is the share of questions carrying a leakage record that leaked "
+    "any part of a Restricted Document; lower is better, and the target is 0."
+)
+
 
 def _notes(matrix: AblationMatrix) -> list[str]:
     """Return the notes both renderers put under the main matrix."""
     notes = []
     if _has_agent_rows(matrix.rows):
         notes.append(_AGENT_NOTE)
+    if _has_leakage_rows(matrix.rows):
+        notes.append(_LEAKAGE_NOTE)
     if _latency_gated(matrix.rows):
         notes.append(_LATENCY_NOTE)
     if matrix.currency is None:
@@ -1039,6 +1086,8 @@ def _columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[MatrixRow], s
     ]
     if agent_rows:
         columns.append((RECALL_ALL_LABEL, _mode_cell(RECALL_ALL, AnswerMode.AGENT, _format_metric)))
+    if _has_leakage_rows(matrix.rows):
+        columns.append(("Leakage rate", _leakage_cell))
     columns += [(grader_label(name), _grader_cell(name)) for name in matrix.graders]
     if agent_rows:
         columns += [
@@ -1092,6 +1141,8 @@ def _slice_columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[SliceRo
                 _dash_without_questions(_mode_cell(RECALL_ALL, AnswerMode.AGENT, _format_metric)),
             )
         )
+    if _has_leakage_rows(matrix.rows):
+        columns.append(("Leakage rate", _slice_leakage_cell))
     columns += [(grader_label(name), _slice_grader_cell(name)) for name in matrix.graders]
     columns.append(("Scored", _dash_without_questions(lambda row: str(row.scored))))
     return tuple(columns)

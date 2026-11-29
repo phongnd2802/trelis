@@ -415,6 +415,28 @@ class TrelisClient:
         response = self._request("GET", f"/documents/{quote(document_id, safe='')}")
         return self._document(self._data(response), response.status_code)
 
+    def replace_access_list(
+        self,
+        document_id: str,
+        principals: Sequence[str] = (),
+        groups: Sequence[str] = (),
+    ) -> Document:
+        """Replace a Document's whole Access List through PUT .../access_list."""
+        response = self._request(
+            "PUT",
+            f"/documents/{quote(document_id, safe='')}/access_list",
+            json={"principals": list(principals), "groups": list(groups)},
+        )
+        return self._document(self._data(response), response.status_code)
+
+    def probe_status(self, method: str, path: str) -> int:
+        """Return one request's HTTP status without reading its success envelope.
+
+        The Leakage probes only distinguish 404 from anything else, so a 200
+        file body or an error envelope needs no parsing.
+        """
+        return self._request(method, path).status_code
+
     def get_chunk(self, chunk_id: str) -> Chunk:
         """Read one Chunk, and its source text, from GET /chunks/{id}."""
         response = self._request("GET", f"/chunks/{quote(chunk_id, safe='')}")

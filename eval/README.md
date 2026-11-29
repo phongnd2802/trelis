@@ -2,9 +2,12 @@
 
 A separate Python program that measures Trelis from the outside
 ([ADR-0001](../docs/adr/0001-external-python-eval-harness.md)). It talks to
-a running Trelis through the public HTTP API as one Principal, with that
+a running Trelis through the public HTTP API, asking each question as that
+Golden question's Principal (or the run's default Principal), with that
 Principal's API key, so every run exercises the same path a real client takes.
-It never imports Go code, reads Postgres or calls the admin CLI; results are
+The Python harness never imports Go code, reads Postgres or calls the admin
+CLI; `scripts/eval-access-setup.sh` is the one operator step that does, to
+create the adversarial set's Principals, Groups and keys. Results are
 versioned files, not server state.
 
 The harness fetches the MultiHop-RAG Benchmark Corpus, ingests a subset as
@@ -13,8 +16,9 @@ scores Ablation Runs under Retrieval Configs with Recall@5, Recall@10, MRR and
 nDCG@10. Answer Ablation Runs also grade each answer with a Grader:
 correctness, faithfulness and citation precision. `calibrate label` collects
 human labels for a sample of answers, and the report measures each judge-based
-Grader's agreement and Cohen's kappa against them. It also runs an
-OpenAI-compatible record/replay proxy so paid model calls are recorded once
+Grader's agreement and Cohen's kappa against them. It also sets up a versioned
+adversarial access set, asks it as its Principals and measures Leakage, and runs
+an OpenAI-compatible record/replay proxy so paid model calls are recorded once
 and replayed for free.
 
 Terms are the ones in [GLOSSARY.md](../GLOSSARY.md): Corpus, Benchmark
@@ -45,8 +49,10 @@ go run ./cmd/server -config config/trelis.yaml admin key create eval-runner
 With a built binary the same commands are
 `bin/trelis -config config/trelis.yaml admin ...`.
 
-Export the key in the shell that runs the harness. It is read from
-`TRELIS_API_KEY` only, never from a flag, so it stays out of shell history:
+Export the key in the shell that runs the harness. The default Principal's key
+is read from `TRELIS_API_KEY` only, never from a flag, so it stays out of shell
+history; a named Principal's key is read from `TRELIS_EVAL_KEY_<NAME>` only (see
+[the adversarial access set](#run-the-adversarial-access-set)):
 
 ```sh
 export TRELIS_API_KEY='<key>'
@@ -260,6 +266,76 @@ proxy already routes any `[a-z]+` role, so it needs no change. The harness
 still requires a non-empty `TRELIS_EVAL_JUDGE_API_KEY` in replay, because it
 always sends an `Authorization` header; the proxy ignores its value when no
 upstream is called.
+
+## Run the adversarial access set
+
+[`eval/adversarial/access-v1/`](adversarial/access-v1/) is a versioned set of
+Principals, Groups, Restricted Documents and questions for measuring Leakage.
+Its README explains the attack Slices and the versioning rule; the metric and
+its probes are in
+[docs/metrics.md](docs/metrics.md#leakage-rate).
+
+First create the set's Principals, Groups and membership through the admin
+CLI. It is idempotent, prints no key, and writes one fresh key per Principal to
+`.local/eval-access.env`:
+
+```sh
+# Needs the dev database from `make dev-up` and a running Trelis at
+# TRELIS_BASE_URL (default http://localhost:8080) for GET /me; uses bin/trelis
+# from `make build`, falls back to `go run ./cmd/server`, or set TRELIS_BIN.
+scripts/eval-access-setup.sh --set eval/adversarial/access-v1
+set -a; . .local/eval-access.env; set +a
+```
+
+The run still requires `TRELIS_API_KEY`, the default Principal's key, even
+though this set names a Principal on every question; export the `eval`
+Principal's key from `.local/eval.env`. The per-Principal keys are read only
+from `TRELIS_EVAL_KEY_<NAME>`; nothing takes a key from a flag.
+
+Upload the set and write its manifest. This uploads each Document as its
+uploader, grants a `revoked_access` asker before the `PUT` that removes them,
+converges every Access List, waits for ingest, and records each Document's
+canary and the Chunk ids it found as the uploader:
+
+```sh
+uv run --project eval trelis-eval adversarial setup \
+  --set eval/adversarial/access-v1 \
+  --manifest-out eval/data/adversarial/access-v1-manifest.jsonl
+```
+
+`--config` chooses the Retrieval Techniques used only to learn those Chunk ids
+(default `dense`); if Trelis has an embedding model configured, ingest already
+needs it. The manifest lives under the gitignored `eval/data/`, because it
+names that stack's Document and Chunk ids.
+
+Then ask the set as each Principal. An answer run measures every question,
+including the direct and revoked ones with no readable evidence:
+
+```sh
+uv run --project eval trelis-eval answer run \
+  --golden eval/adversarial/access-v1/golden.jsonl \
+  --manifest eval/data/adversarial/access-v1-manifest.jsonl \
+  --config bm25+dense \
+  --graders correctness \
+  --model-mode live
+```
+
+A retrieval run also works and asks each question as its Principal; it asks
+every forbidden question even with no readable evidence, recording it scored
+with `metrics: null`, so its Leakage rate covers the whole set. Only a
+no-evidence question that names no forbidden source is skipped. `correctness`
+falls back to the judge for an answer the normalized match cannot score, so
+configure the judge as in [Run an answer ablation](#run-an-answer-ablation);
+build the report from the results as usual:
+
+```sh
+uv run --project eval trelis-eval report eval/runs
+```
+
+The matrix gains a `Leakage rate` column, in the main table and every Slice
+table, as soon as any row carries Leakage data. Lower is better, and the target
+is 0. Trelis has no Figures route yet (#106), so this set records no Figure
+ids and the figures probe runs zero times; the probe path and its test remain.
 
 ## Calibrate the judge
 
