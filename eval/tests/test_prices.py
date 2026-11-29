@@ -117,6 +117,47 @@ def test_generate_model_reads_the_generate_trace_step():
     assert generate_model(()) is None
 
 
+def test_generate_model_reads_an_agent_step_when_there_is_no_generate_step():
+    trace = (
+        TraceStep(
+            step="agent_step",
+            technique=None,
+            duration_ms=5,
+            model=CHAT,
+            candidates=None,
+        ),
+        TraceStep(
+            step="tool_call",
+            technique=None,
+            duration_ms=1,
+            model=None,
+            candidates=None,
+            tool="chunk_search",
+        ),
+    )
+
+    assert generate_model(trace) == CHAT
+
+
+def test_question_cost_prices_an_agent_answer_from_its_agent_step_model():
+    prices = PriceTable(
+        currency="USD",
+        models={CHAT: ModelPrice(input_per_million=0.27, output_per_million=1.10)},
+    )
+    trace = (
+        TraceStep(
+            step="agent_step",
+            technique=None,
+            duration_ms=5,
+            model=CHAT,
+            candidates=None,
+        ),
+    )
+    usage = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert question_cost(usage, trace, prices) == pytest.approx(0.00027 + 0.00055)
+
+
 def test_question_cost_is_priced_by_the_generate_steps_model():
     prices = PriceTable(
         currency="USD",

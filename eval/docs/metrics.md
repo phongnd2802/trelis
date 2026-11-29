@@ -1,9 +1,11 @@
 # Retrieval metrics and Ablation Run results
 
 One Ablation Run scores a Golden Set under one Retrieval Config through
-`POST /retrieve`. This document defines the metrics and the versioned JSONL
-file each run writes. The terms are the ones in
-[GLOSSARY.md](../../GLOSSARY.md).
+`POST /retrieve`, or asks every question through `POST /answer` and grades the
+answers. An answer config whose name starts with `agent:` runs an Agent Answer;
+the part after the prefix is the `retrieval_config` its `chunk_search` tool
+uses. This document defines the metrics and the versioned JSONL file each run
+writes. The terms are the ones in [GLOSSARY.md](../../GLOSSARY.md).
 
 ## Relevance is at Document level
 
@@ -38,6 +40,23 @@ Recall@k = |{source_id in ranked[1:k]} ∩ R| / |R|
 Each relevant Document counts once even if several of its Chunks are in the
 top `k`. A `k` larger than the ranked list is allowed: the whole list is used,
 which is the natural reading of "retrieved so far".
+
+### Recall over every source (`recall@all`)
+
+An Agent Answer's sources are not a ranked list: each Chunk its tools returned
+is numbered in the order it first appeared, and a Chunk a `document_read`
+returned carries no score or rank. An agent question is therefore scored with
+one retrieval metric, `recall@all`: Recall over the whole source list at
+Document level.
+
+```
+recall@all = |{source_id in ranked} ∩ R| / |R|
+```
+
+Each relevant Document counts once, however many of its Chunks the agent saw.
+Recall@5, Recall@10, MRR and nDCG@10 are not computed for an agent question:
+there is no rank to cut off, and reciprocal rank would depend on an ordering
+the agent did not produce.
 
 ### MRR
 
@@ -83,7 +102,8 @@ mean and both latencies are `null`, not `0`, so "nothing measured" is not
 mistaken for a score of zero.
 
 An answer run's summary also records, per Grader, the mean over the `ok`
-grades and the counts of `ok`, `grader_error` and `not_applicable`. A Grader
+grades and the counts of `ok`, `grader_error` and `not_applicable`. An agent
+run's summary `metrics` object carries only the mean `recall@all`. A Grader
 with no `ok` grade has a `null` mean and keeps its counts. The mean never
 includes a `grader_error`, a `not_applicable` or a question that errored.
 
@@ -106,12 +126,13 @@ a percentile bootstrap over the observations that estimate uses:
 - each resample draws its observations with replacement at the same size: the
   scored questions for a retrieval metric, the `ok` Grades for a Grader, the
   scored questions' per-call `latency_ms` for latency, the scored answer
-  questions' `total_tokens` for Tokens, and the `(cost, correctness score)`
-  pairs for Cost per Correct Answer;
+  questions' `total_tokens` for Tokens, the scored answers' step counts for
+  Steps and Tool calls, their `max_steps` flags for Max steps, and the
+  `(cost, correctness score)` pairs for Cost per Correct Answer;
 - the statistic is computed on every resample: the mean for Recall@5,
-  Recall@10, MRR, nDCG@10, each Grader and Tokens, the nearest-rank percentile
-  for latency, and the ratio of mean cost to mean correctness for Cost per
-  Correct Answer;
+  Recall@10, MRR, nDCG@10, `recall@all`, Steps, Tool calls, Max steps, each
+  Grader and Tokens, the nearest-rank percentile for latency, and the ratio of
+  mean cost to mean correctness for Cost per Correct Answer;
 - the resample statistics are sorted, and the bounds are the values at rank
   `ceil(q * resamples)` (1-based, at least 1) for `q = 0.025` and
   `q = 0.975`, computed with exact integer arithmetic. The tail is rounded
@@ -271,8 +292,20 @@ nDCG@10, one column per Grader present in the report, latency p50 and p95,
 Tokens and Cost per Correct Answer, each estimate as `point [low, high]`, then
 the scored, skipped and error counts and the run's `concurrency`. The Grader
 columns are the names in the report's answer runs, in registry order, with
-unknown names sorted after them; each column uses the Grader's label. A Grader
-cell is the mean over its `ok` scores with the same seeded bootstrap interval,
+unknown names sorted after them; each column uses the Grader's label.
+
+When at least one row is an Agent Answer, the matrix adds `Recall (all
+sources)`, `Steps`, `Tool calls` and `Max steps`. `Recall (all sources)` is the
+seeded bootstrap mean of the question's `recall@all`; the four ranked columns
+show `—` on an agent row, and `Recall (all sources)` shows `—` on a pipeline
+row. `Steps` is the mean number of `agent_step` trace steps per scored answer
+and `Tool calls` the mean number of `tool_call` steps. `Max steps` is the share
+of scored answers whose `finish_reason` is `"max_steps"`. Each carries the same
+seeded bootstrap interval as every other metric. Without an agent row, none of
+these columns appears and the render is exactly the one built before agent
+support. A note under the matrix says why agent rows have no ranked metrics.
+
+A Grader cell is the mean over its `ok` scores with the same seeded bootstrap interval,
 followed by its `grader_error` and `not_applicable` counts, each part only when
 it is non-zero: `0.720 [0.660, 0.780] · 3 errors · 5 n/a` (`1 error` singular).
 A row that lacks that Grader, and a retrieval row, shows `—`; an answer row
@@ -302,16 +335,18 @@ only at the same one.
 
 ## Tokens and Cost per Correct Answer
 
-**Tokens** is the mean `total_tokens` per scored answer question: the chat
-call whose usage Trelis reports in the answer's debug object. A retrieval run
+**Tokens** is the mean `total_tokens` per scored answer question: every chat
+call whose usage Trelis sums in the answer's debug object. A retrieval run
 made no chat call, so its Tokens cell is `—`; an answer run with no scored
 question shows `n/a`. The interval is the seeded bootstrap mean, keyed
 `tokens`.
 
 **Cost per Correct Answer** is what a Retrieval Config spends per question
 divided by the share of questions it answers correctly
-([GLOSSARY](../../GLOSSARY.md)). One question's cost prices the `generate`
-trace step's model with the price table:
+([GLOSSARY](../../GLOSSARY.md)). One question's cost prices every chat call
+the answer made at the model that generated it: the `generate` trace step's
+model for a Pipeline Answer, or the first `agent_step`'s for an Agent Answer
+(the retrieval chat calls use the same `models.chat` role):
 
 ```
 cost = prompt_tokens × input_per_million / 1e6
@@ -344,12 +379,16 @@ shows `—` without a note, because there is no cost to explain.
 The currency is part of the header, `Cost per Correct Answer (USD)`, and comes
 from the price table. `eval/prices.toml` is the committed table: a
 `currency` and one `[models."<name>"]` table per model, whose key must equal
-the `generate` step's `model` exactly. Prices are configuration, not code;
-each committed entry names its source and the date it was read.
+the `generate` or `agent_step` step's `model` exactly. Prices are
+configuration, not code; each committed entry names its source and the date it
+was read.
 
-Cost covers **only the generate call**, because Trelis's debug object reports
-only the chat call's usage. Embedding, rerank and the judge are not included;
-the judge is eval cost, not the config's cost.
+Cost covers **every chat call the answer made**, as Trelis's debug usage
+reports: a Pipeline Answer's `generate` call and the query rewrite,
+decomposition and HyDE calls its retrieval makes; an Agent Answer's
+`agent_step` calls and the retrieval calls its `chunk_search` tool makes.
+Embedding, rerank and the judge are not included; the judge is eval cost, not
+the config's cost.
 
 ## Slices in the report
 
@@ -432,8 +471,9 @@ right or wrong. Such a question is recorded as `skipped`: no request is made,
 no metric is computed, and it is excluded from the means but counted in the
 summary.
 
-An answer run asks every question, including a `null_query`, and grades its
-answer, because "insufficient information" is a real answer to score. A
+An answer run, pipeline or agent, asks every question, including a
+`null_query`, and grades its answer, because "insufficient information" is a
+real answer to score. A
 scored answer with no evidence has `metrics: null` (there is nothing to
 compute retrieval metrics against) and still contributes to the correctness
 mean; a retrieval run never has a scored question without metrics. `skipped`
@@ -484,8 +524,10 @@ error message) and the results file.
 ## JSONL schema, version 2
 
 One Ablation Run writes one file at
-`<out-dir>/<run-id>/<config-name>.jsonl`. Every line is one JSON object, no
-blank lines, and every line carries `"schema_version": 2` and a `"type"`:
+`<out-dir>/<run-id>/<config-name>.jsonl`; an agent config's `:` becomes `-`,
+so `agent:bm25+dense` writes `agent-bm25+dense.jsonl`. Every line is one JSON
+object, no blank lines, and every line carries `"schema_version": 2` and a
+`"type"`:
 
 1. one `run` header;
 2. one `question` per Golden question, in Golden Set order;
@@ -494,27 +536,38 @@ blank lines, and every line carries `"schema_version": 2` and a `"type"`:
 `trelis-eval` writes the file and `load_ablation_run` reads it. The reader
 validates the schema version, the record types and their order, and the field
 types, so a later ticket can build reports on the file without guessing. A
-version-1 file has no `kind`, `model_mode`, `judge_model`, `graders`, answer
-fields or summary `grades`; the reader loads it as a retrieval run whose model
-mode is `unknown`. The four files in `eval/baselines/` are version 1, and
+version-1 file has no `kind`, `mode`, `model_mode`, `judge_model`, `graders`,
+answer fields or summary `grades`; the reader loads it as a retrieval run
+whose model mode is `unknown`. The four files in `eval/baselines/` are version 1, and
 `trelis-eval report` keeps reading them.
 
 The header carries the SHA-256 of the Golden Set and manifest so a results
 file can be tied to the exact inputs. `kind` is `retrieval` for a file written
-by `retrieval run` and `answer` for one written by `answer run`. `model_mode`
-is `live`, `passthrough`, `record` or `replay`, and always written; a version-2
-file written before the field existed loads as `unknown`, and a version-1 file
-must not carry it. An answer header also records the judge model (null when no
-judge-based Grader ran) and the Grader names. `config.name` is the `+`-joined
-techniques in sorted order, and the reader rejects a name that is not that
-canonical join. No file carries an API key or the judge's key, and a question
+by `retrieval run` and `answer` for one written by `answer run`. `mode` is
+`pipeline` or `agent`, and always written; a file without it, including every
+version-2 file written before agent support, loads as `pipeline`, and a
+version-1 file must not carry it. A header
+whose `mode` disagrees with the config name's prefix is a load error, and only
+an answer run may be an agent run. A harness older than this change rejects
+every new file, not only an agent file: `mode` is written on every header,
+pipeline files included, and an agent file's `recall@all` metric objects are
+not a shape the old reader accepts. `model_mode` is `live`, `passthrough`,
+`record` or `replay`, and always written; a version-2 file written before the
+field existed loads as `unknown`, and a version-1 file must not carry it. An
+answer header also records the judge model (null when no judge-based Grader
+ran) and the Grader names. `config.name` is the `+`-joined techniques in sorted
+order, prefixed `agent:` for an agent config, and the reader rejects a name
+that is not that canonical join. No file carries an API key or the judge's
+key, and a question
 line never carries Chunk `content` or `context_header`: results files are
 versioned and shared, while text can be re-read from Trelis. The `evidence`
 list is de-duplicated `source_id` values; `retrieved` follows the API's result
 order. Each scored question keeps the API's `trace`, so latency can be
-attributed per Retrieval Technique and model without a schema change. A trace
-step always carries `step` and `duration_ms`, and may carry `technique`,
-`model` and `candidates`. The harness also keeps the query-stage and expansion
+attributed per Retrieval Technique, tool and model without a schema change. A
+trace step always carries `step` and `duration_ms`, and may carry `technique`,
+`model`, `candidates` and `tool`. `tool` names the tool on an Agent Answer's
+`tool_call` step and drives the report's `Steps` and `Tool calls` counts. The
+harness also keeps the query-stage and expansion
 fields when Trelis sends them: `rewritten_query` on `rewrite_query`;
 `hypothetical` on `generate_hypothetical`, the text dense retrieval embedded
 (the query itself when the model's reply was unusable); `queries`
@@ -542,14 +595,21 @@ trace carries one of them.
 A retrieval run:
 
 ```json
-{"schema_version": 2, "type": "run", "kind": "retrieval", "model_mode": "live", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00"}
+{"schema_version": 2, "type": "run", "kind": "retrieval", "mode": "pipeline", "model_mode": "live", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00"}
 ```
 
 An answer run adds `judge_model` and `graders`:
 
 ```json
-{"schema_version": 2, "type": "run", "kind": "answer", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "judge_model": "judge-model", "graders": ["correctness"]}
+{"schema_version": 2, "type": "run", "kind": "answer", "mode": "pipeline", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "judge_model": "judge-model", "graders": ["correctness"]}
 ```
+
+An Agent Answer run is the same header with `"mode": "agent"` and
+`"config": {"name": "agent:dense", "techniques": ["dense"]}`. `--config`
+takes techniques joined with `+`; prefix `agent:` for the Agent Answer, for
+example `--config bm25+dense --config agent:bm25+dense` writes two rows under
+one run id. The prefix is valid only for `answer run`, because `POST /retrieve`
+has no agent.
 
 ### `question` — retrieval, scored
 
@@ -592,6 +652,13 @@ question:
 {"schema_version": 2, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.82, "scores": {"dense": 0.82}}], "trace": [{"step": "embed_query", "technique": "dense", "duration_ms": 3, "model": "text-embedding-3-small"}, {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 1}, {"step": "generate", "technique": null, "duration_ms": 900, "model": "chat-model"}], "metrics": {"recall@5": 1.0, "recall@10": 1.0, "mrr": 1.0, "ndcg@10": 1.0}, "latency_ms": 1004.2, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
 ```
 
+An Agent Answer question records only Recall over all sources, and its trace
+names each tool call:
+
+```json
+{"schema_version": 2, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha", "https://example.com/beta"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.0, "scores": {}}], "trace": [{"step": "agent_step", "technique": null, "duration_ms": 900, "model": "chat-model"}, {"step": "tool_call", "technique": null, "duration_ms": 40, "tool": "chunk_search"}, {"step": "agent_step", "technique": null, "duration_ms": 700, "model": "chat-model"}], "metrics": {"recall@all": 0.5}, "latency_ms": 1700.0, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
+```
+
 A `grader_error` entry carries `"score": null`, the reason in `rationale` and
 `"status": "grader_error"`; a `not_applicable` entry looks the same with
 `"status": "not_applicable"`. A scored answer with no evidence has `"metrics":
@@ -620,6 +687,9 @@ those five fields.
 ```json
 {"schema_version": 2, "type": "summary", "metrics": {"recall@5": 0.9975, "recall@10": 1.0, "mrr": 0.9932, "ndcg@10": 0.9411}, "counts": {"scored": 497, "skipped": 3, "error": 0}, "latency_ms": {"p50": 11.8, "p95": 34.2}, "grades": {"correctness": {"mean": 0.72, "ok": 8, "grader_error": 1, "not_applicable": 0}}, "finished_at": "2026-01-01T00:10:00+00:00"}
 ```
+
+An agent run's summary `metrics` object carries only `recall@all`, for example
+`{"recall@all": 0.5}`; the four ranked keys are absent, not null.
 
 A retrieval run omits `grades` entirely; the reader rejects it there, just as
 it rejects answer-only fields in a retrieval header or question. An answer run

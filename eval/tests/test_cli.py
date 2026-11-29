@@ -1077,6 +1077,103 @@ def test_answer_run_writes_grades_the_judge_model_and_the_summary(tmp_path, monk
     assert "judge-key-never-logged" not in raw
 
 
+def test_answer_run_writes_a_pipeline_and_an_agent_results_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    server = AnswerServer(
+        {
+            "Question mhr-0000?": {
+                "answer": "An answer.",
+                "results": [retrieval_chunk("doc-a", "chunk-1")],
+            },
+            "Question mhr-0001?": {
+                "answer": "An answer.",
+                "results": [retrieval_chunk("doc-a", "chunk-2")],
+            },
+        }
+    )
+
+    code = main(
+        answer_arguments(
+            tmp_path,
+            "--graders",
+            "correctness",
+            "--config",
+            "bm25",
+            "--config",
+            "agent:bm25",
+        ),
+        transport=httpx.MockTransport(server),
+    )
+
+    assert code == 0
+    run_dir = tmp_path / "runs" / "20260101T000000Z"
+    assert sorted(path.name for path in run_dir.iterdir()) == ["agent-bm25.jsonl", "bm25.jsonl"]
+    pipeline = [
+        json.loads(line)
+        for line in (run_dir / "bm25.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    agent = [
+        json.loads(line)
+        for line in (run_dir / "agent-bm25.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert pipeline[0]["mode"] == "pipeline"
+    assert pipeline[0]["config"] == {"name": "bm25", "techniques": ["bm25"]}
+    assert set(pipeline[1]["metrics"]) == {"recall@5", "recall@10", "mrr", "ndcg@10"}
+    assert agent[0]["mode"] == "agent"
+    assert agent[0]["config"] == {"name": "agent:bm25", "techniques": ["bm25"]}
+    assert agent[1]["metrics"] == {"recall@all": 1.0}
+    assert "mode" not in server.requests[0]
+    assert "mode" not in server.requests[1]
+    assert server.requests[2]["mode"] == "agent"
+    assert server.requests[3]["mode"] == "agent"
+    assert all(
+        request["retrieval_config"] == {"techniques": ["bm25"]} for request in server.requests
+    )
+    output = capsys.readouterr().out
+    assert "bm25: scored=2 skipped=0 error=0 recall@5=" in output
+    assert "agent:bm25: scored=2 skipped=0 error=0 recall@all=1.0000" in output
+    assert str(run_dir / "bm25.jsonl") in output
+    assert str(run_dir / "agent-bm25.jsonl") in output
+
+
+def test_retrieval_run_rejects_an_agent_config_before_any_request(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    golden_path, manifest_path = write_retrieval_inputs(
+        tmp_path,
+        [retrieval_question("mhr-0000", ["https://example.com/a"])],
+        [completed_record("https://example.com/a", "doc-a")],
+    )
+
+    def should_not_be_called(request):
+        pytest.fail("an agent config must be rejected before any request")
+
+    code = main(
+        [
+            "retrieval",
+            "run",
+            "--golden",
+            str(golden_path),
+            "--manifest",
+            str(manifest_path),
+            "--out-dir",
+            str(tmp_path / "runs"),
+            "--model-mode",
+            "passthrough",
+            "--config",
+            "agent:dense",
+        ],
+        transport=httpx.MockTransport(should_not_be_called),
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "agent" in error
+    assert "answer run" in error
+    assert len(error.splitlines()) == 1
+
+
 def test_answer_run_default_graders_writes_all_three_graders(tmp_path, monkeypatch, capsys):
     import trelis_eval.cli as cli
 

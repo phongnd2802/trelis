@@ -23,6 +23,12 @@ from ._fields import (
     string_list_field,
 )
 
+# The Agent Answer trace steps and finish reason the run writer, report and
+# price table all name.
+TRACE_STEP_AGENT_STEP = "agent_step"
+TRACE_STEP_TOOL_CALL = "tool_call"
+FINISH_REASON_MAX_STEPS = "max_steps"
+
 
 class TrelisError(Exception):
     """A failed API call: a non-2xx answer or a malformed success body.
@@ -194,7 +200,7 @@ class ParentExpansion:
 
 @dataclass(frozen=True)
 class TraceStep:
-    """One timed step of one POST /retrieve call; optional fields depend on the step."""
+    """One timed step of one retrieval or answer turn; optional fields depend on it."""
 
     step: str
     technique: str | None
@@ -209,6 +215,7 @@ class TraceStep:
     expanded: tuple[ParentExpansion, ...] | None = None
     summary: str | None = None
     compacted_turns: int | None = None
+    tool: str | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> TraceStep:
@@ -233,6 +240,7 @@ class TraceStep:
             expanded=_optional_list(value, "expanded", ParentExpansion.from_json),
             summary=optional_string_field(value, "summary"),
             compacted_turns=optional_int_field(value, "compacted_turns"),
+            tool=optional_string_field(value, "tool"),
         )
 
 
@@ -437,18 +445,22 @@ class TrelisClient:
         top_k: int,
         techniques: Sequence[str],
         debug: bool = True,
+        mode: str | None = None,
     ) -> AnswerResult:
-        """Run the Pipeline Answer over POST /answer, optionally with its debug object."""
-        response = self._request(
-            "POST",
-            "/answer",
-            json={
-                "query": query,
-                "top_k": top_k,
-                "retrieval_config": {"techniques": list(techniques)},
-                "debug": debug,
-            },
-        )
+        """Ask POST /answer, optionally as an Agent Answer and with its debug object.
+
+        ``mode`` is sent only when given, so a pipeline request stays exactly
+        what an older Trelis accepts.
+        """
+        body: dict[str, Any] = {
+            "query": query,
+            "top_k": top_k,
+            "retrieval_config": {"techniques": list(techniques)},
+            "debug": debug,
+        }
+        if mode is not None:
+            body["mode"] = mode
+        response = self._request("POST", "/answer", json=body)
         data = self._data(response)
         try:
             result = AnswerResult.from_json(data)
