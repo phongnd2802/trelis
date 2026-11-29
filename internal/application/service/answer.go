@@ -77,6 +77,10 @@ type answerService struct {
 	// agent is the Agent Answer loop; nil when models.chat is not configured,
 	// so mode agent answers service unavailable like a pipeline answer does.
 	agent interfaces.AgentEngine
+	// compactor prepares the Conversation History an Agent Answer carries,
+	// splitting the turns kept verbatim from the older ones and compacting
+	// them into one summary when they exceed the history budget.
+	compactor interfaces.HistoryCompactor
 	// conversations loads the Conversation History a follow-up carries and
 	// records each turn of a conversation the answer belongs to.
 	conversations interfaces.ConversationRepository
@@ -111,12 +115,21 @@ func WithAgentEngine(engine interfaces.AgentEngine) AnswerServiceOption {
 	return func(s *answerService) { s.agent = engine }
 }
 
+// WithHistoryCompactor wires the Conversation History compaction an Agent
+// Answer uses. The retrieval service implements it with the same budget and
+// chat call its query_rewrite stage uses.
+func WithHistoryCompactor(compactor interfaces.HistoryCompactor) AnswerServiceOption {
+	return func(s *answerService) { s.compactor = compactor }
+}
+
 // NewAnswerService returns the answer use case for both modes. generator may
 // be nil when no chat model is configured; a pipeline answer then fails with a
 // service-unavailable error before any retrieval, and without an agent engine
 // mode agent fails the same way. conversations and documents may be nil only
-// when no request carries a conversation_id. opts set how many turns of a
-// Conversation a follow-up loads and wire the agent loop.
+// when no request carries a conversation_id, and an agent request with
+// history needs WithHistoryCompactor. opts set how many turns of a
+// Conversation a follow-up loads and wire the agent loop and its history
+// compaction.
 func NewAnswerService(retrieval interfaces.RetrievalService, generator interfaces.Generator,
 	conversations interfaces.ConversationRepository, documents interfaces.DocumentRepository,
 	opts ...AnswerServiceOption,
@@ -182,19 +195,45 @@ func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 }
 
 // prepareAgent runs the steps an Agent Answer shares before its first chat
-// call: begin and require the agent loop, which is wired only when
-// models.chat is configured. Agent mode retrieves nothing up front; the
-// chunk_search tool does that when the model asks for it.
-func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerRequest) (types.Principal, error) {
+// call: begin, load the Conversation History when the question belongs to a
+// Conversation, prepare it for the prompt, and require the agent loop, which
+// is wired only when models.chat is configured. Ownership comes before the
+// chat-role check, as in prepare. A non-empty history is split and, when the
+// older turns exceed the budget, compacted into one summary before the first
+// call. Agent mode retrieves nothing up front; the chunk_search tool does that
+// when the model asks for it.
+func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerRequest) (
+	types.Principal, *types.CompactedHistory, error,
+) {
 	principal, err := s.begin(ctx, req)
 	if err != nil {
-		return types.Principal{}, err
+		return types.Principal{}, nil, err
+	}
+	// Ownership comes before the chat-role check, so a foreign Conversation
+	// is the same 404 whether or not models.chat is configured.
+	if req.ConversationID != nil {
+		if err := s.loadHistory(ctx, principal.ID, req); err != nil {
+			return types.Principal{}, nil, err
+		}
 	}
 	if s.agent == nil {
-		return types.Principal{}, apperrors.NewServiceUnavailableError(
+		return types.Principal{}, nil, apperrors.NewServiceUnavailableError(
 			"agent answers need models.chat to be configured")
 	}
-	return principal, nil
+	// Compaction has no safe fallback: without it the first chat call would
+	// carry more history than the configured budget allows.
+	if s.compactor == nil && len(req.History) > 0 {
+		return types.Principal{}, nil, errors.New(
+			"agent answers with Conversation History need WithHistoryCompactor to be configured")
+	}
+	if len(req.History) == 0 {
+		return principal, nil, nil
+	}
+	history, err := s.compactor.CompactHistory(ctx, req.History)
+	if err != nil {
+		return types.Principal{}, nil, err
+	}
+	return principal, history, nil
 }
 
 // loadHistory checks that principalID owns req's Conversation and fills
@@ -230,14 +269,13 @@ func (s *answerService) loadHistory(ctx context.Context, principalID uuid.UUID, 
 }
 
 // recordTurn appends req's question and the cleaned answer to its
-// Conversation, with the rewritten query when a query rewrite ran and the
-// distinct Documents the turn depends on: every retrieved result, plus, when
-// a rewrite ran, the source Documents of the history answers it was rewritten
-// from. A request without a conversation_id records nothing. The insert
-// matches only the Conversation's owner; any failure is the caller's 500,
-// since ownership was already checked before retrieval.
+// Conversation, with rewrittenQuery when a query rewrite ran and
+// sourceDocumentIDs, the distinct Documents the turn depends on. A request
+// without a conversation_id records nothing. The insert matches only the
+// Conversation's owner; any failure is the caller's 500, since ownership was
+// already checked before retrieval or the first agent call.
 func (s *answerService) recordTurn(ctx context.Context, principalID uuid.UUID, req *types.AnswerRequest,
-	retrieved *types.RetrievalResult, answer string,
+	sourceDocumentIDs []uuid.UUID, rewrittenQuery *string, answer string,
 ) error {
 	if req.ConversationID == nil {
 		return nil
@@ -245,17 +283,26 @@ func (s *answerService) recordTurn(ctx context.Context, principalID uuid.UUID, r
 	turn := &types.ConversationTurn{
 		ConversationID:    *req.ConversationID,
 		Question:          req.Query,
-		SourceDocumentIDs: turnSourceDocumentIDs(retrieved, req.History),
+		SourceDocumentIDs: sourceDocumentIDs,
 		Answer:            answer,
 	}
-	if retrieved.RewrittenQuery != nil {
-		rewritten := *retrieved.RewrittenQuery
+	if rewrittenQuery != nil {
+		rewritten := *rewrittenQuery
 		turn.RewrittenQuery = &rewritten
 	}
 	if _, err := s.conversations.InsertConversationTurn(ctx, principalID, turn); err != nil {
 		return fmt.Errorf("record turn of conversation %s: %w", *req.ConversationID, err)
 	}
 	return nil
+}
+
+// recordPipelineTurn records a Pipeline Answer's turn, deriving its source
+// Documents and rewritten query from what retrieval returned.
+func (s *answerService) recordPipelineTurn(ctx context.Context, principalID uuid.UUID,
+	req *types.AnswerRequest, retrieved *types.RetrievalResult, answer string,
+) error {
+	return s.recordTurn(ctx, principalID, req,
+		turnSourceDocumentIDs(retrieved, req.History), retrieved.RewrittenQuery, answer)
 }
 
 // sourceDocumentIDs returns the distinct Document IDs of every retrieved
@@ -274,19 +321,35 @@ func sourceDocumentIDs(results []types.RetrievedChunk) []uuid.UUID {
 	return ids
 }
 
-// turnSourceDocumentIDs returns the distinct Documents a recorded turn
-// depends on. It starts with this turn's retrieved Documents. When a rewrite
-// ran, the rewritten query was built from the history answers, so their
-// source Documents are inherited too; without a rewrite the history never
-// reached the turn. Withheld history turns are already absent from history and
-// contribute nothing. Compacted turns stay in req.History — compaction is
-// computed per request inside retrieval and never rewrites it — so the
-// summary's sources are inherited as well.
+// turnSourceDocumentIDs returns the distinct Documents a Pipeline Answer's
+// recorded turn depends on. It starts with this turn's retrieved Documents.
+// When a rewrite ran, the rewritten query was built from the history answers,
+// so their source Documents are inherited too; without a rewrite the history
+// never reached the turn. Withheld history turns are already absent from
+// history and contribute nothing. Compacted turns stay in req.History —
+// compaction is computed per request inside retrieval and never rewrites it —
+// so the summary's sources are inherited as well.
 func turnSourceDocumentIDs(retrieved *types.RetrievalResult, history []types.ConversationTurn) []uuid.UUID {
 	ids := sourceDocumentIDs(retrieved.Results)
 	if retrieved.RewrittenQuery == nil {
 		return ids
 	}
+	return appendHistorySourceDocumentIDs(ids, history)
+}
+
+// agentTurnSourceDocumentIDs returns the distinct Documents an Agent Answer's
+// recorded turn depends on: every source a tool surfaced, then the source
+// Documents of every history turn the agent saw. Compacted turns stay in
+// req.History, so the summary's sources are inherited as well.
+func agentTurnSourceDocumentIDs(sources []types.RetrievedChunk,
+	history []types.ConversationTurn,
+) []uuid.UUID {
+	return appendHistorySourceDocumentIDs(sourceDocumentIDs(sources), history)
+}
+
+// appendHistorySourceDocumentIDs appends every history turn's source
+// Documents to ids that is not already there, in first-appearance order.
+func appendHistorySourceDocumentIDs(ids []uuid.UUID, history []types.ConversationTurn) []uuid.UUID {
 	seen := make(map[uuid.UUID]struct{}, len(ids))
 	for _, id := range ids {
 		seen[id] = struct{}{}
@@ -309,10 +372,12 @@ func turnSourceDocumentIDs(retrieved *types.RetrievalResult, history []types.Con
 // the citation markers that name a retrieved source and answers each cited
 // source once, in order of first appearance. With nothing retrieved it
 // answers a fixed sentence in the question's language and makes no chat call.
-// With mode agent it runs the Agent Answer loop instead. When req.Debug is
-// set the result also carries the Chunks the answer used, the trace and the
-// token usage of every model call the answer made, including a query rewrite
-// or decomposition.
+// With mode agent it runs the Agent Answer loop instead, carrying the
+// Conversation History into its chat messages. When req.Debug is set the
+// result also carries the Chunks the answer used, the trace and the token
+// usage of every model call the answer made, including a history compaction,
+// query rewrite or decomposition. A request in a Conversation records this
+// question and the cleaned answer as its next turn.
 func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
 	if req.Mode == types.AnswerModeAgent {
 		return s.answerAgent(ctx, req)
@@ -350,7 +415,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*
 			Model:      s.generator.GetModelName(),
 		})
 	}
-	if err := s.recordTurn(ctx, principal.ID, req, retrieved, answer); err != nil {
+	if err := s.recordPipelineTurn(ctx, principal.ID, req, retrieved, answer); err != nil {
 		return nil, err
 	}
 
@@ -372,12 +437,15 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*
 // answerAgent runs the Agent Answer loop: the chat role decides which tools
 // to call, the loop numbers every Chunk they surface, and the final text is
 // cleaned like a Pipeline Answer's against those sources. It makes no
-// up-front retrieval and records no Conversation turn.
+// up-front retrieval, and a request in a Conversation records this question
+// and answer as its next turn, with the Documents the tools and the history
+// depend on.
 func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
-	if _, err := s.prepareAgent(ctx, req); err != nil {
+	principal, history, err := s.prepareAgent(ctx, req)
+	if err != nil {
 		return nil, err
 	}
-	turn, err := s.agent.Begin(ctx, req)
+	turn, err := s.agent.Begin(ctx, req, history)
 	if err != nil {
 		return nil, fmt.Errorf("start agent answer: %w", err)
 	}
@@ -385,7 +453,12 @@ func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerReques
 	if err != nil {
 		return nil, fmt.Errorf("run agent answer: %w", err)
 	}
-	return agentAnswerResult(result, req.Debug), nil
+	answer := agentAnswerResult(result, req.Debug)
+	if err := s.recordTurn(ctx, principal.ID, req,
+		agentTurnSourceDocumentIDs(result.Sources, req.History), nil, answer.Answer); err != nil {
+		return nil, err
+	}
+	return answer, nil
 }
 
 // agentAnswerResult cleans an Agent Answer's final text with its numbered
@@ -404,8 +477,9 @@ func agentAnswerResult(result *types.AgentResult, debug bool) *types.AnswerResul
 
 // agentAnswerDebug is the debug object of an Agent Answer: the source Chunks
 // the tools surfaced, the agent trace and the usage of every chat call,
-// including the forced final one and the retrieval calls tools made. It is
-// nil when the request did not ask for debug.
+// including a Conversation History compaction, the forced final call and the
+// retrieval calls tools made. It is nil when the request did not ask for
+// debug.
 func agentAnswerDebug(result *types.AgentResult, debug bool) *types.AnswerDebug {
 	if !debug {
 		return nil

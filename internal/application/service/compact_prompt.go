@@ -12,7 +12,7 @@ const compactSystemPrompt = `Summarize the earlier turns of this conversation in
 
 // compactTurns returns the chat turns for one compaction: the system prompt
 // and a user message carrying the older turns oldest first as Q/A pairs, each
-// answer truncated to rewriteAnswerMaxRunes runes.
+// answer truncated to ConversationAnswerMaxRunes runes.
 func compactTurns(older []types.ConversationTurn) []types.ChatTurn {
 	return []types.ChatTurn{
 		{Role: types.ChatRoleSystem, Content: compactSystemPrompt},

@@ -48,6 +48,9 @@ type AgentTurn interface {
 type AgentEngine interface {
 	// Begin starts an Agent Answer and makes its first chat call with the
 	// registry's tools offered, so a provider rejection there is returned
-	// before any Answer Event exists.
-	Begin(ctx context.Context, req *types.AnswerRequest) (AgentTurn, error)
+	// before any Answer Event exists. history, when non-nil, is the
+	// Conversation's prepared history: its kept turns become earlier user and
+	// assistant messages, its summary is appended to the system message, and
+	// its compaction step and usage lead the answer's trace and usage.
+	Begin(ctx context.Context, req *types.AnswerRequest, history *types.CompactedHistory) (AgentTurn, error)
 }

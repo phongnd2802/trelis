@@ -7,11 +7,6 @@ import (
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
-// rewriteAnswerMaxRunes is how much of each Conversation History answer a
-// rewrite prompt carries. An answer is the longest part of the history, so
-// cutting it keeps the prompt small without hiding the question's subject.
-const rewriteAnswerMaxRunes = 1000
-
 // rewriteSystemPrompt is the system message of a query rewrite: one
 // standalone search query, in the question's language, with earlier turns
 // resolved.
@@ -24,8 +19,8 @@ const rewriteSystemPrompt = `Rewrite the latest question as one standalone searc
 // prompt and a user message carrying the summary of any older turns that no
 // longer fit the budget, then the Conversation History oldest first as
 // Q/A pairs, then the latest question. Each history answer is truncated to
-// rewriteAnswerMaxRunes runes with an ellipsis when it was cut. Without a
-// summary the user message is byte-identical to the one before compaction
+// ConversationAnswerMaxRunes runes with an ellipsis when it was cut. Without
+// a summary the user message is byte-identical to the one before compaction
 // existed.
 func rewriteTurns(history []types.ConversationTurn, query, summary string) []types.ChatTurn {
 	var b strings.Builder
@@ -42,24 +37,15 @@ func rewriteTurns(history []types.ConversationTurn, query, summary string) []typ
 }
 
 // renderHistory renders turns oldest first as Q/A pairs, each answer
-// truncated to rewriteAnswerMaxRunes runes. Both the rewrite prompt and the
-// compaction prompt carry history this way, so a turn costs the same in each.
+// truncated to ConversationAnswerMaxRunes runes. Both the rewrite prompt and
+// the compaction prompt carry history this way, so a turn costs the same in
+// each.
 func renderHistory(history []types.ConversationTurn) string {
 	var b strings.Builder
 	for _, turn := range history {
-		fmt.Fprintf(&b, "Q: %s\nA: %s\n\n", turn.Question, truncateAnswer(turn.Answer))
+		fmt.Fprintf(&b, "Q: %s\nA: %s\n\n", turn.Question, turn.PromptAnswer())
 	}
 	return b.String()
-}
-
-// truncateAnswer cuts answer to rewriteAnswerMaxRunes runes, appending an
-// ellipsis when it was cut.
-func truncateAnswer(answer string) string {
-	runes := []rune(answer)
-	if len(runes) <= rewriteAnswerMaxRunes {
-		return answer
-	}
-	return string(runes[:rewriteAnswerMaxRunes]) + "…"
 }
 
 // cutRunes trims s and cuts it to at most n runes. A blank result means the

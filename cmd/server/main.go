@@ -415,7 +415,8 @@ func run(configPath string, args []string) (err error) {
 	retrieval := handler.NewRetrievalHandler(retrievalService)
 	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo,
 		service.WithHistoryMaxTurns(cfg.Conversation.HistoryMaxTurns),
-		service.WithAgentEngine(agentEngine))
+		service.WithAgentEngine(agentEngine),
+		service.WithHistoryCompactor(retrievalService))
 	answers := handler.NewAnswerHandler(answerService)
 	conversations := handler.NewConversationHandler(service.NewConversationService(conversationRepo, docRepo))
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))

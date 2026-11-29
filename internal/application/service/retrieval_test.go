@@ -1811,7 +1811,7 @@ func TestRetrieveFallsBackToTheRawQuestionForAnOverlongRewrite(t *testing.T) {
 }
 
 func TestRewritePromptCutsALongHistoryAnswer(t *testing.T) {
-	answer := strings.Repeat("x", rewriteAnswerMaxRunes+200)
+	answer := strings.Repeat("x", types.ConversationAnswerMaxRunes+200)
 	rewriter := &fakeGenerator{reply: &types.ChatResponse{Content: "rewritten"}}
 	retrieval := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, rewriter)
 
@@ -1823,11 +1823,11 @@ func TestRewritePromptCutsALongHistoryAnswer(t *testing.T) {
 		t.Fatalf("rewriter turns = %+v, want a system and a user turn", rewriter.gotTurns)
 	}
 	prompt := rewriter.gotTurns[1].Content
-	if !strings.Contains(prompt, strings.Repeat("x", rewriteAnswerMaxRunes)+"…") {
-		t.Errorf("rewrite prompt does not carry the answer cut to %d runes with an ellipsis", rewriteAnswerMaxRunes)
+	if !strings.Contains(prompt, strings.Repeat("x", types.ConversationAnswerMaxRunes)+"…") {
+		t.Errorf("rewrite prompt does not carry the answer cut to %d runes with an ellipsis", types.ConversationAnswerMaxRunes)
 	}
-	if strings.Contains(prompt, strings.Repeat("x", rewriteAnswerMaxRunes+1)) {
-		t.Errorf("rewrite prompt carries more than %d runes of the answer", rewriteAnswerMaxRunes)
+	if strings.Contains(prompt, strings.Repeat("x", types.ConversationAnswerMaxRunes+1)) {
+		t.Errorf("rewrite prompt carries more than %d runes of the answer", types.ConversationAnswerMaxRunes)
 	}
 }
 
@@ -1942,6 +1942,58 @@ func TestRetrieveCompactsOlderTurnsWhenTheHistoryExceedsTheBudget(t *testing.T) 
 	}
 	if want := summaryUsage.Add(rewriteUsage); got.ChatUsage != want {
 		t.Errorf("chat usage = %+v, want the compaction and rewrite summed to %+v", got.ChatUsage, want)
+	}
+}
+
+func TestCompactHistoryKeepsEveryTurnWhenItFits(t *testing.T) {
+	chat := &fakeGenerator{model: "test-chat"}
+	retrieval := NewRetrievalService(nil, nil, nil, nil, chat, WithHistoryBudget(1000))
+	history := []types.ConversationTurn{
+		{Seq: 1, Question: "first", Answer: "one"},
+		{Seq: 2, Question: "second", Answer: "two"},
+	}
+
+	got, err := retrieval.CompactHistory(context.Background(), history)
+	if err != nil {
+		t.Fatalf("CompactHistory: %v", err)
+	}
+	if chat.calls != 0 {
+		t.Errorf("chat called %d times, want none when every turn fits", chat.calls)
+	}
+	if seqs := historyTurnSeqs(got.Turns); !slices.Equal(seqs, []int64{1, 2}) {
+		t.Errorf("kept turns = %v, want every turn oldest first", seqs)
+	}
+	if got.Summary != "" || got.Compacted() {
+		t.Errorf("compacted = %+v, want no summary or step without a call", got)
+	}
+}
+
+func TestCompactHistoryCompactsOlderTurnsOverTheBudget(t *testing.T) {
+	summaryUsage := types.TokenUsage{PromptTokens: 9, CompletionTokens: 4, TotalTokens: 13}
+	chat := &fakeGenerator{
+		model: "test-chat",
+		reply: &types.ChatResponse{Content: "  the summary  ", Usage: summaryUsage},
+	}
+	retrieval := NewRetrievalService(nil, nil, nil, nil, chat, WithHistoryBudget(1000))
+
+	got, err := retrieval.CompactHistory(context.Background(), compactionHistory())
+	if err != nil {
+		t.Fatalf("CompactHistory: %v", err)
+	}
+	if chat.calls != 1 {
+		t.Fatalf("chat called %d times, want the one compaction call", chat.calls)
+	}
+	if seqs := historyTurnSeqs(got.Turns); !slices.Equal(seqs, []int64{3}) {
+		t.Errorf("kept turns = %v, want only the latest turn", seqs)
+	}
+	if got.Summary != "the summary" {
+		t.Errorf("summary = %q, want the trimmed reply", got.Summary)
+	}
+	if !got.Compacted() || got.Step.Step != types.TraceStepCompactHistory ||
+		got.Step.Technique != "" ||
+		got.Step.CompactedTurns == nil || *got.Step.CompactedTurns != 2 ||
+		got.Step.Usage == nil || *got.Step.Usage != summaryUsage {
+		t.Errorf("step = %+v, want compact_history with no technique, two turns and its usage", got.Step)
 	}
 }
 
