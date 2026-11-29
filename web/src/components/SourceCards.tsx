@@ -34,19 +34,21 @@ function SourceCard({ citation, sources, onOpenSource }: SourceCardProps) {
       type="button"
       data-slot="source-card"
       data-marker={citation.marker}
-      className="flex min-w-40 max-w-64 shrink-0 flex-col items-start gap-1 rounded-lg border bg-card px-3 py-2 text-left text-card-foreground shadow-xs transition-colors hover:bg-accent hover:text-accent-foreground"
+      className="flex w-full min-w-0 flex-col items-start gap-1 rounded-lg border bg-card px-3 py-2 text-left text-card-foreground shadow-xs transition-colors hover:bg-accent hover:text-accent-foreground"
       onClick={(event) =>
         onOpenSource(citationSource(citation), event.currentTarget)
       }
     >
-      <span className="flex w-full items-center gap-2">
-        <span className="text-xs font-semibold text-muted-foreground">
+      <span className="flex w-full items-start gap-2">
+        <span className="shrink-0 pt-0.5 text-xs font-semibold text-muted-foreground">
           [{citation.marker}]
         </span>
         {sourceDocument.loading ? (
           <Skeleton className="h-4 w-24" />
         ) : (
-          <span className="truncate text-sm font-medium">{title}</span>
+          <span className="line-clamp-2 min-w-0 text-sm font-medium">
+            {title}
+          </span>
         )}
       </span>
       {sourceDocument.data && (
@@ -59,15 +61,18 @@ function SourceCard({ citation, sources, onOpenSource }: SourceCardProps) {
 }
 
 /**
- * SourceCards lists each cited source once, in marker order, below the answer
- * and opens its source panel on a click.
+ * SourceCards lists each cited source once, in marker order, in a wrapping
+ * grid below the answer and opens its source panel on a click.
  */
 export function SourceCards({ citations, sources, onOpenSource }: SourceCardsProps) {
   const unique = [...new Map(citations.map((citation) => [citation.marker, citation])).values()];
   const ordered = unique.sort((left, right) => left.marker - right.marker);
 
   return (
-    <div className="flex gap-2 overflow-x-auto pb-1" aria-label="Sources">
+    <div
+      className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4"
+      aria-label="Sources"
+    >
       {ordered.map((citation) => (
         <SourceCard
           key={citation.marker}

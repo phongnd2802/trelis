@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ArrowUp, Square, User } from 'lucide-react';
 
 import {
   describeError,
@@ -71,8 +72,19 @@ export function AskScreen({
     );
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    submitQuestion();
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.shiftKey) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    submitQuestion();
+  }
+
+  async function submitQuestion() {
     const text = question.trim();
     if (!text || streaming) return;
 
@@ -170,59 +182,94 @@ export function AskScreen({
           </p>
         )}
         {turns.map((turn) => (
-          <article className="space-y-3 border-b pb-6 last:border-b-0" key={turn.id}>
-            <h2 className="text-question font-semibold">{turn.question}</h2>
-            {turn.answer && (
-              <Markdown
-                citations={turn.citations}
-                sources={sources}
-                onOpenSource={openSource}
+          <article className="space-y-4 border-b pb-6 last:border-b-0" key={turn.id}>
+            <div className="flex items-start gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
               >
-                {turn.answer}
-              </Markdown>
-            )}
-            {turn.citations.length > 0 && (
-              <SourceCards
-                citations={turn.citations}
-                sources={sources}
-                onOpenSource={openSource}
-              />
-            )}
-            {turn.status === 'streaming' && !turn.answer && (
-              <p className="text-sm text-muted-foreground">Searching…</p>
-            )}
-            {turn.status === 'error' && (
-              <p className="text-sm text-destructive" role="alert">
-                {turn.error}
-              </p>
-            )}
-            {turn.status === 'stopped' && (
-              <p className="text-sm text-muted-foreground">Stopped.</p>
-            )}
+                <User className="size-4" />
+              </span>
+              <h2 className="min-w-0 flex-1 text-question font-semibold">
+                {turn.question}
+              </h2>
+            </div>
+            <div className="flex items-start gap-2.5">
+              <span
+                aria-hidden="true"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
+              >
+                T
+              </span>
+              <div className="min-w-0 flex-1 space-y-3">
+                {turn.answer && (
+                  <Markdown
+                    citations={turn.citations}
+                    sources={sources}
+                    onOpenSource={openSource}
+                  >
+                    {turn.answer}
+                  </Markdown>
+                )}
+                {turn.citations.length > 0 && (
+                  <SourceCards
+                    citations={turn.citations}
+                    sources={sources}
+                    onOpenSource={openSource}
+                  />
+                )}
+                {turn.status === 'streaming' && !turn.answer && (
+                  <p className="text-sm text-muted-foreground">Searching…</p>
+                )}
+                {turn.status === 'error' && (
+                  <p className="text-sm text-destructive" role="alert">
+                    {turn.error}
+                  </p>
+                )}
+                {turn.status === 'stopped' && (
+                  <p className="text-sm text-muted-foreground">Stopped.</p>
+                )}
+              </div>
+            </div>
           </article>
         ))}
       </section>
 
       <div className="shrink-0 border-t bg-background">
-        <form className="mx-auto w-full max-w-3xl space-y-2 px-4 py-3" onSubmit={handleSubmit}>
+        <form className="mx-auto w-full max-w-3xl px-4 py-3" onSubmit={handleSubmit}>
           <Label htmlFor="question" className="sr-only">
             Question
           </Label>
-          <Textarea
-            id="question"
-            rows={3}
-            className="resize-none"
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-            placeholder="Ask about your Documents"
-          />
-          <div className="flex items-center gap-2">
-            <Button type="submit" disabled={streaming || !question.trim()}>
-              Ask
-            </Button>
-            {streaming && (
-              <Button type="button" variant="outline" onClick={handleStop}>
-                Stop
+          <div className="relative">
+            <Textarea
+              id="question"
+              rows={3}
+              className="max-h-40 min-h-20 resize-none overflow-y-auto pr-12 pb-12"
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask about your Documents"
+            />
+            {streaming ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                className="absolute right-2 bottom-2"
+                aria-label="Stop"
+                onClick={handleStop}
+              >
+                <Square />
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="icon-sm"
+                className="absolute right-2 bottom-2"
+                aria-label="Ask"
+                disabled={!question.trim()}
+              >
+                <ArrowUp />
               </Button>
             )}
           </div>

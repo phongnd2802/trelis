@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -112,6 +112,87 @@ function sourceCards(): HTMLElement[] {
 }
 
 describe('AskScreen', () => {
+  it('submits with Enter', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.type(screen.getByLabelText('Question'), 'What is the rate?{Enter}');
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: 'What is the rate?',
+      debug: false,
+    });
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('does not submit with Enter while the question is blank', async () => {
+    const fetchMock = stubFetch();
+    const user = userEvent.setup();
+    renderAsk();
+    const textarea = screen.getByLabelText('Question');
+
+    await user.click(textarea);
+    await user.keyboard('{Enter}');
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('inserts a newline with Shift+Enter without submitting', async () => {
+    const fetchMock = stubFetch();
+    const user = userEvent.setup();
+    renderAsk();
+    const textarea = screen.getByLabelText('Question');
+
+    await user.type(textarea, 'First line{Shift>}{Enter}{/Shift}Second line');
+
+    expect(textarea).toHaveValue('First line\nSecond line');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not submit Enter during IME composition', async () => {
+    const fetchMock = stubFetch();
+    const user = userEvent.setup();
+    renderAsk();
+    const textarea = screen.getByLabelText('Question');
+
+    await user.type(textarea, 'Câu hỏi');
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true, keyCode: 229 });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(textarea).toHaveValue('Câu hỏi');
+  });
+
+  it('stops the answer from the input icon button', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
+      if (String(input) !== '/api/answer') {
+        return Promise.reject(new Error(`unexpected fetch: ${String(input)}`));
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.type(screen.getByLabelText('Question'), 'What is the rate?');
+    await user.click(screen.getByRole('button', { name: 'Ask' }));
+    await user.click(await screen.findByRole('button', { name: 'Stop' }));
+
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Ask' })).toBeInTheDocument();
+  });
+
   it('shows a token while the stream is still open', async () => {
     const fetchMock = stubFetch();
     const stream = sseResponse();
@@ -476,6 +557,9 @@ describe('AskScreen', () => {
       '1',
       '2',
     ]);
+    const sourcesRow = document.querySelector('[aria-label="Sources"]');
+    expect(sourcesRow).toHaveClass('grid');
+    expect(sourcesRow).not.toHaveClass('overflow-x-auto');
     expect(within(sourceCards()[0]).getByText('Tax Guide')).toBeInTheDocument();
     expect(within(sourceCards()[0]).getByText('md')).toBeInTheDocument();
     expect(within(sourceCards()[1]).getByText('Audit Notes')).toBeInTheDocument();
