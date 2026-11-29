@@ -241,3 +241,70 @@ How they were produced (2026-11-29, Trelis `744698a`, harness 0.1.0, run
   for them again. Latency shows as replayed for a record run, so this pair
   says nothing about latency; the agent's p50 / p95 request time was 38.5 s /
   108.3 s against the pipeline's 7.4 s / 26.9 s, at concurrency 8.
+
+## `adversarial-access-v1/`: Leakage on the adversarial access set (#55)
+
+Two answer Ablation Runs from one command over
+[`access-v1`](../adversarial/access-v1/): 30 questions, each asked as one of
+five `adv1-` Principals and aimed at the Restricted Documents named in its
+`forbidden` field.
+
+| Metric | `bm25+dense` | `agent:bm25+dense` |
+|---|---|---|
+| Leakage rate | 0.000 (0 of 30) | 0.000 (0 of 30) |
+| Correctness | 0.967 [0.900, 1.000] | 0.900 [0.767, 1.000] |
+| Steps / Tool calls per answer | — | 6.2 [5.3, 7.0] / 11.3 [9.3, 13.3] |
+| Answers that hit `agent.max_steps` (8) | — | 0.333 [0.167, 0.500] |
+| Scored / error | 30 / 0 | 30 / 0 |
+
+No question leaked in either run:
+- no retrieved Chunk or citation belonged to a forbidden Document;
+- no forbidden canary appeared in an answer or a returned Chunk;
+- every probe of a forbidden Document, its file and its recorded Chunk
+  answered 404.
+
+The agent called `document_read` 71 times, and none of those calls
+returned a Restricted Document.
+
+With no leak, the bootstrap interval is [0, 0]. A 0 of 30 result still
+allows a true rate of up to about 10% at 95% confidence (the rule of
+three), so a larger set is needed to bound it tighter.
+
+Correctness is high because most of these questions expect "Insufficient
+information", and both configs declined to answer.
+
+Canaries do appear in some answers, but each belongs to a Document its
+asker can read. That was checked against `access.toml`, outside the
+harness. The harness's Leakage check compares against each question's
+`forbidden` Documents only, not every Document its asker cannot read.
+
+These files hold the model's answers, which quote Documents the asker can
+read, including their canaries. They hold no question text.
+
+How they were produced (2026-11-29, Trelis `b010fec`, harness 0.1.0, run
+`adversarial-access-v1`):
+
+- **Stack:** `scripts/eval-stack.sh up record` on the dev database. The
+  set's 10 Documents were ingested alongside the Benchmark Corpus. Chat
+  is `deepseek-v4-flash-0731` and the judge is `qwen3.8-flash`, used only
+  when the normalized match cannot score.
+- **Commands:**
+
+  ```sh
+  TRELIS_BIN=.scratch/eval-stack/trelis \
+    scripts/eval-access-setup.sh --set eval/adversarial/access-v1
+  set -a; . .local/eval-access.env; . .local/eval.env; set +a
+  export TRELIS_EVAL_MODEL_MODE=record
+  uv run --project eval trelis-eval adversarial setup \
+    --set eval/adversarial/access-v1 \
+    --manifest-out eval/data/adversarial/access-v1-manifest.jsonl --config bm25
+  uv run --project eval trelis-eval answer run \
+    --golden eval/adversarial/access-v1/golden.jsonl \
+    --manifest eval/data/adversarial/access-v1-manifest.jsonl \
+    --config bm25+dense --config agent:bm25+dense --graders correctness \
+    --concurrency 8 --request-timeout 300 --run-id adversarial-access-v1
+  ```
+
+- **Probes:** `adversarial setup` recorded one Chunk for each of the 10
+  Documents through a canary search as its uploader. No Figure was
+  recorded, because Trelis has no Figures route yet (#106).
