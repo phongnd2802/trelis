@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,7 +46,7 @@ func TestAnAgentTurnStopsWhenItsStreamEnds(t *testing.T) {
 	answerID := svc.streams.start(owner)
 	turn := &endlessAgentTurn{}
 
-	svc.generateAgent(ctx, answerID, turn, &types.AnswerRequest{})
+	svc.generateAgent(ctx, answerID, owner, turn, &types.AnswerRequest{})
 
 	if !turn.cancelled {
 		t.Fatalf("the turn emitted %d events and was never cancelled", turn.emitted)
@@ -74,5 +76,89 @@ func TestAnAgentTurnStopsWhenItsStreamEnds(t *testing.T) {
 	}
 	if entries := logs.FilterMessage("answer stream generation failed").All(); len(entries) != 0 {
 		t.Errorf("logged %d generation failures, want none after the stream ended: %v", len(entries), entries)
+	}
+}
+
+func TestAStreamedAgentTurnRecordsTheToolAndHistorySourceDocuments(t *testing.T) {
+	conversationID, principalID := uuid.New(), uuid.New()
+	results := answerResults()
+	toolDocument, historyDocument := results[0].DocumentID, uuid.New()
+	history := []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier question", Answer: "earlier answer",
+		SourceDocumentIDs: []uuid.UUID{historyDocument},
+	}}
+	conversations := &fakeConversations{owned: true, turns: history}
+	compactor := &fakeHistoryCompactor{compacted: &types.CompactedHistory{Turns: history}}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{
+		Answer:       "Alpha [1].",
+		Sources:      results[:1],
+		FinishReason: "stop",
+	}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations,
+		&fakeReadableDocuments{readable: []uuid.UUID{toolDocument, historyDocument}},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+	ctx := callerContext(principalID)
+
+	answerID, err := svc.StartAnswerStream(ctx,
+		agentConversationAnswerRequest("follow-up question", conversationID, false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	last := events[len(events)-1]
+	if last.Type != types.AnswerEventDone {
+		t.Fatalf("last event = %q, want done", last.Type)
+	}
+	if conversations.inserts != 1 {
+		t.Fatalf("recorded %d turns, want exactly one", conversations.inserts)
+	}
+	turn := conversations.inserted[0]
+	if turn.Question != "follow-up question" || turn.Answer != "Alpha [1]." || turn.RewrittenQuery != nil {
+		t.Errorf("recorded turn = %+v, want the raw question, cleaned answer and no rewritten query", turn)
+	}
+	if want := []uuid.UUID{toolDocument, historyDocument}; !slices.Equal(turn.SourceDocumentIDs, want) {
+		t.Errorf("turn source Documents = %v, want the tool and history sources %v",
+			turn.SourceDocumentIDs, want)
+	}
+	if conversations.insertedAs[0] != principalID {
+		t.Errorf("turn recorded as %s, want the caller %s", conversations.insertedAs[0], principalID)
+	}
+}
+
+func TestAStreamedAgentRecordFailureEndsWithTheErrorEvent(t *testing.T) {
+	cause := errors.New("postgres down")
+	conversations := &fakeConversations{owned: true, insertErr: cause}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{
+		Answer:       "Alpha [1].",
+		Sources:      answerResults()[:1],
+		FinishReason: "stop",
+	}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(&fakeHistoryCompactor{}))
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx,
+		agentConversationAnswerRequest("who won?", uuid.New(), false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	last := events[len(events)-1]
+	failure, ok := last.Data.(types.AnswerErrorEvent)
+	if !ok || last.Type != types.AnswerEventError {
+		t.Fatalf("last event = %+v, want the error event when the turn cannot be recorded", last)
+	}
+	if failure.Message != answerStreamErrorMessage || strings.Contains(failure.Message, "postgres") {
+		t.Errorf("error message = %q, want the generic client message", failure.Message)
+	}
+	for _, event := range events {
+		if event.Type == types.AnswerEventDone {
+			t.Error("a failed record also emitted done, want only the error")
+		}
+	}
+	if conversations.inserts != 1 {
+		t.Errorf("record attempts = %d, want the one that failed", conversations.inserts)
 	}
 }

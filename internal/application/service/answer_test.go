@@ -182,6 +182,57 @@ func (f *forbiddenAnswerGenerator) GenerateStream(context.Context, []types.ChatT
 
 func (f *forbiddenAnswerGenerator) GetModelName() string { return "forbidden" }
 
+// fakeHistoryCompactor records the history it was asked to compact and answers
+// a fixed CompactedHistory, so the answer tests can check what the agent path
+// prepared without a chat call.
+type fakeHistoryCompactor struct {
+	compacted *types.CompactedHistory
+	err       error
+	calls     int
+	got       []types.ConversationTurn
+}
+
+func (f *fakeHistoryCompactor) CompactHistory(_ context.Context,
+	history []types.ConversationTurn,
+) (*types.CompactedHistory, error) {
+	f.calls++
+	f.got = slices.Clone(history)
+	return f.compacted, f.err
+}
+
+// scriptedAgentEngine records what Begin was asked to start and answers a
+// fixed result, so the service tests can exercise the agent path without a
+// model.
+type scriptedAgentEngine struct {
+	result     *types.AgentResult
+	beginErr   error
+	runErr     error
+	calls      int
+	gotReq     *types.AnswerRequest
+	gotHistory *types.CompactedHistory
+}
+
+func (e *scriptedAgentEngine) Begin(_ context.Context, req *types.AnswerRequest,
+	history *types.CompactedHistory,
+) (interfaces.AgentTurn, error) {
+	e.calls++
+	e.gotReq, e.gotHistory = req, history
+	if e.beginErr != nil {
+		return nil, e.beginErr
+	}
+	return &scriptedAgentTurn{result: e.result, err: e.runErr}, nil
+}
+
+// scriptedAgentTurn answers one fixed AgentResult.
+type scriptedAgentTurn struct {
+	result *types.AgentResult
+	err    error
+}
+
+func (t *scriptedAgentTurn) Run(context.Context, func(types.AgentEvent)) (*types.AgentResult, error) {
+	return t.result, t.err
+}
+
 // answerResults are three retrieved Chunks with distinct text, headers and
 // IDs.
 func answerResults() []types.RetrievedChunk {
@@ -754,6 +805,249 @@ func TestAnAnswerWithoutAConversationLoadsAndRecordsNothing(t *testing.T) {
 	if conversations.getCalls+conversations.listCalls+conversations.inserts != 0 {
 		t.Errorf("conversation repository called %d/%d/%d times without a conversation_id, want none",
 			conversations.getCalls, conversations.listCalls, conversations.inserts)
+	}
+}
+
+// agentAnswerRequest is a valid Agent Answer request.
+func agentAnswerRequest(query string, debug bool) *types.AnswerRequest {
+	req := answerRequest(query, debug)
+	req.Mode = types.AnswerModeAgent
+	return req
+}
+
+// agentConversationAnswerRequest is an Agent Answer request carrying
+// conversationID.
+func agentConversationAnswerRequest(query string, conversationID uuid.UUID,
+	debug bool,
+) *types.AnswerRequest {
+	req := agentAnswerRequest(query, debug)
+	req.ConversationID = &conversationID
+	return req
+}
+
+func TestAnAgentAnswerLoadsAndCompactsTheConversationHistory(t *testing.T) {
+	conversationID, principalID := uuid.New(), uuid.New()
+	summaryUsage := types.TokenUsage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}
+	chat := &fakeGenerator{
+		model: "test-chat",
+		reply: &types.ChatResponse{Content: "the summary", Usage: summaryUsage},
+	}
+	compactor := NewRetrievalService(&fakeReadableDocuments{}, &fakeChunkSearch{}, nil, nil, chat,
+		WithHistoryBudget(1000))
+	conversations := &fakeConversations{owned: true, turns: compactionHistory()}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{
+		Answer:       "Answer [1].",
+		Sources:      answerResults()[:1],
+		FinishReason: "stop",
+	}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+
+	got, err := svc.Answer(callerContext(principalID),
+		agentConversationAnswerRequest("follow-up", conversationID, false))
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Answer != "Answer [1]." {
+		t.Errorf("answer = %q, want the cited answer", got.Answer)
+	}
+	if engine.calls != 1 {
+		t.Fatalf("agent began %d times, want once", engine.calls)
+	}
+	if chat.calls != 1 {
+		t.Errorf("chat called %d times, want the one compaction call", chat.calls)
+	}
+	history := engine.gotHistory
+	if history == nil {
+		t.Fatal("agent history = nil, want the prepared Conversation History")
+	}
+	if len(history.Turns) != 1 || history.Turns[0].Seq != 3 {
+		t.Errorf("kept turns = %+v, want only the latest turn", history.Turns)
+	}
+	if history.Summary != "the summary" {
+		t.Errorf("summary = %q, want the compaction call's reply", history.Summary)
+	}
+	if !history.Compacted() || history.Step.Step != types.TraceStepCompactHistory ||
+		history.Step.Technique != "" ||
+		history.Step.CompactedTurns == nil || *history.Step.CompactedTurns != 2 ||
+		history.Step.Usage == nil || *history.Step.Usage != summaryUsage {
+		t.Errorf("compaction step = %+v, want compact_history with no technique, two turns and its usage",
+			history.Step)
+	}
+	if conversations.getCalls != 1 || conversations.listCalls != 1 {
+		t.Errorf("conversation reads = %d gets, %d lists; want one ownership check and one history load",
+			conversations.getCalls, conversations.listCalls)
+	}
+}
+
+func TestAForeignConversationIsNotFoundBeforeAnyAgentCall(t *testing.T) {
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: false}
+	compactor := &fakeHistoryCompactor{}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Answer."}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+
+	got, err := svc.Answer(callerContext(uuid.New()),
+		agentConversationAnswerRequest("who won?", conversationID, false))
+	if got != nil {
+		t.Errorf("result = %+v, want nil for a foreign Conversation", got)
+	}
+	appErr, ok := apperrors.IsAppError(err)
+	if !ok {
+		t.Fatalf("Answer = %v, want an AppError", err)
+	}
+	if appErr.Code != apperrors.ErrNotFound || appErr.HTTPCode != 404 || appErr.Message != "Conversation not found" {
+		t.Errorf("error = %+v, want the shared Conversation 404", appErr)
+	}
+	if engine.calls != 0 || compactor.calls != 0 {
+		t.Errorf("agent began %d times and compaction ran %d times, want none before ownership",
+			engine.calls, compactor.calls)
+	}
+}
+
+func TestAForeignAgentConversationIsNotFoundWithoutTheChatRole(t *testing.T) {
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: false}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{})
+
+	got, err := svc.Answer(callerContext(uuid.New()),
+		agentConversationAnswerRequest("who won?", conversationID, false))
+	if got != nil {
+		t.Errorf("result = %+v, want nil for a foreign Conversation", got)
+	}
+	appErr, ok := apperrors.IsAppError(err)
+	if !ok || appErr.Code != apperrors.ErrNotFound || appErr.HTTPCode != 404 {
+		t.Fatalf("Answer = %v, want the Conversation 404 before the chat-role check", err)
+	}
+	if conversations.getCalls != 1 {
+		t.Errorf("GetConversation calls = %d, want the ownership check", conversations.getCalls)
+	}
+}
+
+func TestAnAgentConversationWithoutACompactorFailsWithTheWiringError(t *testing.T) {
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: true, turns: []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier question", Answer: "earlier answer",
+	}}}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Answer."}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine))
+
+	got, err := svc.Answer(callerContext(uuid.New()),
+		agentConversationAnswerRequest("follow-up", conversationID, false))
+	if got != nil {
+		t.Errorf("result = %+v, want nil", got)
+	}
+	if err == nil || !strings.Contains(err.Error(), "WithHistoryCompactor") {
+		t.Fatalf("Answer = %v, want the missing compactor wiring error", err)
+	}
+	if _, ok := apperrors.IsAppError(err); ok {
+		t.Errorf("error = %v, want a plain error mapped to 500", err)
+	}
+	if engine.calls != 0 {
+		t.Errorf("agent began %d times, want none before the wiring check", engine.calls)
+	}
+}
+
+func TestAnAgentAnswerSkipsWithheldHistoryTurns(t *testing.T) {
+	conversationID, principalID := uuid.New(), uuid.New()
+	readableDocument, restrictedDocument := uuid.New(), uuid.New()
+	conversations := &fakeConversations{owned: true, turns: []types.ConversationTurn{
+		{
+			Seq: 1, ConversationID: conversationID, Question: "readable question",
+			Answer: "readable answer", SourceDocumentIDs: []uuid.UUID{readableDocument},
+		},
+		{
+			Seq: 2, ConversationID: conversationID, Question: "restricted question",
+			Answer: "restricted answer", SourceDocumentIDs: []uuid.UUID{restrictedDocument},
+		},
+		{
+			Seq: 3, ConversationID: conversationID, Question: "no-sources question",
+			Answer: "fixed answer",
+		},
+	}}
+	documents := &fakeReadableDocuments{readable: []uuid.UUID{readableDocument}}
+	compactor := &fakeHistoryCompactor{compacted: &types.CompactedHistory{Turns: conversations.turns}}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Answer."}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, documents,
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+
+	if _, err := svc.Answer(callerContext(principalID),
+		agentConversationAnswerRequest("follow-up", conversationID, false)); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if documents.calls != 1 || documents.gotPrincipal != principalID {
+		t.Errorf("readable Documents resolved %d times for %s, want once for the caller %s",
+			documents.calls, documents.gotPrincipal, principalID)
+	}
+	if compactor.calls != 1 {
+		t.Fatalf("compaction ran %d times, want the readable history prepared once", compactor.calls)
+	}
+	if len(compactor.got) != 2 || compactor.got[0].Question != "readable question" ||
+		compactor.got[1].Question != "no-sources question" {
+		t.Errorf("compacted history = %+v, want the readable and no-sources turns only", compactor.got)
+	}
+}
+
+func TestAnAgentTurnRecordsTheToolAndHistorySourceDocuments(t *testing.T) {
+	conversationID, principalID := uuid.New(), uuid.New()
+	results := answerResults()
+	toolDocument, secondDocument, historyDocument := results[0].DocumentID, results[1].DocumentID, uuid.New()
+	history := []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier question", Answer: "earlier answer",
+		SourceDocumentIDs: []uuid.UUID{historyDocument, toolDocument},
+	}}
+	conversations := &fakeConversations{owned: true, turns: history}
+	compactor := &fakeHistoryCompactor{compacted: &types.CompactedHistory{Turns: history, Summary: "summary"}}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{
+		Answer:       "Alpha [1], nowhere [9].",
+		Sources:      []types.RetrievedChunk{results[0], results[1], results[0]},
+		FinishReason: "stop",
+	}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations,
+		&fakeReadableDocuments{readable: []uuid.UUID{toolDocument, historyDocument}},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+
+	got, err := svc.Answer(callerContext(principalID),
+		agentConversationAnswerRequest("follow-up question", conversationID, false))
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Answer != "Alpha [1], nowhere." {
+		t.Errorf("answer = %q, want the cleaned answer", got.Answer)
+	}
+	if conversations.inserts != 1 {
+		t.Fatalf("recorded %d turns, want exactly one", conversations.inserts)
+	}
+	turn := conversations.inserted[0]
+	if turn.ConversationID != conversationID || turn.Question != "follow-up question" ||
+		turn.RewrittenQuery != nil {
+		t.Errorf("recorded turn = %+v, want the raw question and no rewritten query", turn)
+	}
+	if want := []uuid.UUID{toolDocument, secondDocument, historyDocument}; !slices.Equal(turn.SourceDocumentIDs, want) {
+		t.Errorf("turn source Documents = %v, want tool sources then history sources %v",
+			turn.SourceDocumentIDs, want)
+	}
+	if conversations.insertedAs[0] != principalID {
+		t.Errorf("turn recorded as %s, want the caller %s", conversations.insertedAs[0], principalID)
+	}
+}
+
+func TestAnAgentTurnRecordFailureFailsTheAnswer(t *testing.T) {
+	cause := errors.New("postgres down")
+	conversations := &fakeConversations{owned: true, insertErr: cause}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Answer."}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(&fakeHistoryCompactor{}))
+
+	got, err := svc.Answer(callerContext(uuid.New()),
+		agentConversationAnswerRequest("who won?", uuid.New(), false))
+	if !errors.Is(err, cause) {
+		t.Errorf("Answer = %v, want the record failure wrapped", err)
+	}
+	if got != nil {
+		t.Errorf("result = %+v, want nil when the turn cannot be recorded", got)
 	}
 }
 

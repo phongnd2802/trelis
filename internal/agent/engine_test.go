@@ -97,11 +97,19 @@ func source(content string) types.RetrievedChunk {
 // begin starts an agent answer over the scripted caller and returns its run.
 func begin(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int) interfaces.AgentTurn {
 	t.Helper()
+	return beginWithHistory(t, caller, registry, maxSteps, nil)
+}
+
+// beginWithHistory starts an agent answer carrying history, when non-nil.
+func beginWithHistory(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int,
+	history *types.CompactedHistory,
+) interfaces.AgentTurn {
+	t.Helper()
 	engine := NewEngine(registry, caller, maxSteps)
 	turn, err := engine.Begin(context.Background(), &types.AnswerRequest{
 		RetrievalRequest: types.RetrievalRequest{Query: "Thuế TNCN là gì?"},
 		Mode:             types.AnswerModeAgent,
-	})
+	}, history)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -216,6 +224,97 @@ func TestAgentAnswersATwoStepQuestion(t *testing.T) {
 	want := []string{"agent_step", "tool_call", "agent_step", "tool_call", "agent_step"}
 	if !slices.Equal(steps, want) {
 		t.Errorf("trace steps = %v, want %v", steps, want)
+	}
+}
+
+func TestAgentCarriesThePreparedConversationHistory(t *testing.T) {
+	compactionUsage := types.TokenUsage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10}
+	replyUsage := types.TokenUsage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7}
+	longAnswer := strings.Repeat("a", types.ConversationAnswerMaxRunes+50) + " [2]"
+	compactedTurns := 1
+	history := &types.CompactedHistory{
+		Turns: []types.ConversationTurn{
+			{Seq: 1, Question: "What is TNCN?", Answer: "A personal income tax [1]."},
+			{Seq: 2, Question: "And 2024?", Answer: longAnswer},
+		},
+		Summary: "Earlier talk about tax.",
+		Step: types.TraceStep{
+			Step:           types.TraceStepCompactHistory,
+			Model:          "test-chat",
+			Summary:        "Earlier talk about tax.",
+			CompactedTurns: &compactedTurns,
+			Usage:          &compactionUsage,
+		},
+	}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		{Content: "Answer [1].", FinishReason: "stop", Usage: replyUsage},
+	}}
+	turn := beginWithHistory(t, caller, NewRegistry(), 8, history)
+
+	result, err := turn.Run(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	messages := caller.messages[0]
+	if len(messages) != 6 {
+		t.Fatalf("first call messages = %+v, want the system message, two history pairs and the question", messages)
+	}
+	if got := messages[0]; got.Role != types.ChatRoleSystem ||
+		!strings.Contains(got.Content, agentSystemPrompt) ||
+		!strings.Contains(got.Content, "Summary of the earlier conversation: Earlier talk about tax.") {
+		t.Errorf("system message = %q, want the prompt with the summary appended", got.Content)
+	}
+	if got := messages[1]; got.Role != types.ChatRoleUser || got.Content != "What is TNCN?" {
+		t.Errorf("history question 1 = %+v, want the first question", got)
+	}
+	if got := messages[2]; got.Role != types.ChatRoleAssistant || got.Content != "A personal income tax." {
+		t.Errorf("history answer 1 = %+v, want the marker stripped", got)
+	}
+	if got := messages[3]; got.Role != types.ChatRoleUser || got.Content != "And 2024?" {
+		t.Errorf("history question 2 = %+v, want the second question", got)
+	}
+	if got := messages[4]; got.Role != types.ChatRoleAssistant ||
+		strings.Contains(got.Content, "[2]") ||
+		len([]rune(got.Content)) != types.ConversationAnswerMaxRunes+1 ||
+		!strings.HasSuffix(got.Content, "…") {
+		t.Errorf("history answer 2 = %d runes, want it cut to %d with an ellipsis and no marker",
+			len([]rune(got.Content)), types.ConversationAnswerMaxRunes)
+	}
+	if got := messages[5]; got.Role != types.ChatRoleUser || got.Content != "Thuế TNCN là gì?" {
+		t.Errorf("last message = %+v, want the current question", got)
+	}
+
+	if len(result.Trace) != 2 || result.Trace[0].Step != types.TraceStepCompactHistory ||
+		result.Trace[0].Technique != "" ||
+		result.Trace[0].Usage == nil || *result.Trace[0].Usage != compactionUsage ||
+		result.Trace[1].Step != types.TraceStepAgentStep {
+		t.Errorf("trace = %+v, want the techniqueless compaction step with its usage before the agent step",
+			result.Trace)
+	}
+	if want := compactionUsage.Add(replyUsage); result.Usage != want {
+		t.Errorf("usage = %+v, want the compaction and first chat call summed to %+v", result.Usage, want)
+	}
+}
+
+func TestAgentHistoryStripsOnlyTheCitationFormThePromptsProduce(t *testing.T) {
+	history := &types.CompactedHistory{Turns: []types.ConversationTurn{{
+		Seq: 1, Question: "Which year?",
+		Answer: "Keep [2024] and [1, 3]; drop [1] and [2][3].",
+	}}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{{Content: "Answer.", FinishReason: "stop"}}}
+	turn := beginWithHistory(t, caller, NewRegistry(), 8, history)
+
+	if _, err := turn.Run(context.Background(), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	messages := caller.messages[0]
+	if len(messages) != 4 {
+		t.Fatalf("first call messages = %+v, want the system, history pair and question", messages)
+	}
+	const want = "Keep [2024] and [1, 3]; drop and."
+	if got := messages[2].Content; got != want {
+		t.Errorf("history answer = %q, want %q", got, want)
 	}
 }
 
@@ -495,7 +594,7 @@ func TestBeginFailsWhenTheFirstChatCallFails(t *testing.T) {
 
 	if _, err := engine.Begin(context.Background(), &types.AnswerRequest{
 		RetrievalRequest: types.RetrievalRequest{Query: "question"},
-	}); err == nil {
+	}, nil); err == nil {
 		t.Fatal("Begin = nil, want the first chat call's failure")
 	}
 }

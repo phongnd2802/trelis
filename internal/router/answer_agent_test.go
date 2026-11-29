@@ -28,13 +28,15 @@ type scriptedToolCaller struct {
 	// failCall is the 1-based call number that fails; 0 fails none.
 	failCall int
 	calls    int
+	messages [][]types.ChatMessage
 	tools    [][]types.ToolDefinition
 }
 
-func (c *scriptedToolCaller) GenerateWithTools(_ context.Context, _ []types.ChatMessage,
+func (c *scriptedToolCaller) GenerateWithTools(_ context.Context, messages []types.ChatMessage,
 	tools []types.ToolDefinition,
 ) (*types.ChatResponse, error) {
 	c.calls++
+	c.messages = append(c.messages, slices.Clone(messages))
 	c.tools = append(c.tools, tools)
 	if c.failCall == c.calls {
 		return nil, errors.New("provider failed after the first call")
@@ -68,13 +70,109 @@ func (r *stubChunkReader) ListReadableDocumentChunks(context.Context, uuid.UUID,
 func newAgentAnswerRouter(caller interfaces.ToolCaller, retrieval interfaces.RetrievalService,
 	chunks interfaces.ChunkReader,
 ) http.Handler {
+	return newAgentAnswerRouterWithHistory(caller, retrieval, chunks, nil, nil, nil)
+}
+
+// newAgentAnswerRouterWithHistory is newAgentAnswerRouter with the
+// Conversation repository and history compactor an agent request carrying a
+// conversation_id needs.
+func newAgentAnswerRouterWithHistory(caller interfaces.ToolCaller, retrieval interfaces.RetrievalService,
+	chunks interfaces.ChunkReader, conversations interfaces.ConversationRepository,
+	documents interfaces.DocumentRepository, compactor interfaces.HistoryCompactor,
+) http.Handler {
 	registry := agent.NewRegistry(
 		agent.NewChunkSearchTool(retrieval),
 		agent.NewDocumentReadTool(chunks),
 	)
 	engine := agent.NewEngine(registry, caller, 8)
-	svc := service.NewAnswerService(nil, nil, nil, nil, service.WithAgentEngine(engine))
+	svc := service.NewAnswerService(nil, nil, conversations, documents,
+		service.WithAgentEngine(engine), service.WithHistoryCompactor(compactor))
 	return newAnswerRouter(svc)
+}
+
+// stubAnswerConversations stands in for the Conversation repository: one
+// Conversation with fixed turns, recording every read and insert.
+type stubAnswerConversations struct {
+	interfaces.ConversationRepository
+	conversation *types.Conversation
+	turns        []types.ConversationTurn
+	getErr       error
+	listErr      error
+	insertErr    error
+	getCalls     int
+	listCalls    int
+	inserts      int
+	gotOwner     uuid.UUID
+	gotLimit     int
+	inserted     []*types.ConversationTurn
+}
+
+func (s *stubAnswerConversations) CreateConversation(context.Context, uuid.UUID) (*types.Conversation, error) {
+	return s.conversation, nil
+}
+
+func (s *stubAnswerConversations) GetConversation(_ context.Context, principalID, _ uuid.UUID) (*types.Conversation, error) {
+	s.getCalls++
+	s.gotOwner = principalID
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.conversation, nil
+}
+
+func (s *stubAnswerConversations) ListConversationTurns(context.Context,
+	uuid.UUID,
+) ([]types.ConversationTurn, error) {
+	return s.turns, s.listErr
+}
+
+func (s *stubAnswerConversations) ListRecentConversationTurns(_ context.Context, _ uuid.UUID,
+	limit int,
+) ([]types.ConversationTurn, error) {
+	s.listCalls++
+	s.gotLimit = limit
+	return s.turns, s.listErr
+}
+
+func (s *stubAnswerConversations) InsertConversationTurn(_ context.Context, _ uuid.UUID,
+	turn *types.ConversationTurn,
+) (*types.ConversationTurn, error) {
+	s.inserts++
+	s.inserted = append(s.inserted, turn)
+	if s.insertErr != nil {
+		return nil, s.insertErr
+	}
+	stored := *turn
+	stored.Seq = int64(s.inserts)
+	return &stored, nil
+}
+
+// stubReadableDocuments answers the readable-Document query with its fixed
+// set; every other DocumentRepository method is left to the embedded nil and
+// would panic if the service called it.
+type stubReadableDocuments struct {
+	interfaces.DocumentRepository
+	readable []uuid.UUID
+}
+
+func (s *stubReadableDocuments) ListReadableDocumentIDs(context.Context, uuid.UUID) ([]uuid.UUID, error) {
+	return s.readable, nil
+}
+
+// stubHistoryCompactor answers a fixed CompactedHistory.
+type stubHistoryCompactor struct {
+	compacted *types.CompactedHistory
+	err       error
+	calls     int
+	got       []types.ConversationTurn
+}
+
+func (s *stubHistoryCompactor) CompactHistory(_ context.Context,
+	history []types.ConversationTurn,
+) (*types.CompactedHistory, error) {
+	s.calls++
+	s.got = slices.Clone(history)
+	return s.compacted, s.err
 }
 
 // agentToolReply is one scripted chunk_search call.
@@ -118,19 +216,75 @@ func TestAnUnknownAnswerModeIsValidation(t *testing.T) {
 	}
 }
 
-func TestAgentModeWithAConversationIsValidation(t *testing.T) {
-	h := newAnswerRouter(service.NewAnswerService(nil, nil, nil, nil))
+func TestAgentModeWithAConversationCarriesHistoryAndRecordsTheTurn(t *testing.T) {
+	conversationID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000c1")
+	historyDocument := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b9")
+	conversations := &stubAnswerConversations{
+		conversation: &types.Conversation{ID: conversationID},
+		turns: []types.ConversationTurn{{
+			Seq: 1, ConversationID: conversationID, Question: "first question",
+			Answer: "first answer [1].", SourceDocumentIDs: []uuid.UUID{historyDocument},
+		}},
+	}
+	compactor := &stubHistoryCompactor{compacted: &types.CompactedHistory{
+		Turns:   conversations.turns,
+		Summary: "Earlier conversation summary.",
+	}}
+	caller := &scriptedToolCaller{replies: []*types.ChatResponse{{
+		Content: "Alpha.", FinishReason: "stop",
+	}}}
+	h := newAgentAnswerRouterWithHistory(caller, &stubRetrieval{}, &stubChunkReader{},
+		conversations, &stubReadableDocuments{readable: []uuid.UUID{historyDocument}}, compactor)
 
 	rec := postJSON(t, h, "/answer",
-		`{"query":"who won?","mode":"agent","conversation_id":"0190d2a8-0000-7000-8000-0000000000c1"}`,
+		`{"query":"follow-up","mode":"agent","conversation_id":"`+conversationID.String()+`"}`,
 		"Bearer trelis_alice")
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /answer = %d %s, want 400", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want 200", rec.Code, rec.Body)
 	}
-	e := decode(t, rec)
-	if e.Success || e.Error == nil || e.Error.Code != int(apperrors.ErrValidation) ||
-		!strings.Contains(e.Error.Message, "conversation_id is not supported with mode agent") {
-		t.Errorf("body = %s, want the agent conversation validation error", rec.Body)
+	var got types.AnswerResult
+	if err := json.Unmarshal(decode(t, rec).Data, &got); err != nil {
+		t.Fatalf("data in %s is not an AnswerResult: %v", rec.Body, err)
+	}
+	if got.Answer != "Alpha." {
+		t.Errorf("answer = %q, want the model's answer", got.Answer)
+	}
+	if conversations.getCalls != 1 || conversations.gotOwner != alice.ID || conversations.listCalls != 1 {
+		t.Errorf("conversation reads = %d gets for %s, %d lists; want one ownership check and one history load",
+			conversations.getCalls, conversations.gotOwner, conversations.listCalls)
+	}
+	if compactor.calls != 1 {
+		t.Fatalf("compaction ran %d times, want once for the loaded history", compactor.calls)
+	}
+	if len(caller.messages) != 1 {
+		t.Fatalf("chat calls = %d, want the final answer call", len(caller.messages))
+	}
+	messages := caller.messages[0]
+	if len(messages) != 4 {
+		t.Fatalf("first chat messages = %+v, want the system message, the history pair and the question", messages)
+	}
+	if messages[0].Role != types.ChatRoleSystem ||
+		!strings.Contains(messages[0].Content, "Summary of the earlier conversation: Earlier conversation summary.") {
+		t.Errorf("system message = %q, want the summary appended", messages[0].Content)
+	}
+	if messages[1].Role != types.ChatRoleUser || messages[1].Content != "first question" {
+		t.Errorf("history question = %+v, want the first turn's question", messages[1])
+	}
+	if messages[2].Role != types.ChatRoleAssistant || messages[2].Content != "first answer." {
+		t.Errorf("history answer = %+v, want its marker stripped", messages[2])
+	}
+	if messages[3].Role != types.ChatRoleUser || messages[3].Content != "follow-up" {
+		t.Errorf("last message = %+v, want the current question", messages[3])
+	}
+	if conversations.inserts != 1 {
+		t.Fatalf("recorded %d turns, want exactly one", conversations.inserts)
+	}
+	turn := conversations.inserted[0]
+	if turn.Question != "follow-up" || turn.Answer != "Alpha." || turn.RewrittenQuery != nil {
+		t.Errorf("recorded turn = %+v, want the raw question, cleaned answer and no rewritten query", turn)
+	}
+	if want := []uuid.UUID{historyDocument}; !slices.Equal(turn.SourceDocumentIDs, want) {
+		t.Errorf("turn source Documents = %v, want the history's %v", turn.SourceDocumentIDs, want)
 	}
 }
 

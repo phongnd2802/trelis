@@ -80,6 +80,24 @@ func (tr *trelis) askInConversation(t *testing.T, key, conversationID string, bo
 	return answer
 }
 
+// chatMessageView is one message of a chat request.
+type chatMessageView struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// chatMessages decodes a chat request's messages.
+func chatMessages(t *testing.T, body []byte) []chatMessageView {
+	t.Helper()
+	var chatBody struct {
+		Messages []chatMessageView `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &chatBody); err != nil {
+		t.Fatalf("decode chat request: %v", err)
+	}
+	return chatBody.Messages
+}
+
 // chatPromptText joins the request's message texts, the way the fake
 // provider's rules see them.
 func chatPromptText(t *testing.T, body []byte) string {
@@ -457,5 +475,252 @@ func TestAConversationOverBudgetCompactsItsHistory(t *testing.T) {
 	if !strings.Contains(rewritePrompt, "Q: và mức thuế thì sao?") ||
 		strings.Contains(rewritePrompt, "Q: Thuế TNCN là gì?") {
 		t.Errorf("rewrite prompt %q does not carry only the kept turn", rewritePrompt)
+	}
+}
+
+func TestAnAgentFollowUpCarriesTheConversationHistory(t *testing.T) {
+	tr := start(t)
+	alice, bob := tr.principalKey(t, "alice"), tr.principalKey(t, "bob")
+
+	docID := tr.upload(t, alice, "tax.md",
+		"# Thuế\n\nThuế TNCN là thuế thu nhập cá nhân. Mức giảm trừ gia cảnh là mười một triệu đồng mỗi tháng.\n")
+	if got := tr.waitForIngest(t, alice, docID); got.ParseStatus != "completed" {
+		t.Fatalf("Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+
+	const (
+		firstQuestion  = "Thuế TNCN là gì?"
+		firstAnswer    = "Thuế TNCN là thuế thu nhập cá nhân [1]."
+		followUp       = "và mức giảm trừ thì sao?"
+		followUpAnswer = "Mức giảm trừ là mười một triệu [1]."
+	)
+	tr.provider.Reply(modeltest.Contains("Question:"), modeltest.Text(firstAnswer))
+	tr.provider.Script(modeltest.HasTool("chunk_search"),
+		modeltest.Call("chunk_search", `{"query":"Thuế TNCN"}`),
+		modeltest.Text(followUpAnswer),
+	)
+
+	conversationID := tr.createConversation(t, alice)
+	first := tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            firstQuestion,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	if first.Data.Answer != firstAnswer {
+		t.Errorf("first answer = %q, want the cited pipeline answer %q", first.Data.Answer, firstAnswer)
+	}
+
+	second := tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            followUp,
+		"mode":             "agent",
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	if second.Data.Answer != followUpAnswer {
+		t.Errorf("agent follow-up answer = %q, want %q", second.Data.Answer, followUpAnswer)
+	}
+	if second.Data.Debug == nil {
+		t.Fatal("agent follow-up debug = nil, want its trace and usage")
+	}
+
+	// The agent's first chat request carries the first turn as a user question
+	// and an assistant answer with its old citation marker stripped.
+	var agentRequest []byte
+	for _, request := range tr.provider.Requests(modeltest.ChatCompletions) {
+		var body struct {
+			Tools []json.RawMessage `json:"tools"`
+		}
+		if err := json.Unmarshal(request.Body, &body); err != nil {
+			t.Fatalf("decode chat request: %v", err)
+		}
+		if len(body.Tools) > 0 {
+			agentRequest = request.Body
+			break
+		}
+	}
+	if agentRequest == nil {
+		t.Fatal("no chat request offered tools, want the agent's first call")
+	}
+	messages := chatMessages(t, agentRequest)
+	historyPair := false
+	for i := 0; i+1 < len(messages); i++ {
+		if messages[i].Role == "user" && messages[i].Content == firstQuestion &&
+			messages[i+1].Role == "assistant" &&
+			messages[i+1].Content == "Thuế TNCN là thuế thu nhập cá nhân." {
+			historyPair = true
+			break
+		}
+	}
+	if !historyPair {
+		t.Errorf("agent's first chat messages = %+v, want the first turn's question and marker-free answer", messages)
+	}
+
+	// GET /conversations/{id} shows both turns: the pipeline one and the
+	// agent follow-up, neither with a rewritten query.
+	resp := tr.get(t, "/conversations/"+conversationID, alice)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /conversations/%s = %d %s, want 200", conversationID, resp.StatusCode, body)
+	}
+	var conversation conversationView
+	if err := json.NewDecoder(resp.Body).Decode(&conversation); err != nil {
+		t.Fatalf("decode GET /conversations: %v", err)
+	}
+	if len(conversation.Data.Turns) != 2 {
+		t.Fatalf("turns = %+v, want the pipeline turn and the agent turn", conversation.Data.Turns)
+	}
+	if turn := conversation.Data.Turns[0]; turn.Seq != 1 || turn.Question != firstQuestion ||
+		turn.Answer != firstAnswer || turn.RewrittenQuery != nil || turn.Withheld {
+		t.Errorf("turn 1 = %+v, want the first pipeline question and answer", turn)
+	}
+	if turn := conversation.Data.Turns[1]; turn.Seq != 2 || turn.Question != followUp ||
+		turn.Answer != followUpAnswer || turn.RewrittenQuery != nil || turn.Withheld {
+		t.Errorf("turn 2 = %+v, want the agent follow-up and its answer", turn)
+	}
+
+	// Another Principal naming the Conversation in agent mode gets the same
+	// 404, before any model call.
+	before := len(tr.provider.Requests(modeltest.ChatCompletions))
+	foreign := tr.post(t, "/answer", bob, map[string]any{
+		"query":           "who won?",
+		"mode":            "agent",
+		"conversation_id": conversationID,
+	})
+	foreignBody, _ := io.ReadAll(foreign.Body)
+	if foreign.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /answer for another Principal = %d %s, want 404", foreign.StatusCode, foreignBody)
+	}
+	if after := len(tr.provider.Requests(modeltest.ChatCompletions)); after != before {
+		t.Errorf("a rejected foreign Conversation made %d chat calls, want none", after-before)
+	}
+}
+
+func TestAnAgentTurnIsWithheldWhenItsToolDocumentIsNoLongerReadable(t *testing.T) {
+	tr := start(t)
+	alice := tr.principalKey(t, "alice")
+
+	taxID := tr.upload(t, alice, "tax.md",
+		"# Thuế\n\nThuế TNCN là thuế thu nhập cá nhân.\n")
+	if got := tr.waitForIngest(t, alice, taxID); got.ParseStatus != "completed" {
+		t.Fatalf("tax Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+	creditID := tr.upload(t, alice, "credit.md",
+		"# Tín dụng\n\nHạn mức tín dụng là năm mươi triệu đồng.\n")
+	if got := tr.waitForIngest(t, alice, creditID); got.ParseStatus != "completed" {
+		t.Fatalf("credit Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+
+	const (
+		firstQuestion  = "Thuế TNCN là gì?"
+		firstAnswer    = "Thuế TNCN là thuế thu nhập cá nhân [1]."
+		followUp       = "và hạn mức tín dụng thì sao?"
+		followUpAnswer = "Hạn mức tín dụng là năm mươi triệu [1]."
+		afterQuestion  = "và thuế suất thì sao?"
+	)
+	tr.provider.Reply(modeltest.Contains("Question:"), modeltest.Text(firstAnswer))
+	tr.provider.Script(modeltest.HasTool("chunk_search"),
+		modeltest.Call("chunk_search", `{"query":"hạn mức tín dụng"}`),
+		modeltest.Text(followUpAnswer),
+	)
+
+	conversationID := tr.createConversation(t, alice)
+	first := tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            firstQuestion,
+		"top_k":            1,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	if first.Data.Answer != firstAnswer {
+		t.Errorf("first answer = %q, want the cited pipeline answer %q", first.Data.Answer, firstAnswer)
+	}
+	second := tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            followUp,
+		"mode":             "agent",
+		"top_k":            1,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	if second.Data.Answer != followUpAnswer {
+		t.Errorf("agent follow-up answer = %q, want %q", second.Data.Answer, followUpAnswer)
+	}
+	if second.Data.Debug == nil || len(second.Data.Debug.Results) != 1 ||
+		second.Data.Debug.Results[0].DocumentID != creditID {
+		t.Errorf("agent debug results = %+v, want the chunk_search hit in the credit Document %s",
+			second.Data.Debug, creditID)
+	}
+
+	// The agent turn records the Document its chunk_search tool read, so it
+	// is shown while that Document stays readable.
+	resp := tr.get(t, "/conversations/"+conversationID, alice)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /conversations/%s = %d %s, want 200", conversationID, resp.StatusCode, body)
+	}
+	var beforeDelete conversationView
+	if err := json.NewDecoder(resp.Body).Decode(&beforeDelete); err != nil {
+		t.Fatalf("decode GET /conversations: %v", err)
+	}
+	if len(beforeDelete.Data.Turns) != 2 {
+		t.Fatalf("turns = %+v, want the pipeline turn and the agent turn", beforeDelete.Data.Turns)
+	}
+	if turn := beforeDelete.Data.Turns[1]; turn.Withheld || turn.Answer != followUpAnswer {
+		t.Errorf("agent turn before the deletion = %+v, want it shown with its answer", turn)
+	}
+
+	// Deleting the Document the tool read withholds the agent turn; the
+	// pipeline turn only depends on the other Document and stays shown.
+	deleted := tr.deleteDocument(t, alice, creditID)
+	if deleted.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(deleted.Body)
+		t.Fatalf("DELETE /documents/%s = %d %s, want 204", creditID, deleted.StatusCode, body)
+	}
+	resp = tr.get(t, "/conversations/"+conversationID, alice)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("GET /conversations/%s after deleting the tool Document = %d %s, want 200",
+			conversationID, resp.StatusCode, body)
+	}
+	var afterDelete conversationView
+	if err := json.NewDecoder(resp.Body).Decode(&afterDelete); err != nil {
+		t.Fatalf("decode GET /conversations: %v", err)
+	}
+	if len(afterDelete.Data.Turns) != 2 {
+		t.Fatalf("turns = %+v, want both turns still listed", afterDelete.Data.Turns)
+	}
+	if turn := afterDelete.Data.Turns[0]; turn.Withheld || turn.Answer != firstAnswer {
+		t.Errorf("pipeline turn after the deletion = %+v, want it still shown", turn)
+	}
+	if turn := afterDelete.Data.Turns[1]; !turn.Withheld || turn.Answer != "" || turn.RewrittenQuery != nil {
+		t.Errorf("agent turn after the deletion = %+v, want it withheld with no answer", turn)
+	}
+
+	// The next agent follow-up sees the still-readable pipeline turn but not
+	// the withheld agent turn.
+	tr.provider.Script(modeltest.HasTool("chunk_search"),
+		modeltest.Text("Không có thông tin."))
+	before := len(tr.provider.Requests(modeltest.ChatCompletions))
+	tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            afterQuestion,
+		"mode":             "agent",
+		"top_k":            1,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	requests := tr.provider.Requests(modeltest.ChatCompletions)
+	if len(requests) != before+1 {
+		t.Fatalf("the next agent follow-up made %d chat calls, want its first call only",
+			len(requests)-before)
+	}
+	messages := chatMessages(t, requests[before].Body)
+	var carriesFirst, carriesWithheld bool
+	for _, message := range messages {
+		if message.Content == firstQuestion || message.Content == "Thuế TNCN là thuế thu nhập cá nhân." {
+			carriesFirst = true
+		}
+		if message.Content == followUp ||
+			message.Content == "Hạn mức tín dụng là năm mươi triệu." {
+			carriesWithheld = true
+		}
+	}
+	if !carriesFirst {
+		t.Errorf("the next agent's first chat messages = %+v, want the readable first turn", messages)
+	}
+	if carriesWithheld {
+		t.Errorf("the next agent's first chat messages = %+v, want the withheld agent turn left out", messages)
 	}
 }

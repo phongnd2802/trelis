@@ -18,10 +18,15 @@ const ConversationHistoryMaxTurnsDefault = 50
 // prompt can therefore carry up to about twice the budget.
 const ConversationHistoryBudgetDefault = 6000
 
+// ConversationAnswerMaxRunes is how much of each Conversation History answer
+// a prompt carries. An answer is the longest part of the history, so cutting
+// it keeps a prompt small without hiding the question's subject.
+const ConversationAnswerMaxRunes = 1000
+
 // Conversation is a sequence of question and answer turns one Principal owns.
 // A follow-up question carries its Conversation History into retrieval, so a
 // reference such as "and what about 2024?" can be rewritten into a standalone
-// query (GLOSSARY.md).
+// query, or into an Agent Answer's chat messages (GLOSSARY.md).
 type Conversation struct {
 	// ID identifies the Conversation on every route that reads it.
 	ID uuid.UUID `json:"id"`
@@ -63,4 +68,35 @@ type ConversationTurn struct {
 	Answer string `json:"answer"`
 	// CreatedAt is when the turn was recorded.
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// PromptAnswer returns the answer as a prompt carries it: cut to
+// ConversationAnswerMaxRunes runes, with an ellipsis when it was cut.
+func (t ConversationTurn) PromptAnswer() string {
+	runes := []rune(t.Answer)
+	if len(runes) <= ConversationAnswerMaxRunes {
+		return t.Answer
+	}
+	return string(runes[:ConversationAnswerMaxRunes]) + "…"
+}
+
+// CompactedHistory is Conversation History prepared for a prompt: the turns
+// kept verbatim and the summary of the older turns that no longer fit the
+// history budget.
+type CompactedHistory struct {
+	// Turns are the turns kept verbatim, oldest first.
+	Turns []ConversationTurn
+	// Summary is the summary of the older turns, empty when none was
+	// compacted or the chat role answered nothing usable.
+	Summary string
+	// Step is the compact_history trace step of the call that wrote the
+	// summary, with its usage when the chat role answered; its Step is empty
+	// when no call ran.
+	Step TraceStep
+}
+
+// Compacted reports whether a chat call compacted older turns into Summary,
+// so Step and its usage belong in the answer's trace and total.
+func (h *CompactedHistory) Compacted() bool {
+	return h != nil && h.Step.Step != ""
 }

@@ -17,10 +17,11 @@ type AnswerRequest struct {
 	// Agent Answer.
 	Mode AnswerMode `json:"mode,omitempty"`
 	// ConversationID asks the answer to carry the Conversation's last turns
-	// into retrieval and to record this question and answer as its next turn;
-	// nil answers without history and records nothing. The Conversation must
-	// belong to the caller, and an unknown or foreign one is a 404 before any
-	// retrieval or model call. Agent Answers do not support it yet.
+	// into retrieval (pipeline) or the agent's chat messages (agent) and to
+	// record this question and answer as its next turn; nil answers without
+	// history and records nothing. The Conversation must belong to the caller,
+	// and an unknown or foreign one is a 404 before any retrieval or model
+	// call.
 	ConversationID *uuid.UUID `json:"conversation_id,omitempty"`
 	// Debug asks the answer to carry the retrieved Chunks, the trace and the
 	// token usage of every chat call; false leaves the debug object out entirely.
@@ -39,9 +40,7 @@ const (
 )
 
 // Validate checks the answer request's mode and then the retrieval fields it
-// embeds. An omitted mode becomes pipeline; an unknown mode and a
-// conversation_id with the agent mode are rejected, the latter because Agent
-// Answers do not carry Conversation History yet.
+// embeds. An omitted mode becomes pipeline; an unknown mode is rejected.
 func (r *AnswerRequest) Validate() error {
 	if err := r.validateMode(); err != nil {
 		return err
@@ -56,12 +55,7 @@ func (r *AnswerRequest) validateMode() error {
 		r.Mode = AnswerModePipeline
 	}
 	switch r.Mode {
-	case AnswerModePipeline:
-		return nil
-	case AnswerModeAgent:
-		if r.ConversationID != nil {
-			return fmt.Errorf("conversation_id is not supported with mode agent yet")
-		}
+	case AnswerModePipeline, AnswerModeAgent:
 		return nil
 	default:
 		return fmt.Errorf("mode must be %q or %q, got %q", AnswerModePipeline, AnswerModeAgent, r.Mode)
@@ -84,14 +78,14 @@ type Citation struct {
 }
 
 // AnswerDebug is what a POST /answer with debug: true adds to the answer: the
-// retrieved Chunks exactly as POST /retrieve would answer them, the trace of
-// the retrieval steps plus the generate step, and what its chat calls cost.
+// Chunks the answer used (retrieved for a Pipeline Answer, the tool sources
+// for an Agent Answer), the trace of its steps, and what its chat calls cost.
 type AnswerDebug struct {
 	Results []RetrievedChunk `json:"results"`
 	Trace   []TraceStep      `json:"trace"`
 	// Usage is the token accounting of every chat call the answer made,
-	// retrieval's history compaction, rewrite, decomposition or hypothetical
-	// answer included; zeros when none was made.
+	// a Conversation History compaction, query rewrite, decomposition or
+	// hypothetical answer included; zeros when none was made.
 	Usage TokenUsage `json:"usage"`
 }
 

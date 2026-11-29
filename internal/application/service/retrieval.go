@@ -65,18 +65,19 @@ func WithHistoryBudget(budget int) RetrievalServiceOption {
 	return func(s *retrievalService) { s.historyBudget = budget }
 }
 
-// NewRetrievalService returns the retrieval use case. embedder may be nil
+// NewRetrievalService returns the retrieval use case, with the Conversation
+// History compaction its query_rewrite stage shares. embedder may be nil
 // when no embedding model is configured; dense retrieval then answers a
 // service-unavailable error, while BM25 still runs. reranker may be nil when
 // no rerank model is configured; a request naming rerank then answers a
 // service-unavailable error. chat may be nil when no chat model is
 // configured; a request naming query_rewrite, query_decomposition or hyde
 // then answers a service-unavailable error. opts set the Conversation History
-// budget.
+// budget, which also bounds the history compaction an Agent Answer uses.
 func NewRetrievalService(documents interfaces.DocumentRepository, chunks interfaces.ChunkSearcher,
 	embedder interfaces.Embedder, reranker interfaces.Reranker, chat interfaces.Generator,
 	opts ...RetrievalServiceOption,
-) interfaces.RetrievalService {
+) interfaces.RetrievalWithHistory {
 	s := &retrievalService{documents: documents, chunks: chunks, embedder: embedder, reranker: reranker,
 		chat: chat, historyBudget: types.ConversationHistoryBudgetDefault}
 	for _, opt := range opts {
@@ -156,17 +157,16 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	// a summary, so a long Conversation still rewrites from what it discussed.
 	query := req.Query
 	if rewriteOn && len(req.History) > 0 {
-		history, summary := req.History, ""
-		if older, kept := splitHistory(history, s.historyBudget); len(older) > 0 {
-			var step types.TraceStep
-			summary, step, err = s.compactHistory(ctx, older)
-			if err != nil {
-				return nil, err
-			}
-			recordChatStep(result, step)
-			history = kept
+		history, err := s.CompactHistory(ctx, req.History)
+		if err != nil {
+			return nil, err
 		}
-		rewritten, step, err := s.rewriteQuery(ctx, req.Query, history, summary)
+		if history.Compacted() {
+			step := history.Step
+			step.Technique = types.RetrievalTechniqueQueryRewrite
+			recordChatStep(result, step)
+		}
+		rewritten, step, err := s.rewriteQuery(ctx, req.Query, history.Turns, history.Summary)
 		if err != nil {
 			return nil, err
 		}
@@ -368,17 +368,40 @@ func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 	return rewritten, step, nil
 }
 
-// compactHistory folds the older turns that no longer fit the history budget
-// into one summary with the chat role, and returns the summary with the trace
-// step that records the call. The reply is trimmed and the summary is cut to
-// the budget's length; a nil or blank reply leaves no summary, so the rewrite
-// carries only the kept turns. A provider failure keeps its own error, mapped
-// like the other model calls.
-func (s *retrievalService) compactHistory(ctx context.Context,
+// CompactHistory prepares history for a prompt: the turns that fit the
+// history budget are kept verbatim and the older ones are folded into one
+// summary with the chat role. The returned step records that call and carries
+// its usage; a history that fits leaves Step zero, so no caller records a
+// step for a call that never ran. The step names no technique, because an
+// Agent Answer runs no retrieval technique; the query_rewrite stage sets it
+// on its copy before recording.
+func (s *retrievalService) CompactHistory(ctx context.Context,
+	history []types.ConversationTurn,
+) (*types.CompactedHistory, error) {
+	older, kept := splitHistory(history, s.historyBudget)
+	compacted := &types.CompactedHistory{Turns: kept}
+	if len(older) == 0 {
+		return compacted, nil
+	}
+	summary, step, err := s.summarizeHistory(ctx, older)
+	if err != nil {
+		return nil, err
+	}
+	compacted.Summary = summary
+	compacted.Step = step
+	return compacted, nil
+}
+
+// summarizeHistory folds the older turns that no longer fit the history
+// budget into one summary with the chat role, and returns the summary with the
+// trace step that records the call. The reply is trimmed and the summary is
+// cut to the budget's length; a nil or blank reply leaves no summary, so the
+// prompt carries only the kept turns. A provider failure keeps its own error,
+// mapped like the other model calls.
+func (s *retrievalService) summarizeHistory(ctx context.Context,
 	older []types.ConversationTurn,
 ) (string, types.TraceStep, error) {
-	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory,
-		types.RetrievalTechniqueQueryRewrite, compactTurns(older))
+	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory, "", compactTurns(older))
 	if err != nil {
 		return "", types.TraceStep{}, fmt.Errorf("compact history: %w", err)
 	}
@@ -395,7 +418,7 @@ func (s *retrievalService) compactHistory(ctx context.Context,
 // splitHistory splits history into the older turns that no longer fit budget
 // and the turns kept verbatim, both oldest first. A turn costs what the
 // rewrite prompt carries for it: its question and its answer truncated to
-// rewriteAnswerMaxRunes runes. Turns are kept newest first while the running
+// ConversationAnswerMaxRunes runes. Turns are kept newest first while the running
 // total stays within budget, and the latest turn is always kept, even when it
 // alone exceeds the budget. The summary of the older turns is cut separately,
 // so this budget bounds the kept turns, not the whole rewrite prompt.
@@ -404,7 +427,7 @@ func splitHistory(history []types.ConversationTurn, budget int) (older, kept []t
 	total := 0
 	for i := len(history) - 1; i >= 0; i-- {
 		turn := history[i]
-		cost := utf8.RuneCountInString(turn.Question) + utf8.RuneCountInString(truncateAnswer(turn.Answer))
+		cost := utf8.RuneCountInString(turn.Question) + utf8.RuneCountInString(turn.PromptAnswer())
 		if i < len(history)-1 && total+cost > budget {
 			break
 		}

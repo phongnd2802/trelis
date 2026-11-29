@@ -19,3 +19,23 @@ type RetrievalService interface {
 	// with the trace of the steps it took.
 	Retrieve(ctx context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error)
 }
+
+// HistoryCompactor prepares Conversation History for a prompt. The retrieval
+// service implements it with the same budget and compaction call its
+// query_rewrite stage uses, so an Agent Answer carries history exactly as a
+// Pipeline Answer does.
+type HistoryCompactor interface {
+	// CompactHistory returns history's turns kept verbatim and the summary of
+	// the older ones, with the compact_history trace step and usage of the
+	// chat call that wrote it. A history that fits the budget returns every
+	// turn, no summary and a zero Step.
+	CompactHistory(ctx context.Context, history []types.ConversationTurn) (*types.CompactedHistory, error)
+}
+
+// RetrievalWithHistory is the retrieval use case with its Conversation
+// History compaction. Both share one history budget, so an answer compacts
+// history with exactly the rules the query_rewrite stage uses.
+type RetrievalWithHistory interface {
+	RetrievalService
+	HistoryCompactor
+}

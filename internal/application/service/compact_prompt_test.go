@@ -82,9 +82,9 @@ func TestSplitHistoryCountsAnAnswerTruncatedTheWayTheRewriteDoes(t *testing.T) {
 	// The answer is 200 runes over the rewrite's cut, so the turn costs
 	// exactly the truncated answer plus one question rune.
 	history := []types.ConversationTurn{{
-		Seq: 1, Question: "q", Answer: strings.Repeat("x", rewriteAnswerMaxRunes+200),
+		Seq: 1, Question: "q", Answer: strings.Repeat("x", types.ConversationAnswerMaxRunes+200),
 	}}
-	budget := rewriteAnswerMaxRunes + 1
+	budget := types.ConversationAnswerMaxRunes + 1
 	older, kept := splitHistory(history, budget)
 
 	if len(older) != 0 || len(kept) != 1 {
@@ -95,7 +95,7 @@ func TestSplitHistoryCountsAnAnswerTruncatedTheWayTheRewriteDoes(t *testing.T) {
 
 func TestCompactTurnsCarriesTheOlderTurnsOldestFirst(t *testing.T) {
 	older := []types.ConversationTurn{
-		{Seq: 1, Question: "first", Answer: strings.Repeat("a", rewriteAnswerMaxRunes+10)},
+		{Seq: 1, Question: "first", Answer: strings.Repeat("a", types.ConversationAnswerMaxRunes+10)},
 		{Seq: 2, Question: "second", Answer: "short"},
 	}
 	turns := compactTurns(older)
@@ -108,8 +108,8 @@ func TestCompactTurnsCarriesTheOlderTurnsOldestFirst(t *testing.T) {
 		second < 0 || first > second {
 		t.Errorf("compact user message %q does not carry the turns oldest first", user)
 	}
-	if !strings.Contains(user, "A: "+strings.Repeat("a", rewriteAnswerMaxRunes)+"…") {
+	if !strings.Contains(user, "A: "+strings.Repeat("a", types.ConversationAnswerMaxRunes)+"…") {
 		t.Errorf("compact user message %q does not carry the answer cut to %d runes",
-			user, rewriteAnswerMaxRunes)
+			user, types.ConversationAnswerMaxRunes)
 	}
 }

@@ -74,17 +74,18 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 
 // startAgentStream validates req, makes the Agent Answer's first chat call on
 // the detached, timeout-bounded context, and only then creates the answer's
-// hub entry. A provider rejection on that first call is therefore the same
-// JSON 502 the non-streamed answer returns, with no SSE headers and no error
-// event. It drains the rest of the loop in the background.
+// hub entry. A provider rejection on that first call, or a history compaction
+// before it, is therefore the same JSON error the non-streamed answer returns,
+// with no SSE headers and no error event. It drains the rest of the loop in
+// the background.
 func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerRequest) (uuid.UUID, error) {
-	principal, err := s.prepareAgent(ctx, req)
+	principal, history, err := s.prepareAgent(ctx, req)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
 	stopWatching := watchShutdown(genCtx, cancel)
-	turn, err := s.agent.Begin(genCtx, req)
+	turn, err := s.agent.Begin(genCtx, req, history)
 	if err != nil {
 		stopWatching()
 		cancel()
@@ -97,7 +98,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 		defer s.generations.Done()
 		defer cancel()
 		defer stopWatching()
-		s.generateAgent(genCtx, id, turn, req)
+		s.generateAgent(genCtx, id, principal.ID, turn, req)
 	}()
 	return id, nil
 }
@@ -105,11 +106,14 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 // generateAgent drains one agent turn into the hub: tool_call and tool_result
 // events as the tools run, then the final answer as one token event, one
 // citation event per cited source, and the terminal done (or error) event.
-// Failure is logged here, once, where it becomes the error event; content
-// never reaches the log. When an append finds the stream already ended, the
-// turn's context is cancelled so no more chat or tool calls run.
-func (s *answerService) generateAgent(ctx context.Context, id uuid.UUID, turn interfaces.AgentTurn,
-	req *types.AnswerRequest,
+// When the request belongs to a Conversation the turn is recorded before the
+// answer events, so a failed record ends the stream with the generic error
+// and no done, as the pipeline stream does. Failure is logged here, once,
+// where it becomes the error event; content never reaches the log. When an
+// append finds the stream already ended, the turn's context is cancelled so no
+// more chat or tool calls run.
+func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.UUID,
+	turn interfaces.AgentTurn, req *types.AnswerRequest,
 ) {
 	defer s.streams.finish(id)
 
@@ -131,6 +135,11 @@ func (s *answerService) generateAgent(ctx context.Context, id uuid.UUID, turn in
 		return
 	}
 	answer, markers := parseCitations(result.Answer, len(result.Sources))
+	if err := s.recordTurn(ctx, principalID, req,
+		agentTurnSourceDocumentIDs(result.Sources, req.History), nil, answer); err != nil {
+		s.failRecordTurn(ctx, id, req, err)
+		return
+	}
 	if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: result.Answer}) {
 		return
 	}
@@ -156,7 +165,7 @@ func (s *answerService) startNoSourcesStream(ctx context.Context, owner uuid.UUI
 	id := s.streams.start(owner)
 	answer := noSourcesReply(req.Query)
 	s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: answer})
-	if err := s.recordTurn(ctx, owner, req, retrieved, answer); err != nil {
+	if err := s.recordPipelineTurn(ctx, owner, req, retrieved, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
 		return id
 	}
@@ -268,7 +277,7 @@ func (s *answerService) finishAnswer(ctx context.Context, id, principalID uuid.U
 	retrieved *types.RetrievalResult, reply answerReply, req *types.AnswerRequest,
 ) {
 	answer, markers := parseCitations(reply.text, len(retrieved.Results))
-	if err := s.recordTurn(ctx, principalID, req, retrieved, answer); err != nil {
+	if err := s.recordPipelineTurn(ctx, principalID, req, retrieved, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
 		return
 	}

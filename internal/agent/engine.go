@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,12 @@ import (
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
+
+// historyCitationMarker matches the citation form the prompts produce — one
+// to three digits, optionally repeated back to back, such as [2] or [1][3] —
+// with the spaces before it, so removing it leaves no double space. A longer
+// bracketed number such as [2024] is text, not a citation.
+var historyCitationMarker = regexp.MustCompile(` *\[\d{1,3}\](?:\[\d{1,3}\])*`)
 
 // maxStepsFinishReason is the finish reason of an Agent Answer whose step
 // limit forced the final, tool-free chat call.
@@ -42,8 +49,13 @@ func NewEngine(registry *Registry, chat interfaces.ToolCaller, maxSteps int) *En
 
 // Begin starts an Agent Answer and makes its first chat call with the
 // registry's tools offered, so a provider rejection there is returned before
-// any Answer Event exists.
-func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest) (interfaces.AgentTurn, error) {
+// any Answer Event exists. history, when non-nil, is the Conversation's
+// prepared history: its kept turns become earlier user and assistant
+// messages, its summary is appended to the system message, and its compaction
+// step and usage lead the answer's trace and usage.
+func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
+	history *types.CompactedHistory,
+) (interfaces.AgentTurn, error) {
 	if req == nil {
 		return nil, errors.New("agent answer: no request")
 	}
@@ -56,13 +68,45 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest) (interface
 		markers: make(map[uuid.UUID]int),
 		messages: []types.ChatMessage{
 			{Role: types.ChatRoleSystem, Content: agentSystemPrompt},
-			{Role: types.ChatRoleUser, Content: req.Query},
 		},
 	}
+	if history != nil {
+		t.addHistory(history)
+	}
+	t.messages = append(t.messages, types.ChatMessage{Role: types.ChatRoleUser, Content: req.Query})
 	if err := t.call(ctx, true); err != nil {
 		return nil, err
 	}
 	return t, nil
+}
+
+// addHistory puts the prepared Conversation History into the chat messages:
+// the summary after the system prompt, then each kept turn as its question and
+// answer, oldest first. The compaction step and its usage come first in the
+// answer's trace and usage, because the call ran before the first chat step.
+func (t *turn) addHistory(history *types.CompactedHistory) {
+	if history.Summary != "" {
+		t.messages[0].Content += "\n\nSummary of the earlier conversation: " + history.Summary
+	}
+	for _, earlier := range history.Turns {
+		t.messages = append(t.messages,
+			types.ChatMessage{Role: types.ChatRoleUser, Content: earlier.Question},
+			types.ChatMessage{Role: types.ChatRoleAssistant, Content: historyAnswer(earlier)},
+		)
+	}
+	if history.Compacted() {
+		t.trace = append(t.trace, history.Step)
+		if history.Step.Usage != nil {
+			t.usage = t.usage.Add(*history.Step.Usage)
+		}
+	}
+}
+
+// historyAnswer is how one Conversation History answer reaches the chat role:
+// its citation markers removed, because they numbered sources of that earlier
+// turn, and the answer cut to the length the history budget counted.
+func historyAnswer(turn types.ConversationTurn) string {
+	return historyCitationMarker.ReplaceAllString(turn.PromptAnswer(), "")
 }
 
 // turn is one Agent Answer in progress: the chat messages so far, the last
