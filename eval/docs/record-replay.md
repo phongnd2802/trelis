@@ -95,7 +95,9 @@ uv run --project eval trelis-eval proxy --mode record \
 ```
 
 Set `TRELIS_EVAL_JUDGE_BASE_URL=http://127.0.0.1:4100/judge` for the harness
-in both modes. The proxy's startup hint prints
+in both modes. `scripts/eval-stack.sh up record|replay --judge` starts the proxy
+with that route and prints the line; `--chat` does the same for Trelis's
+chat role. The proxy's startup hint prints
 `TRELIS_MODELS_<ROLE>_BASE_URL` lines for Trelis's own roles, including a
 `TRELIS_MODELS_JUDGE_BASE_URL` for the service's judge role; the harness's
 judge is not that role, so set `TRELIS_EVAL_JUDGE_BASE_URL` to the same URL
