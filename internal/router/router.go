@@ -21,8 +21,8 @@ import (
 // needs an API key that authn accepts, so a caller without one cannot map
 // the routes. principals serves /me and Group membership, docs /documents,
 // retrieval /retrieve, answers /answer and /answers, conversations
-// /conversations, chunks /chunks; any may be nil only where its routes are
-// never called.
+// /conversations, chunks /chunks, toolApprovals /tool-approvals; any may be
+// nil only where its routes are never called.
 //
 //	@title						Trelis API
 //	@version					0.1.0
@@ -37,6 +37,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 	principals *handler.PrincipalHandler, docs *handler.DocumentHandler,
 	retrieval *handler.RetrievalHandler, answers *handler.AnswerHandler,
 	conversations *handler.ConversationHandler, chunks *handler.ChunkHandler,
+	toolApprovals *handler.ToolApprovalHandler,
 	swagger bool,
 ) http.Handler {
 	r := chi.NewRouter()
@@ -77,6 +78,8 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Post("/conversations", conversations.CreateConversation)
 		r.Get("/conversations/{id}", conversations.GetConversation)
 		r.Get("/chunks/{id}", chunks.GetChunk)
+		r.Get("/tool-approvals/{id}", toolApprovals.Get)
+		r.Post("/tool-approvals/{id}", toolApprovals.Resolve)
 	})
 	return r
 }

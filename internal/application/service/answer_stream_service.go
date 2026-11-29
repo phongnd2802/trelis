@@ -18,10 +18,6 @@ import (
 )
 
 const (
-	// answerGenerationTimeout bounds one answer's generation, so a provider
-	// that never finishes cannot keep the goroutine for the process's
-	// lifetime after its client has gone.
-	answerGenerationTimeout = 5 * time.Minute
 	// answerStreamErrorMessage is the one client-facing message for a failed
 	// streamed answer. The cause goes to the log, never into the event.
 	answerStreamErrorMessage = "The answer could not be completed. Please try again."
@@ -38,7 +34,7 @@ const (
 // after the first token must not stop it, or a resume would find a truncated
 // answer. It keeps the request's values, including the router's shutdown
 // notice, so the process shutdown still cancels it, and it is bounded by
-// answerGenerationTimeout.
+// types.AnswerGenerationTimeout.
 func (s *answerService) StartAnswerStream(ctx context.Context, req *types.AnswerRequest) (uuid.UUID, error) {
 	if req.Mode == types.AnswerModeAgent {
 		return s.startAgentStream(ctx, req)
@@ -85,7 +81,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 	}
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
 	stopWatching := watchShutdown(genCtx, cancel)
-	turn, err := s.agent.Begin(genCtx, req, history)
+	turn, err := s.agent.Begin(genCtx, req, history, true)
 	if err != nil {
 		stopWatching()
 		cancel()
@@ -93,34 +89,38 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 	}
 
 	id := s.streams.start(principal.ID)
+	var gate interfaces.ToolApprovalGate
+	if s.approvals != nil {
+		gate = s.approvals.Gate(principal.ID, id, req.ConversationID)
+	}
 	s.generations.Add(1)
 	go func() {
 		defer s.generations.Done()
 		defer cancel()
 		defer stopWatching()
-		s.generateAgent(genCtx, id, principal.ID, turn, req)
+		s.generateAgent(genCtx, id, principal.ID, turn, gate, req)
 	}()
 	return id, nil
 }
 
-// generateAgent drains one agent turn into the hub: tool_call and tool_result
-// events as the tools run, then the final answer as one token event, one
-// citation event per cited source, and the terminal done (or error) event.
-// When the request belongs to a Conversation the turn is recorded before the
-// answer events, so a failed record ends the stream with the generic error
-// and no done, as the pipeline stream does. Failure is logged here, once,
-// where it becomes the error event; content never reaches the log. When an
-// append finds the stream already ended, the turn's context is cancelled so no
-// more chat or tool calls run.
+// generateAgent drains one agent turn into the hub: tool_call, tool_approval,
+// tool_approval_resolved and tool_result events as the tools run, then the
+// final answer as one token event, one citation event per cited source, and
+// the terminal done (or error) event. When the request belongs to a
+// Conversation the turn is recorded before the answer events, so a failed
+// record ends the stream with the generic error and no done, as the pipeline
+// stream does. Failure is logged here, once, where it becomes the error event;
+// content never reaches the log. When an append finds the stream already
+// ended, the turn's context is cancelled so no more chat or tool calls run.
 func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.UUID,
-	turn interfaces.AgentTurn, req *types.AnswerRequest,
+	turn interfaces.AgentTurn, gate interfaces.ToolApprovalGate, req *types.AnswerRequest,
 ) {
 	defer s.streams.finish(id)
 
 	runCtx, stopRun := context.WithCancel(ctx)
 	defer stopRun()
 	var stopped atomic.Bool
-	result, err := turn.Run(runCtx, func(event types.AgentEvent) {
+	result, err := turn.Run(runCtx, gate, func(event types.AgentEvent) {
 		if s.streams.append(id, event.Type, event.Data) {
 			return
 		}

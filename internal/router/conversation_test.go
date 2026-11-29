@@ -49,7 +49,7 @@ var _ interfaces.ConversationService = (*stubConversations)(nil)
 func newConversationRouter(conversations interfaces.ConversationService) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil, nil, nil,
-		handler.NewConversationHandler(conversations), nil, false)
+		handler.NewConversationHandler(conversations), nil, nil, false)
 }
 
 func TestConversationRoutesNeedAKey(t *testing.T) {

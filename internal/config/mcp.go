@@ -6,11 +6,21 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 // DefaultMCPTimeout bounds connecting to an MCP server and each External Tool
 // call when a server leaves timeout out.
 const DefaultMCPTimeout = 30 * time.Second
+
+// DefaultMCPApprovalTimeout is how long a Tool Approval waits for the asking
+// Principal when mcp.approval_timeout is left out.
+const DefaultMCPApprovalTimeout = 2 * time.Minute
+
+// maxMCPApprovalTimeout is the answer generation bound a Tool Approval must
+// not outlive.
+const maxMCPApprovalTimeout = types.AnswerGenerationTimeout
 
 // The transports an MCP server entry may name.
 const (
@@ -30,11 +40,15 @@ const maxMCPToolNameLength = 64
 // containing "__" is rejected separately and the two can never collide.
 var mcpNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-// MCP is the allow-list of MCP servers whose tools an Agent Answer may call.
-// A server that is not listed is never contacted, and only the tools named
-// under a listed server are offered.
+// MCP is the allow-list of MCP servers whose tools an Agent Answer may call,
+// and how long a Tool Approval waits. A server that is not listed is never
+// contacted, and only the tools named under a listed server are offered.
 type MCP struct {
 	Servers []MCPServer `mapstructure:"servers"`
+	// ApprovalTimeout bounds how long one External Tool call waits for its
+	// Tool Approval. It must be greater than 0 and less than
+	// types.AnswerGenerationTimeout, which bounds the whole answer.
+	ApprovalTimeout time.Duration `mapstructure:"approval_timeout"`
 }
 
 // MCPServer is one allow-listed MCP server and the tools its Agent Answer may
@@ -69,6 +83,7 @@ func (s MCPServer) TimeoutOrDefault() time.Duration {
 
 func init() {
 	defaults["mcp.servers"] = []any{}
+	defaults["mcp.approval_timeout"] = DefaultMCPApprovalTimeout
 }
 
 // validate reports why the MCP allow-list cannot run as written. Every error
@@ -76,6 +91,10 @@ func init() {
 // stable key of its own.
 func (m MCP) validate() []error {
 	var errs []error
+	if m.ApprovalTimeout <= 0 || m.ApprovalTimeout >= maxMCPApprovalTimeout {
+		errs = append(errs, fmt.Errorf("mcp.approval_timeout must be greater than 0 and less than %v, got %v",
+			maxMCPApprovalTimeout, m.ApprovalTimeout))
+	}
 	firstIndex := make(map[string]int, len(m.Servers))
 	for i, server := range m.Servers {
 		key := fmt.Sprintf("mcp.servers[%d]", i)

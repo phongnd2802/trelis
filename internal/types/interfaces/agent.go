@@ -7,6 +7,14 @@ import (
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
+// ApprovalRequired is an optional interface on an AgentTool whose calls wait
+// for a Tool Approval before they run. The engine checks for it with a type
+// assertion, so a tool that does not implement it never asks.
+type ApprovalRequired interface {
+	// RequiresApproval reports whether a call waits for a Tool Approval.
+	RequiresApproval() bool
+}
+
 // AgentTool is one tool an Agent Answer may call. A tool acts on behalf of the
 // Principal in ctx (types.WithPrincipal), so the Access List is applied by the
 // services it calls, never by trusting an argument.
@@ -39,18 +47,24 @@ type ToolCaller interface {
 // AgentTurn is one Agent Answer in progress after its first chat call.
 type AgentTurn interface {
 	// Run executes the remaining steps, reporting each tool call and result
-	// through observe before the answer, and returns the final answer. observe
-	// may be nil when no events are wanted.
-	Run(ctx context.Context, observe func(types.AgentEvent)) (*types.AgentResult, error)
+	// through observe before the answer, and returns the final answer. gate
+	// decides whether a tool whose AgentTool implements ApprovalRequired may
+	// run; nil refuses every such call without running it. observe may be nil
+	// when no events are wanted.
+	Run(ctx context.Context, gate ToolApprovalGate, observe func(types.AgentEvent)) (*types.AgentResult, error)
 }
 
 // AgentEngine starts Agent Answers over one tool registry.
 type AgentEngine interface {
 	// Begin starts an Agent Answer and makes its first chat call with the
 	// registry's tools offered, so a provider rejection there is returned
-	// before any Answer Event exists. history, when non-nil, is the
-	// Conversation's prepared history: its kept turns become earlier user and
-	// assistant messages, its summary is appended to the system message, and
-	// its compaction step and usage lead the answer's trace and usage.
-	Begin(ctx context.Context, req *types.AnswerRequest, history *types.CompactedHistory) (AgentTurn, error)
+	// before any Answer Event exists. offerApprovalRequired says whether that
+	// first call offers the tools that need a Tool Approval: a streamed answer
+	// does, a JSON answer does not (it has no channel for an approval
+	// request). history, when non-nil, is the Conversation's prepared history:
+	// its kept turns become earlier user and assistant messages, its summary
+	// is appended to the system message, and its compaction step and usage
+	// lead the answer's trace and usage.
+	Begin(ctx context.Context, req *types.AnswerRequest, history *types.CompactedHistory,
+		offerApprovalRequired bool) (AgentTurn, error)
 }

@@ -3,9 +3,16 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 )
+
+// AnswerGenerationTimeout bounds one streamed answer's generation, so a
+// provider that never finishes cannot keep the goroutine for the process's
+// lifetime after its client has gone. It is also the upper bound of
+// mcp.approval_timeout: an approval cannot outlive the answer waiting for it.
+const AnswerGenerationTimeout = 5 * time.Minute
 
 // AnswerRequest is the body of POST /answer: the fields of a
 // RetrievalRequest, so it accepts exactly what POST /retrieve accepts and
@@ -109,17 +116,20 @@ type AnswerEventType string
 // The Answer Event types of a streamed answer, in the order the service emits
 // them. started comes first. For a Pipeline Answer, token events follow while
 // the chat role streams. For an Agent Answer, one tool_call and one
-// tool_result event per tool call precede the single token event. One
-// citation event precedes done for every cited source, and done or error is
-// terminal.
+// tool_result event per tool call precede the single token event; a call that
+// needs a Tool Approval sends tool_approval after its tool_call and
+// tool_approval_resolved before its tool_result. One citation event precedes
+// done for every cited source, and done or error is terminal.
 const (
-	AnswerEventStarted    AnswerEventType = "started"
-	AnswerEventToolCall   AnswerEventType = "tool_call"
-	AnswerEventToolResult AnswerEventType = "tool_result"
-	AnswerEventToken      AnswerEventType = "token"
-	AnswerEventCitation   AnswerEventType = "citation"
-	AnswerEventDone       AnswerEventType = "done"
-	AnswerEventError      AnswerEventType = "error"
+	AnswerEventStarted              AnswerEventType = "started"
+	AnswerEventToolCall             AnswerEventType = "tool_call"
+	AnswerEventToolApproval         AnswerEventType = "tool_approval"
+	AnswerEventToolApprovalResolved AnswerEventType = "tool_approval_resolved"
+	AnswerEventToolResult           AnswerEventType = "tool_result"
+	AnswerEventToken                AnswerEventType = "token"
+	AnswerEventCitation             AnswerEventType = "citation"
+	AnswerEventDone                 AnswerEventType = "done"
+	AnswerEventError                AnswerEventType = "error"
 )
 
 // AnswerEvent is one Answer Event: one event of a streamed answer. Seq
@@ -157,6 +167,29 @@ type AnswerToolCallEvent struct {
 	CallID    string          `json:"call_id"`
 	Tool      string          `json:"tool"`
 	Arguments json.RawMessage `json:"arguments"`
+}
+
+// AnswerToolApprovalEvent is an Agent Answer's event when an External Tool
+// call is waiting for the Tool Approval that lets it run. It is sent after the
+// pending approval is stored and before the turn waits, so a client that
+// reconnects with Last-Event-ID replays it from the hub.
+type AnswerToolApprovalEvent struct {
+	ApprovalID uuid.UUID `json:"approval_id"`
+	// Step is the 1-based chat call the call came from.
+	Step      int             `json:"step"`
+	CallID    string          `json:"call_id"`
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+	ExpiresAt time.Time       `json:"expires_at"`
+}
+
+// AnswerToolApprovalResolvedEvent is an Agent Answer's event when a Tool
+// Approval the turn waited for is settled. Status is approved, rejected or
+// expired.
+type AnswerToolApprovalResolvedEvent struct {
+	ApprovalID uuid.UUID          `json:"approval_id"`
+	CallID     string             `json:"call_id"`
+	Status     ToolApprovalStatus `json:"status"`
 }
 
 // AnswerToolResultEvent is an Agent Answer's event when a tool call ends.

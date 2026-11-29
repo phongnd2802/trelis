@@ -48,6 +48,13 @@ type Conversation struct {
 	CreatedAt time.Time
 }
 
+// External Tools a Conversation lets run without a new Tool Approval
+type ConversationToolAllowance struct {
+	ConversationID uuid.UUID
+	Tool           string
+	CreatedAt      time.Time
+}
+
 // Turns of each Conversation, in seq order
 type ConversationTurn struct {
 	ConversationID uuid.UUID
@@ -154,4 +161,22 @@ type Principal struct {
 	CreatedAt time.Time
 	// Whether the Principal may add and remove Group members through the HTTP API
 	IsOperator bool
+}
+
+// Tool Approvals: one Principal decision per External Tool call of a streamed Agent Answer
+type ToolApproval struct {
+	ID          uuid.UUID
+	PrincipalID uuid.UUID
+	// Streamed answer ID, the key of its in-process events hub; not an FK because an answer is not a stored row (ADR-0010)
+	AnswerID       uuid.UUID
+	ConversationID pgtype.UUID
+	CallID         string
+	Tool           string
+	// Exact JSON arguments the model passed to the External Tool; never logged
+	Arguments  []byte
+	Status     string
+	Remember   bool
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	ResolvedAt *time.Time
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/types"
+	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
 // testSchema is a valid object input schema for a test server's tool.
@@ -69,6 +70,10 @@ func TestConnectKeepsOnlyAllowListedTools(t *testing.T) {
 	}
 	if got := tools[0].Name(); got != "web__fetch" {
 		t.Errorf("tool name = %q, want web__fetch", got)
+	}
+	approval, ok := tools[0].(interfaces.ApprovalRequired)
+	if !ok || !approval.RequiresApproval() {
+		t.Errorf("External Tool approval = %v, %v; want every External Tool call gated", approval, ok)
 	}
 	for _, tool := range tools {
 		if tool.Name() == "web__secret" {

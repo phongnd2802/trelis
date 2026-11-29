@@ -94,22 +94,40 @@ func source(content string) types.RetrievedChunk {
 	}
 }
 
-// begin starts an agent answer over the scripted caller and returns its run.
+// begin starts a streamed agent answer over the scripted caller and returns
+// its run.
 func begin(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int) interfaces.AgentTurn {
 	t.Helper()
 	return beginWithHistory(t, caller, registry, maxSteps, nil)
 }
 
-// beginWithHistory starts an agent answer carrying history, when non-nil.
+// beginJSON starts the Agent Answer of a JSON request, which offers no tool
+// that needs a Tool Approval.
+func beginJSON(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int) interfaces.AgentTurn {
+	t.Helper()
+	return beginWithOffer(t, caller, registry, maxSteps, nil, false)
+}
+
+// beginWithHistory starts a streamed agent answer carrying history, when
+// non-nil.
 func beginWithHistory(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int,
 	history *types.CompactedHistory,
+) interfaces.AgentTurn {
+	t.Helper()
+	return beginWithOffer(t, caller, registry, maxSteps, history, true)
+}
+
+// beginWithOffer starts an agent answer, offering approval-required tools when
+// offerApprovalRequired is set.
+func beginWithOffer(t *testing.T, caller *scriptedCaller, registry *Registry, maxSteps int,
+	history *types.CompactedHistory, offerApprovalRequired bool,
 ) interfaces.AgentTurn {
 	t.Helper()
 	engine := NewEngine(registry, caller, maxSteps)
 	turn, err := engine.Begin(context.Background(), &types.AnswerRequest{
 		RetrievalRequest: types.RetrievalRequest{Query: "Thuế TNCN là gì?"},
 		Mode:             types.AnswerModeAgent,
-	}, history)
+	}, history, offerApprovalRequired)
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -134,7 +152,7 @@ func TestAgentAnswersATwoStepQuestion(t *testing.T) {
 	turn := begin(t, caller, NewRegistry(search, read), 8)
 
 	var events []types.AgentEvent
-	result, err := turn.Run(context.Background(), func(event types.AgentEvent) {
+	result, err := turn.Run(context.Background(), nil, func(event types.AgentEvent) {
 		events = append(events, event)
 	})
 	if err != nil {
@@ -251,7 +269,7 @@ func TestAgentCarriesThePreparedConversationHistory(t *testing.T) {
 	}}
 	turn := beginWithHistory(t, caller, NewRegistry(), 8, history)
 
-	result, err := turn.Run(context.Background(), nil)
+	result, err := turn.Run(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -305,7 +323,7 @@ func TestAgentHistoryStripsOnlyTheCitationFormThePromptsProduce(t *testing.T) {
 	caller := &scriptedCaller{replies: []*types.ChatResponse{{Content: "Answer.", FinishReason: "stop"}}}
 	turn := beginWithHistory(t, caller, NewRegistry(), 8, history)
 
-	if _, err := turn.Run(context.Background(), nil); err != nil {
+	if _, err := turn.Run(context.Background(), nil, nil); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	messages := caller.messages[0]
@@ -329,7 +347,7 @@ func TestAgentPassesAnExternalToolResultOnWithoutSources(t *testing.T) {
 	turn := begin(t, caller, NewRegistry(external), 8)
 
 	var events []types.AgentEvent
-	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	result, err := turn.Run(context.Background(), nil, func(event types.AgentEvent) { events = append(events, event) })
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -370,7 +388,7 @@ func TestAgentRunsEveryToolCallOfOneStepInOrder(t *testing.T) {
 	turn := begin(t, caller, NewRegistry(search, second), 8)
 
 	var events []types.AgentEvent
-	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	result, err := turn.Run(context.Background(), nil, func(event types.AgentEvent) { events = append(events, event) })
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -417,7 +435,7 @@ func TestAgentReturnsToolFailuresToTheModelAndContinues(t *testing.T) {
 	turn := begin(t, caller, NewRegistry(search, rejecting), 8)
 
 	var events []types.AgentEvent
-	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	result, err := turn.Run(context.Background(), nil, func(event types.AgentEvent) { events = append(events, event) })
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -469,7 +487,7 @@ func TestAgentShowsTheModelAnExternalToolErrorButSendsAFixedEventError(t *testin
 	turn := begin(t, caller, NewRegistry(external), 8)
 
 	var events []types.AgentEvent
-	result, err := turn.Run(context.Background(), func(event types.AgentEvent) { events = append(events, event) })
+	result, err := turn.Run(context.Background(), nil, func(event types.AgentEvent) { events = append(events, event) })
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -507,7 +525,7 @@ func TestAgentForcesAFinalAnswerAtTheStepLimit(t *testing.T) {
 	}}
 	turn := begin(t, caller, NewRegistry(search), 2)
 
-	result, err := turn.Run(context.Background(), nil)
+	result, err := turn.Run(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -539,7 +557,7 @@ func TestABlankFinalAnswerFailsTheRun(t *testing.T) {
 	}}}
 	turn := begin(t, caller, NewRegistry(), 8)
 
-	_, err := turn.Run(context.Background(), nil)
+	_, err := turn.Run(context.Background(), nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "blank") {
 		t.Fatalf("Run = %v, want a blank-answer failure", err)
 	}
@@ -562,7 +580,7 @@ func TestABlankForcedAnswerFailsTheRun(t *testing.T) {
 	}}
 	turn := begin(t, caller, NewRegistry(search), 1)
 
-	_, err := turn.Run(context.Background(), nil)
+	_, err := turn.Run(context.Background(), nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "blank") {
 		t.Fatalf("Run = %v, want a blank-answer failure", err)
 	}
@@ -579,7 +597,7 @@ func TestAgentFailsOnANonClientToolError(t *testing.T) {
 	}}
 	turn := begin(t, caller, NewRegistry(search), 8)
 
-	_, err := turn.Run(context.Background(), nil)
+	_, err := turn.Run(context.Background(), nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "database down") {
 		t.Fatalf("Run = %v, want the tool's failure", err)
 	}
@@ -594,7 +612,7 @@ func TestBeginFailsWhenTheFirstChatCallFails(t *testing.T) {
 
 	if _, err := engine.Begin(context.Background(), &types.AnswerRequest{
 		RetrievalRequest: types.RetrievalRequest{Query: "question"},
-	}, nil); err == nil {
+	}, nil, true); err == nil {
 		t.Fatal("Begin = nil, want the first chat call's failure")
 	}
 }
@@ -615,7 +633,7 @@ func TestAnAgentToolCallLogsMetadataButNoContent(t *testing.T) {
 	}}
 	turn := begin(t, caller, NewRegistry(search), 8)
 
-	if _, err := turn.Run(ctx, nil); err != nil {
+	if _, err := turn.Run(ctx, nil, nil); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	entries := logs.FilterMessage("agent tool call finished").All()

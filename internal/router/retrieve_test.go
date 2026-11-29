@@ -101,7 +101,7 @@ func newRetrieveRouter(retrieval interfaces.RetrievalService) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil,
 		handler.NewRetrievalHandler(retrieval), nil, nil,
-		nil, false)
+		nil, nil, false)
 }
 
 // postJSON sends body as the named bearer token (none when empty).
@@ -628,7 +628,7 @@ func TestAnotherPrincipalNeverReceivesAChunkAtTheRouterSeam(t *testing.T) {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil,
 		handler.NewRetrievalHandler(svc), nil, nil,
-		nil, false)
+		nil, nil, false)
 
 	bobRec := postJSON(t, h, "/retrieve", `{"query":"who won?"}`, "Bearer trelis_bob")
 	if bobRec.Code != http.StatusOK {
@@ -684,7 +684,7 @@ func TestAnotherPrincipalNeverReceivesAChunkFromQueryDecomposition(t *testing.T)
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil,
 		handler.NewRetrievalHandler(svc), nil, nil,
-		nil, false)
+		nil, nil, false)
 
 	const body = `{"query":"Who wrote the plan and when was it approved?","retrieval_config":{"techniques":["bm25","query_decomposition"]}}`
 	bobRec := postJSON(t, h, "/retrieve", body, "Bearer trelis_bob")

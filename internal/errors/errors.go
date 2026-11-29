@@ -4,9 +4,9 @@
 // kept whole so codes stay stable, the domain codes (tenants, agents, ...)
 // and the constructors Trelis does not call are dropped,
 // ErrRequestEntityTooLarge, ErrModelProvider and ErrPreconditionFailed are
-// added, along with NewForbiddenError, NewPreconditionFailedError,
-// NewModelProviderError, NewFigureNotFoundError and the AppError
-// cause/Unwrap, and IsAppError unwraps. See NOTICE.
+// added, along with NewForbiddenError, NewConflictError,
+// NewPreconditionFailedError, NewModelProviderError, NewFigureNotFoundError
+// and the AppError cause/Unwrap, and IsAppError unwraps. See NOTICE.
 
 // Package errors is the application error a handler answers with: a stable
 // numeric code, a message fit for the client, and the HTTP status.
@@ -111,6 +111,17 @@ func NewForbiddenError(message string) *AppError {
 		Code:     ErrForbidden,
 		Message:  message,
 		HTTPCode: http.StatusForbidden,
+	}
+}
+
+// NewConflictError creates a conflict error: the request names a state that
+// changed before it could be applied, such as an approval that is no longer
+// pending.
+func NewConflictError(message string) *AppError {
+	return &AppError{
+		Code:     ErrConflict,
+		Message:  message,
+		HTTPCode: http.StatusConflict,
 	}
 }
 

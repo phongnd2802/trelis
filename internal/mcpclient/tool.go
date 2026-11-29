@@ -51,6 +51,10 @@ type externalTool struct {
 // document_read.
 func (t *externalTool) Name() string { return t.server + "__" + t.tool.Name }
 
+// RequiresApproval reports that every External Tool call waits for the asking
+// Principal's Tool Approval before it runs.
+func (t *externalTool) RequiresApproval() bool { return true }
+
 // Description names the server and says the result comes from outside Trelis.
 // The description itself is server-controlled text.
 func (t *externalTool) Description() string {
