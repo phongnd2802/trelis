@@ -36,10 +36,15 @@ func NewRegistry(tools ...interfaces.AgentTool) *Registry {
 }
 
 // Definitions returns the tools as the chat role's function definitions, in
-// registration order.
-func (r *Registry) Definitions() []types.ToolDefinition {
+// registration order. A tool that needs a Tool Approval is left out unless
+// includeApprovalRequired is set, so a JSON Agent Answer, which has no channel
+// for an approval request, never offers one.
+func (r *Registry) Definitions(includeApprovalRequired bool) []types.ToolDefinition {
 	definitions := make([]types.ToolDefinition, 0, len(r.tools))
 	for _, tool := range r.tools {
+		if !includeApprovalRequired && requiresApproval(tool) {
+			continue
+		}
 		definitions = append(definitions, types.ToolDefinition{
 			Name:        tool.Name(),
 			Description: tool.Description(),
@@ -53,4 +58,12 @@ func (r *Registry) Definitions() []types.ToolDefinition {
 func (r *Registry) Lookup(name string) (interfaces.AgentTool, bool) {
 	tool, ok := r.byName[name]
 	return tool, ok
+}
+
+// requiresApproval reports whether tool waits for a Tool Approval before it
+// runs. A tool that does not implement interfaces.ApprovalRequired never
+// needs one.
+func requiresApproval(tool interfaces.AgentTool) bool {
+	approval, ok := tool.(interfaces.ApprovalRequired)
+	return ok && approval.RequiresApproval()
 }

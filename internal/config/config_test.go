@@ -960,7 +960,7 @@ func TestLoadRejectsInvalidAgentMaxSteps(t *testing.T) {
 	}
 }
 
-func TestMCPDefaultsToNoServers(t *testing.T) {
+func TestMCPDefaultsToNoServersAndATwoMinuteApprovalTimeout(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -968,11 +968,15 @@ func TestMCPDefaultsToNoServers(t *testing.T) {
 	if len(cfg.MCP.Servers) != 0 {
 		t.Errorf("MCP.Servers = %+v, want no servers", cfg.MCP.Servers)
 	}
+	if cfg.MCP.ApprovalTimeout != 2*time.Minute {
+		t.Errorf("MCP.ApprovalTimeout = %v, want 2m", cfg.MCP.ApprovalTimeout)
+	}
 }
 
 func TestMCPBlockLoadsFromYAML(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML+`
 mcp:
+  approval_timeout: 45s
   servers:
     - name: fetch
       transport: stdio
@@ -987,6 +991,9 @@ mcp:
 `))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MCP.ApprovalTimeout != 45*time.Second {
+		t.Errorf("MCP.ApprovalTimeout = %v, want the 45s from YAML", cfg.MCP.ApprovalTimeout)
 	}
 	if len(cfg.MCP.Servers) != 2 {
 		t.Fatalf("MCP.Servers = %+v, want two servers", cfg.MCP.Servers)
@@ -1183,6 +1190,26 @@ func TestLoadRejectsInvalidMCPConfig(t *testing.T) {
       timeout: -1s
 `),
 			wantMsg: "mcp.servers[0].timeout",
+		},
+		{
+			name:    "zero approval timeout",
+			yaml:    validYAML + "mcp:\n  approval_timeout: 0s\n",
+			wantMsg: "mcp.approval_timeout",
+		},
+		{
+			name:    "negative approval timeout",
+			yaml:    validYAML + "mcp:\n  approval_timeout: -1s\n",
+			wantMsg: "mcp.approval_timeout",
+		},
+		{
+			name:    "approval timeout at the answer generation bound",
+			yaml:    validYAML + "mcp:\n  approval_timeout: 5m\n",
+			wantMsg: "mcp.approval_timeout",
+		},
+		{
+			name:    "approval timeout over the answer generation bound",
+			yaml:    validYAML + "mcp:\n  approval_timeout: 6m\n",
+			wantMsg: "mcp.approval_timeout",
 		},
 	}
 	for _, tc := range cases {

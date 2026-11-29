@@ -15,6 +15,7 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/types"
+	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
 // endlessAgentTurn emits events until its context is cancelled, with a safety
@@ -24,7 +25,9 @@ type endlessAgentTurn struct {
 	cancelled bool
 }
 
-func (t *endlessAgentTurn) Run(ctx context.Context, observe func(types.AgentEvent)) (*types.AgentResult, error) {
+func (t *endlessAgentTurn) Run(ctx context.Context, _ interfaces.ToolApprovalGate,
+	observe func(types.AgentEvent),
+) (*types.AgentResult, error) {
 	for range 100 {
 		if ctx.Err() != nil {
 			t.cancelled = true
@@ -46,7 +49,7 @@ func TestAnAgentTurnStopsWhenItsStreamEnds(t *testing.T) {
 	answerID := svc.streams.start(owner)
 	turn := &endlessAgentTurn{}
 
-	svc.generateAgent(ctx, answerID, owner, turn, &types.AnswerRequest{})
+	svc.generateAgent(ctx, answerID, owner, turn, nil, &types.AnswerRequest{})
 
 	if !turn.cancelled {
 		t.Fatalf("the turn emitted %d events and was never cancelled", turn.emitted)
@@ -76,6 +79,61 @@ func TestAnAgentTurnStopsWhenItsStreamEnds(t *testing.T) {
 	}
 	if entries := logs.FilterMessage("answer stream generation failed").All(); len(entries) != 0 {
 		t.Errorf("logged %d generation failures, want none after the stream ended: %v", len(entries), entries)
+	}
+}
+
+// recordingGateFactory records the gate it builds for one streamed answer.
+type recordingGateFactory struct {
+	gate            interfaces.ToolApprovalGate
+	gotPrincipal    uuid.UUID
+	gotAnswer       uuid.UUID
+	gotConversation *uuid.UUID
+}
+
+func (f *recordingGateFactory) Gate(principalID, answerID uuid.UUID,
+	conversationID *uuid.UUID,
+) interfaces.ToolApprovalGate {
+	f.gotPrincipal, f.gotAnswer, f.gotConversation = principalID, answerID, conversationID
+	return f.gate
+}
+
+// allowedGate is a gate whose calls are already allowed for the Conversation.
+type allowedGate struct{}
+
+func (allowedGate) Request(context.Context, types.ToolApprovalRequest) (*types.ToolApproval, error) {
+	return nil, nil
+}
+
+func (allowedGate) Wait(context.Context, uuid.UUID) (types.ToolApprovalStatus, error) {
+	return types.ToolApprovalApproved, nil
+}
+
+func TestAStreamedAgentAnswerWaitsOnAGateForItsPrincipalAndAnswer(t *testing.T) {
+	principalID := uuid.New()
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Answer.", FinishReason: "stop"}}
+	factory := &recordingGateFactory{gate: allowedGate{}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, nil, nil,
+		WithAgentEngine(engine), WithToolApprovals(factory))
+	ctx := callerContext(principalID)
+
+	answerID, err := svc.StartAnswerStream(ctx, agentAnswerRequest("question", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+	if last := events[len(events)-1]; last.Type != types.AnswerEventDone {
+		t.Fatalf("last event = %q, want done", last.Type)
+	}
+	if factory.gotPrincipal != principalID || factory.gotAnswer != answerID ||
+		factory.gotConversation != nil {
+		t.Errorf("gate built for principal %s, answer %s, conversation %v; want %s, %s and none",
+			factory.gotPrincipal, factory.gotAnswer, factory.gotConversation, principalID, answerID)
+	}
+	if !engine.gotOfferApproval {
+		t.Error("a streamed agent answer did not offer approval-required tools")
+	}
+	if engine.gotRunGate != factory.gate {
+		t.Error("the turn did not run with the gate built for its answer")
 	}
 }
 

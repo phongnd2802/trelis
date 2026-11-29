@@ -22,7 +22,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Retrieves or, with mode agent, lets the chat role call tools, then answers with citations. mode is \"pipeline\" (default) or \"agent\"; any other value is 400. Pipeline mode retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the pipeline answer is a fixed sentence in the question's language and no chat call is made. Agent mode runs a ReAct loop: each step is one non-streaming chat call with the chunk_search and document_read tools offered; a call without tool calls is the final answer. Every distinct Chunk a tool returns becomes the next source number in first-appearance order, and a Chunk returned again keeps its number; the final answer is cleaned against those sources exactly as a pipeline answer is. agent.max_steps (default 8, 1..20) bounds the tool-offering steps; when every one of them asked for tools, one more call with no tools offered asks for an answer from what was found, and finish_reason is \"max_steps\". Tools run as the caller, so they never return a Chunk they cannot read; document_read answers \"document not found\" for an unknown Document and one the caller cannot read. debug adds the Chunks the answer used (exactly as POST /retrieve answers them for pipeline mode, the tool sources for agent mode), the trace (pipeline: retrieval steps and a final generate step; agent: a leading compact_history step when history was compacted, an agent_step per chat call and a tool_call step per tool call) and the token usage of every model call, including a history compaction, query rewrite, decomposition, hypothetical answer or agent tool retrieval. With conversation_id, the Conversation's last conversation.history_max_turns turns (default 50) are carried into retrieval for a pipeline answer or into the agent's chat messages for an agent answer, and this question and the cleaned answer are recorded as its next turn; naming query_rewrite rewrites a follow-up into one standalone query before any technique searches, and when the turns kept verbatim would exceed conversation.history_budget runes (the latest is always kept), it first compacts the older turns into one summary, recorded as a compact_history step before rewrite_query; an agent answer compacts the same history before its first chat call, and its compaction is the first trace step; the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, then in pipeline mode token {\"text\"} per model delta or in agent mode tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"} and tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} per call, then one token event carrying the agent's final answer and citation {\"marker\",\"chunk_id\",\"document_id\"} per cited source, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. The first chat call is made before the SSE response in both modes, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400, and so is an unknown mode; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval or chat call, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or of an agent or pipeline chat call (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
+                "description": "Retrieves or, with mode agent, lets the chat role call tools, then answers with citations. mode is \"pipeline\" (default) or \"agent\"; any other value is 400. Pipeline mode retrieves the Documents the caller can read, then asks models.chat for one answer that cites the retrieved Chunks. Sources are numbered [1]..[n] in retrieval order; each claim is cited with its source numbers in square brackets, the answer text keeps the valid markers, and citations lists each cited source once in order of first appearance. A marker outside 1..n is removed from the text and never cited; a marker inside Markdown code or a Markdown link is left untouched and never cited. When retrieval finds nothing the pipeline answer is a fixed sentence in the question's language and no chat call is made. Agent mode runs a ReAct loop: each step is one non-streaming chat call with the chunk_search and document_read tools offered; a call without tool calls is the final answer. Every distinct Chunk a tool returns becomes the next source number in first-appearance order, and a Chunk returned again keeps its number; the final answer is cleaned against those sources exactly as a pipeline answer is. agent.max_steps (default 8, 1..20) bounds the tool-offering steps; when every one of them asked for tools, one more call with no tools offered asks for an answer from what was found, and finish_reason is \"max_steps\". Tools run as the caller, so they never return a Chunk they cannot read; document_read answers \"document not found\" for an unknown Document and one the caller cannot read. debug adds the Chunks the answer used (exactly as POST /retrieve answers them for pipeline mode, the tool sources for agent mode), the trace (pipeline: retrieval steps and a final generate step; agent: a leading compact_history step when history was compacted, an agent_step per chat call and a tool_call step per tool call) and the token usage of every model call, including a history compaction, query rewrite, decomposition, hypothetical answer or agent tool retrieval. With conversation_id, the Conversation's last conversation.history_max_turns turns (default 50) are carried into retrieval for a pipeline answer or into the agent's chat messages for an agent answer, and this question and the cleaned answer are recorded as its next turn; naming query_rewrite rewrites a follow-up into one standalone query before any technique searches, and when the turns kept verbatim would exceed conversation.history_budget runes (the latest is always kept), it first compacts the older turns into one summary, recorded as a compact_history step before rewrite_query; an agent answer compacts the same history before its first chat call, and its compaction is the first trace step; the raw question is still what the no-source answer and the recorded turn keep. Naming query_decomposition splits the question into sub-questions before any technique searches, with or without a conversation_id. Naming hyde writes a hypothetical answer for dense retrieval to embed instead of the question, with or without a conversation_id. The Conversation must belong to the caller: an unknown or foreign id is 404 before any retrieval or model call. Without conversation_id the answer has no history and records nothing. With Accept: text/event-stream the answer streams Answer Events as Server-Sent Events instead: id is the per-answer seq and event is started {\"answer_id\"}, then in pipeline mode token {\"text\"} per model delta or in agent mode tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"}, tool_approval {\"approval_id\",\"step\",\"call_id\",\"tool\",\"arguments\",\"expires_at\"} and tool_approval_resolved {\"approval_id\",\"call_id\",\"status\"} when an External Tool call needs a Tool Approval, and tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} per call, then one token event carrying the agent's final answer and citation {\"marker\",\"chunk_id\",\"document_id\"} per cited source, then done {\"answer\",\"finish_reason\",\"debug\"?}; an error {\"message\"} replaces done when generation fails or the turn cannot be recorded, and both are terminal. Only a streamed agent answer offers External Tools, because a JSON answer has no channel to ask for an approval. The first chat call is made before the SSE response in both modes, so a provider rejection is the same JSON 502. A dropped client resumes at GET /answers/{answer_id}/events with Last-Event-ID. Malformed JSON, unknown fields, invalid values and the retrieval rules are 400, and so is an unknown mode; a body over 64 KiB is 413; without models.chat the route answers 503 before any retrieval or chat call, and retrieval's own 503 (models.embedding for dense, models.rerank for rerank, models.chat for query rewrite, decomposition or hyde) passes through; a model provider's rejection of a retrieval or of an agent or pipeline chat call (its credentials, credit, permission or rate limit) is 502 and names the model role in its message, and any other model failure is a generic 500. Every one of these failures answers the JSON error before the SSE headers.",
                 "consumes": [
                     "application/json"
                 ],
@@ -116,7 +116,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Streams a streamed answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, then pipeline token or agent tool_call and tool_result events, citation, done or error. started carries {\"answer_id\"}; token {\"text\"} (the raw model delta in pipeline mode, the final answer as one event in agent mode); tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"} when an agent tool call starts; tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} when it ends, with sources as [{\"marker\",\"chunk_id\",\"document_id\"}] and never any Chunk text; citation {\"marker\",\"chunk_id\",\"document_id\"} once per cited source in first-appearance order; and done {\"answer\",\"finish_reason\",\"debug\"?} or error {\"message\"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.",
+                "description": "Streams a streamed answer's Answer Events as Server-Sent Events, starting after Last-Event-ID. Each frame's id is the event's seq within the answer and event is started, then pipeline token or agent tool_call, tool_approval, tool_approval_resolved and tool_result events, citation, done or error. started carries {\"answer_id\"}; token {\"text\"} (the raw model delta in pipeline mode, the final answer as one event in agent mode); tool_call {\"step\",\"call_id\",\"tool\",\"arguments\"} when an agent tool call starts; tool_approval {\"approval_id\",\"step\",\"call_id\",\"tool\",\"arguments\",\"expires_at\"} when an External Tool call waits for the Principal's approval, so a reconnect after Last-Event-ID replays it; tool_approval_resolved {\"approval_id\",\"call_id\",\"status\"} when that approval is approved, rejected or expired; tool_result {\"step\",\"call_id\",\"tool\",\"sources\",\"error\"?} when it ends, with sources as [{\"marker\",\"chunk_id\",\"document_id\"}] and never any Chunk text; citation {\"marker\",\"chunk_id\",\"document_id\"} once per cited source in first-appearance order; and done {\"answer\",\"finish_reason\",\"debug\"?} or error {\"message\"} ends the stream. Only the Principal who asked for the answer may resume it; any other caller gets the same 404 as for an unknown or expired answer ID.",
                 "produces": [
                     "text/event-stream"
                 ],
@@ -1347,6 +1347,164 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "/tool-approvals/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Returns one Tool Approval of the caller: id, answer_id, conversation_id (null when the answer had no Conversation), call_id, tool, arguments, status (pending, approved, rejected or expired), remember, created_at, expires_at and resolved_at (null until settled). A pending approval is read here after a reconnect; the answer's Server-Sent Events replay tool_approval too. Only the Principal who was asked can read it; any other caller gets the same 404 body as an unknown or malformed id.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "answering"
+                ],
+                "summary": "Read a Tool Approval",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Tool Approval ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/types.ToolApproval"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No Tool Approval with that id was asked of the caller; a malformed id answers the same body",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Approves or rejects one pending External Tool call of a streamed Agent Answer, as the Principal the call asked. decision is \"approve\" or \"reject\"; remember is valid only with approve and also allows the tool for the rest of the Conversation, which requires the approval to belong to one. The waiting answer continues after the decision commits: an approved call runs; a rejected call does not run and the model reads \"the asking Principal rejected this External Tool call\". The answered approval is returned exactly as GET /tool-approvals/{id} returns it. Only the Principal who was asked can resolve it; any other caller, an unknown id and a malformed id all answer the same 404 body, and an approval that is no longer pending or has expired answers 409.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "answering"
+                ],
+                "summary": "Resolve a Tool Approval",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Tool Approval ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "The decision and whether it also allows the tool for the rest of the Conversation",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/types.ToolApprovalResolution"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "The resolved Tool Approval",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/types.ToolApproval"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "A body that is not one JSON object, an unknown field, a decision other than approve or reject, remember with reject, or remember without a Conversation",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No Tool Approval with that id was asked of the caller; a malformed id answers the same body",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "The Tool Approval is no longer pending or has expired",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body larger than 64 KiB",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
@@ -1992,6 +2150,85 @@ const docTemplate = `{
                     "type": "integer"
                 }
             }
+        },
+        "types.ToolApproval": {
+            "type": "object",
+            "properties": {
+                "answer_id": {
+                    "type": "string"
+                },
+                "arguments": {
+                    "description": "Arguments is the exact JSON the model passed to the tool.",
+                    "type": "object"
+                },
+                "call_id": {
+                    "type": "string"
+                },
+                "conversation_id": {
+                    "description": "ConversationID is nil when the answer had no Conversation; remember\nthen has nowhere to apply.",
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "remember": {
+                    "description": "Remember is whether the decision also allows this tool for the rest of\nthe Conversation.",
+                    "type": "boolean"
+                },
+                "resolved_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "$ref": "#/definitions/types.ToolApprovalStatus"
+                },
+                "tool": {
+                    "description": "Tool is the agent-facing External Tool name, \u003cserver\u003e__\u003ctool\u003e.",
+                    "type": "string"
+                }
+            }
+        },
+        "types.ToolApprovalDecision": {
+            "type": "string",
+            "enum": [
+                "approve",
+                "reject"
+            ],
+            "x-enum-varnames": [
+                "ToolApprovalDecisionApprove",
+                "ToolApprovalDecisionReject"
+            ]
+        },
+        "types.ToolApprovalResolution": {
+            "type": "object",
+            "properties": {
+                "decision": {
+                    "$ref": "#/definitions/types.ToolApprovalDecision"
+                },
+                "remember": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "types.ToolApprovalStatus": {
+            "type": "string",
+            "enum": [
+                "pending",
+                "approved",
+                "rejected",
+                "expired"
+            ],
+            "x-enum-varnames": [
+                "ToolApprovalPending",
+                "ToolApprovalApproved",
+                "ToolApprovalRejected",
+                "ToolApprovalExpired"
+            ]
         },
         "types.TraceStep": {
             "type": "object",

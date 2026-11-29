@@ -12,6 +12,9 @@ import (
 
 type Querier interface {
 	AddGroupMember(ctx context.Context, arg AddGroupMemberParams) error
+	// Reports whether the Conversation already allows the tool, so the next call
+	// runs without a new Tool Approval.
+	ConversationAllowsTool(ctx context.Context, arg ConversationAllowsToolParams) (bool, error)
 	CountChunksWithoutEmbedding(ctx context.Context, documentID uuid.UUID) (int64, error)
 	CountReadableDocuments(ctx context.Context, principalID uuid.UUID) (int64, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error)
@@ -31,6 +34,9 @@ type Querier interface {
 	DeleteDocumentPrincipalGrants(ctx context.Context, documentID uuid.UUID) error
 	DeleteFiguresByDocument(ctx context.Context, documentID uuid.UUID) error
 	DeleteParentChunksByDocument(ctx context.Context, documentID uuid.UUID) error
+	// Expires one pending Tool Approval. Zero rows means a decision won the race,
+	// and the caller reads the settled row instead.
+	ExpireToolApproval(ctx context.Context, id uuid.UUID) (ToolApproval, error)
 	// A Conversation is visible only to the Principal who owns it, so a foreign
 	// id matches no row and is the repository's not-found error.
 	GetConversation(ctx context.Context, arg GetConversationParams) (Conversation, error)
@@ -58,12 +64,19 @@ type Querier interface {
 	// No row when the Document does not exist or the Principal cannot read it,
 	// so callers cannot tell the two apart.
 	GetReadableDocument(ctx context.Context, arg GetReadableDocumentParams) (Document, error)
+	// One Tool Approval, visible only to the Principal who was asked. A foreign
+	// ID matches no row, so the repository's not-found error covers both.
+	GetToolApproval(ctx context.Context, arg GetToolApprovalParams) (ToolApproval, error)
 	GrantDocumentToGroup(ctx context.Context, arg GrantDocumentToGroupParams) error
 	GrantDocumentToPrincipal(ctx context.Context, arg GrantDocumentToPrincipalParams) error
 	// parent_id is NULL when the Document was ingested without parent-child
 	// mode, or before it was enabled, and the ID of the Parent Chunk the Chunk
 	// belongs to otherwise. A NULL means a reader falls back to the Chunk itself.
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
+	// Allows tool for the rest of the Conversation. A repeated allowance is a
+	// no-op, so two approvals of the same tool in one Conversation cannot fail
+	// each other.
+	InsertConversationToolAllowance(ctx context.Context, arg InsertConversationToolAllowanceParams) error
 	// Appends one turn to its Conversation and returns it with the next seq and
 	// created_at Postgres assigned. The UPDATE advances the Conversation's
 	// turn_seq under its row lock and only matches the owner, so zero rows means
@@ -92,6 +105,9 @@ type Querier interface {
 	// commit, which is what makes seq order commit order.
 	InsertIngestEvent(ctx context.Context, arg InsertIngestEventParams) (IngestEvent, error)
 	InsertParentChunk(ctx context.Context, arg InsertParentChunkParams) (uuid.UUID, error)
+	// Stores one Tool Approval as pending and returns it with the ID and
+	// timestamps Postgres assigned.
+	InsertToolApproval(ctx context.Context, arg InsertToolApprovalParams) (ToolApproval, error)
 	ListAPIKeys(ctx context.Context, principalID uuid.UUID) ([]ListAPIKeysRow, error)
 	// The turns of one Conversation in seq order.
 	ListConversationTurns(ctx context.Context, conversationID uuid.UUID) ([]ConversationTurn, error)
@@ -156,6 +172,11 @@ type Querier interface {
 	// the caller deletes Chunks, the same order the delete cascade and the
 	// ingest transactions use.
 	ReplaceDocumentUpload(ctx context.Context, arg ReplaceDocumentUploadParams) (Document, error)
+	// Settles one Tool Approval. The guard keeps a second decision from
+	// overwriting the first and an expired approval from being revived: only a
+	// pending approval not past expires_at matches, and zero rows is the
+	// repository's not-pending error.
+	ResolveToolApproval(ctx context.Context, arg ResolveToolApprovalParams) (ToolApproval, error)
 	// Revoking twice keeps the first revocation time.
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) (int64, error)
 	// BM25 retrieval: rank the Chunks of the readable Documents by pg_search's

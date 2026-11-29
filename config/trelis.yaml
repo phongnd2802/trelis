@@ -142,9 +142,15 @@ agent:
 # outside Trelis, but only the servers listed here and only the tools named
 # under each: a server that is not listed is never contacted, and a tool the
 # server offers but its entry leaves out is never offered to the model. A
-# server that cannot be reached at startup is skipped with a warning. External
-# Tools run without Tool Approval until #72.
+# server that cannot be reached at startup is skipped with a warning. Every
+# External Tool call waits for the asking Principal's Tool Approval over the
+# answer's event stream; approving with remember allows that tool for the rest
+# of the Conversation. A JSON Agent Answer has no stream to ask on, so it
+# offers only the built-in tools.
 mcp:
+  # How long a pending Tool Approval waits before it expires. It must be
+  # greater than 0 and less than the 5m answer generation timeout.
+  approval_timeout: 2m
   # Empty until a server is allow-listed. Each entry names one server:
   # - name: fetch             # unique; <name>__<tool> must fit 64 characters
   #   transport: stdio        # or http

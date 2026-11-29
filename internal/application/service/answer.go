@@ -77,6 +77,9 @@ type answerService struct {
 	// agent is the Agent Answer loop; nil when models.chat is not configured,
 	// so mode agent answers service unavailable like a pipeline answer does.
 	agent interfaces.AgentEngine
+	// approvals builds the Tool Approval gate of a streamed Agent Answer; nil
+	// refuses every External Tool call that needs one.
+	approvals interfaces.ToolApprovalGateFactory
 	// compactor prepares the Conversation History an Agent Answer carries,
 	// splitting the turns kept verbatim from the older ones and compacting
 	// them into one summary when they exceed the history budget.
@@ -115,6 +118,13 @@ func WithAgentEngine(engine interfaces.AgentEngine) AnswerServiceOption {
 	return func(s *answerService) { s.agent = engine }
 }
 
+// WithToolApprovals wires Tool Approval for streamed Agent Answers. Without
+// it, a streamed answer refuses every External Tool call that needs an
+// approval rather than running it unapproved.
+func WithToolApprovals(approvals interfaces.ToolApprovalGateFactory) AnswerServiceOption {
+	return func(s *answerService) { s.approvals = approvals }
+}
+
 // WithHistoryCompactor wires the Conversation History compaction an Agent
 // Answer uses. The retrieval service implements it with the same budget and
 // chat call its query_rewrite stage uses.
@@ -141,7 +151,7 @@ func NewAnswerService(retrieval interfaces.RetrievalService, generator interface
 		documents:         documents,
 		streams:           newAnswerStreamHub(answerStreamRetention, answerStreamMaxEvents),
 		historyMaxTurns:   types.ConversationHistoryMaxTurnsDefault,
-		generationTimeout: answerGenerationTimeout,
+		generationTimeout: types.AnswerGenerationTimeout,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -445,11 +455,13 @@ func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerReques
 	if err != nil {
 		return nil, err
 	}
-	turn, err := s.agent.Begin(ctx, req, history)
+	// A JSON answer has no channel for an approval request, so it offers only
+	// the tools that never need one.
+	turn, err := s.agent.Begin(ctx, req, history, false)
 	if err != nil {
 		return nil, fmt.Errorf("start agent answer: %w", err)
 	}
-	result, err := turn.Run(ctx, nil)
+	result, err := turn.Run(ctx, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("run agent answer: %w", err)
 	}

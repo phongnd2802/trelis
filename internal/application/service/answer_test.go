@@ -204,32 +204,41 @@ func (f *fakeHistoryCompactor) CompactHistory(_ context.Context,
 // fixed result, so the service tests can exercise the agent path without a
 // model.
 type scriptedAgentEngine struct {
-	result     *types.AgentResult
-	beginErr   error
-	runErr     error
-	calls      int
-	gotReq     *types.AnswerRequest
-	gotHistory *types.CompactedHistory
+	result           *types.AgentResult
+	beginErr         error
+	runErr           error
+	calls            int
+	gotReq           *types.AnswerRequest
+	gotHistory       *types.CompactedHistory
+	gotOfferApproval bool
+	gotRunGate       interfaces.ToolApprovalGate
 }
 
 func (e *scriptedAgentEngine) Begin(_ context.Context, req *types.AnswerRequest,
-	history *types.CompactedHistory,
+	history *types.CompactedHistory, offerApprovalRequired bool,
 ) (interfaces.AgentTurn, error) {
 	e.calls++
 	e.gotReq, e.gotHistory = req, history
+	e.gotOfferApproval = offerApprovalRequired
 	if e.beginErr != nil {
 		return nil, e.beginErr
 	}
-	return &scriptedAgentTurn{result: e.result, err: e.runErr}, nil
+	return &scriptedAgentTurn{engine: e, result: e.result, err: e.runErr}, nil
 }
 
 // scriptedAgentTurn answers one fixed AgentResult.
 type scriptedAgentTurn struct {
+	engine *scriptedAgentEngine
 	result *types.AgentResult
 	err    error
 }
 
-func (t *scriptedAgentTurn) Run(context.Context, func(types.AgentEvent)) (*types.AgentResult, error) {
+func (t *scriptedAgentTurn) Run(_ context.Context, gate interfaces.ToolApprovalGate,
+	_ func(types.AgentEvent),
+) (*types.AgentResult, error) {
+	if t.engine != nil {
+		t.engine.gotRunGate = gate
+	}
 	return t.result, t.err
 }
 
@@ -853,6 +862,9 @@ func TestAnAgentAnswerLoadsAndCompactsTheConversationHistory(t *testing.T) {
 	}
 	if engine.calls != 1 {
 		t.Fatalf("agent began %d times, want once", engine.calls)
+	}
+	if engine.gotOfferApproval {
+		t.Error("a JSON agent answer offered approval-required tools, want only the built-in ones")
 	}
 	if chat.calls != 1 {
 		t.Errorf("chat called %d times, want the one compaction call", chat.calls)

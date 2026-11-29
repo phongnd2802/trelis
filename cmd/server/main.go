@@ -327,6 +327,8 @@ func run(configPath string, args []string) (err error) {
 	docRepo := repository.NewDocumentRepository(dbStore)
 	eventRepo := repository.NewIngestEventRepository(dbStore)
 	conversationRepo := repository.NewConversationRepository(dbStore)
+	toolApprovalService := service.NewToolApprovalService(dbStore,
+		repository.NewToolApprovalRepository(dbStore), cfg.MCP.ApprovalTimeout)
 	// The embedder is optional: without a configured embedding role, ingest
 	// still parses and chunks, and the embed step fails the Document with a
 	// reason an operator can act on.
@@ -416,10 +418,12 @@ func run(configPath string, args []string) (err error) {
 	answerService := service.NewAnswerService(retrievalService, answerGenerator, conversationRepo, docRepo,
 		service.WithHistoryMaxTurns(cfg.Conversation.HistoryMaxTurns),
 		service.WithAgentEngine(agentEngine),
+		service.WithToolApprovals(toolApprovalService),
 		service.WithHistoryCompactor(retrievalService))
 	answers := handler.NewAnswerHandler(answerService)
 	conversations := handler.NewConversationHandler(service.NewConversationService(conversationRepo, docRepo))
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
+	toolApprovals := handler.NewToolApprovalHandler(toolApprovalService)
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},
@@ -441,7 +445,7 @@ func run(configPath string, args []string) (err error) {
 
 	serveErr := router.Serve(ctx, ln, router.New(ready, service.NewAuthService(principalRepo, keyRepo),
 		handler.NewPrincipalHandler(principals), docs, retrieval, answers, conversations, chunks,
-		cfg.Server.Swagger), cfg.Server.ShutdownTimeout)
+		toolApprovals, cfg.Server.Swagger), cfg.Server.ShutdownTimeout)
 	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
 	defer cancelClose()
 	if err := answerService.Close(closeCtx); err != nil {

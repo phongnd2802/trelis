@@ -85,7 +85,7 @@ func newAnswerRouterWith(keys keyring, answer interfaces.AnswerService, opts ...
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	return New(Readiness{}, keys, me, nil, nil,
 		handler.NewAnswerHandler(answer, opts...), nil,
-		nil, false)
+		nil, nil, false)
 }
 
 func TestAnswerNeedsAKey(t *testing.T) {

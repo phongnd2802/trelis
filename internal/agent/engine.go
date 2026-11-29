@@ -29,6 +29,15 @@ var historyCitationMarker = regexp.MustCompile(` *\[\d{1,3}\](?:\[\d{1,3}\])*`)
 // limit forced the final, tool-free chat call.
 const maxStepsFinishReason = "max_steps"
 
+// The failures a Tool Approval leaves the model with, after which the loop
+// continues without calling the External Tool. An answer with no gate never
+// asked anyone, so it says the tool is unavailable rather than rejected.
+const (
+	toolApprovalRejectedMessage    = "the asking Principal rejected this External Tool call"
+	toolApprovalExpiredMessage     = "the approval request expired"
+	toolApprovalUnavailableMessage = "this External Tool is not available in this answer"
+)
+
 // Engine runs the ReAct loop of an Agent Answer over one tool registry.
 type Engine struct {
 	registry *Registry
@@ -49,12 +58,14 @@ func NewEngine(registry *Registry, chat interfaces.ToolCaller, maxSteps int) *En
 
 // Begin starts an Agent Answer and makes its first chat call with the
 // registry's tools offered, so a provider rejection there is returned before
-// any Answer Event exists. history, when non-nil, is the Conversation's
-// prepared history: its kept turns become earlier user and assistant
-// messages, its summary is appended to the system message, and its compaction
-// step and usage lead the answer's trace and usage.
+// any Answer Event exists. offerApprovalRequired says whether that call offers
+// the tools that need a Tool Approval: a streamed answer does, a JSON answer
+// does not. history, when non-nil, is the Conversation's prepared history: its
+// kept turns become earlier user and assistant messages, its summary is
+// appended to the system message, and its compaction step and usage lead the
+// answer's trace and usage.
 func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
-	history *types.CompactedHistory,
+	history *types.CompactedHistory, offerApprovalRequired bool,
 ) (interfaces.AgentTurn, error) {
 	if req == nil {
 		return nil, errors.New("agent answer: no request")
@@ -63,9 +74,10 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 		return nil, errors.New("agent answer: no chat model")
 	}
 	t := &turn{
-		engine:  e,
-		req:     req,
-		markers: make(map[uuid.UUID]int),
+		engine:                e,
+		req:                   req,
+		offerApprovalRequired: offerApprovalRequired,
+		markers:               make(map[uuid.UUID]int),
 		messages: []types.ChatMessage{
 			{Role: types.ChatRoleSystem, Content: agentSystemPrompt},
 		},
@@ -114,6 +126,9 @@ func historyAnswer(turn types.ConversationTurn) string {
 type turn struct {
 	engine *Engine
 	req    *types.AnswerRequest
+	// offerApprovalRequired is fixed by Begin: a JSON answer never offers a
+	// tool that needs a Tool Approval, and its later calls must match.
+	offerApprovalRequired bool
 
 	messages []types.ChatMessage
 	// step is how many chat calls that offered tools have completed.
@@ -127,10 +142,14 @@ type turn struct {
 	usage types.TokenUsage
 }
 
-// Run executes every remaining step, reporting each tool call and its result
-// through observe, and returns the answer once the model replies without a
-// tool call or the step limit forces a tool-free call.
-func (t *turn) Run(ctx context.Context, observe func(types.AgentEvent)) (*types.AgentResult, error) {
+// Run executes every remaining step, reporting each tool call, its Tool
+// Approval when one is needed, and its result through observe, and returns the
+// answer once the model replies without a tool call or the step limit forces a
+// tool-free call. gate may be nil only when no offered tool needs an approval;
+// a call that does is refused without running.
+func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
+	observe func(types.AgentEvent),
+) (*types.AgentResult, error) {
 	for {
 		if t.response == nil {
 			return nil, errors.New("agent answer: no chat reply to continue from")
@@ -146,7 +165,7 @@ func (t *turn) Run(ctx context.Context, observe func(types.AgentEvent)) (*types.
 			ToolCalls: slices.Clone(t.response.ToolCalls),
 		})
 		for _, call := range t.response.ToolCalls {
-			if err := t.runTool(ctx, call, observe); err != nil {
+			if err := t.runTool(ctx, call, gate, observe); err != nil {
 				return nil, err
 			}
 		}
@@ -173,7 +192,7 @@ func (t *turn) Run(ctx context.Context, observe func(types.AgentEvent)) (*types.
 func (t *turn) call(ctx context.Context, offerTools bool) error {
 	var tools []types.ToolDefinition
 	if offerTools {
-		tools = t.engine.registry.Definitions()
+		tools = t.engine.registry.Definitions(t.offerApprovalRequired)
 	}
 	start := time.Now()
 	reply, err := t.engine.chat.GenerateWithTools(ctx, t.messages, tools)
@@ -197,9 +216,13 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 }
 
 // runTool runs one tool call, reporting when it starts and ends, and appends
-// the text the model reads as the tool message. A failure the model should
-// see becomes the tool message; any other error ends the answer.
-func (t *turn) runTool(ctx context.Context, call types.LLMToolCall, observe func(types.AgentEvent)) error {
+// the text the model reads as the tool message. A tool that needs a Tool
+// Approval first waits for its gate; a rejected or expired approval becomes a
+// failure the model sees. A failure the model should see becomes the tool
+// message; any other error ends the answer.
+func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
+	gate interfaces.ToolApprovalGate, observe func(types.AgentEvent),
+) error {
 	arguments := argumentsJSON(call.Function.Arguments)
 	notify(observe, types.AgentEvent{Type: types.AnswerEventToolCall, Data: types.AnswerToolCallEvent{
 		Step: t.step, CallID: call.ID, Tool: call.Function.Name, Arguments: arguments,
@@ -211,14 +234,13 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall, observe func
 		result  *types.AgentToolResult
 		callErr error
 	)
-	if !ok {
+	switch {
+	case !ok:
 		callErr = &types.AgentToolError{Message: fmt.Sprintf("tool %q is not available", call.Function.Name)}
-	} else {
-		result, callErr = tool.Call(ctx, types.AgentToolCall{
-			Arguments:       arguments,
-			TopK:            t.req.TopK,
-			RetrievalConfig: t.req.RetrievalConfig,
-		})
+	case requiresApproval(tool):
+		result, callErr = t.approvedToolCall(ctx, tool, call, arguments, gate, observe)
+	default:
+		result, callErr = t.callTool(ctx, tool, arguments)
 	}
 	duration := time.Since(start)
 	t.trace = append(t.trace, types.TraceStep{
@@ -247,6 +269,72 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall, observe func
 		Content:    message,
 	})
 	return nil
+}
+
+// approvedToolCall waits for the Tool Approval that lets one External Tool
+// call run and reports the request and its resolution through observe. A nil
+// gate refuses the call without running it. A rejection or an expiry becomes
+// the *types.AgentToolError the model reads; a failure to request or wait for
+// the approval is returned and ends the answer.
+func (t *turn) approvedToolCall(ctx context.Context, tool interfaces.AgentTool,
+	call types.LLMToolCall, arguments json.RawMessage, gate interfaces.ToolApprovalGate,
+	observe func(types.AgentEvent),
+) (*types.AgentToolResult, error) {
+	if gate == nil {
+		return nil, &types.AgentToolError{Message: toolApprovalUnavailableMessage}
+	}
+	approval, err := gate.Request(ctx, types.ToolApprovalRequest{
+		CallID:    call.ID,
+		Tool:      tool.Name(),
+		Arguments: arguments,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("request tool approval: %w", err)
+	}
+	if approval == nil {
+		// The Conversation already allows this tool; the call runs at once
+		// and sends no approval events.
+		return t.callTool(ctx, tool, arguments)
+	}
+	notify(observe, types.AgentEvent{Type: types.AnswerEventToolApproval, Data: types.AnswerToolApprovalEvent{
+		ApprovalID: approval.ID,
+		Step:       t.step,
+		CallID:     call.ID,
+		Tool:       tool.Name(),
+		Arguments:  arguments,
+		ExpiresAt:  approval.ExpiresAt,
+	}})
+	status, err := gate.Wait(ctx, approval.ID)
+	if err != nil {
+		return nil, fmt.Errorf("wait for tool approval: %w", err)
+	}
+	notify(observe, types.AgentEvent{
+		Type: types.AnswerEventToolApprovalResolved,
+		Data: types.AnswerToolApprovalResolvedEvent{
+			ApprovalID: approval.ID,
+			CallID:     call.ID,
+			Status:     status,
+		},
+	})
+	switch status {
+	case types.ToolApprovalApproved:
+		return t.callTool(ctx, tool, arguments)
+	case types.ToolApprovalRejected:
+		return nil, &types.AgentToolError{Message: toolApprovalRejectedMessage}
+	default:
+		return nil, &types.AgentToolError{Message: toolApprovalExpiredMessage}
+	}
+}
+
+// callTool runs one Agent Tool call with the request's retrieval settings.
+func (t *turn) callTool(ctx context.Context, tool interfaces.AgentTool,
+	arguments json.RawMessage,
+) (*types.AgentToolResult, error) {
+	return tool.Call(ctx, types.AgentToolCall{
+		Arguments:       arguments,
+		TopK:            t.req.TopK,
+		RetrievalConfig: t.req.RetrievalConfig,
+	})
 }
 
 // toolOutcome turns a tool call's result or failure into the tool message,
