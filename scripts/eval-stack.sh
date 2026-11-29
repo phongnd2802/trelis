@@ -28,6 +28,8 @@
 # passthrough runs: a record run mixes recorded upstream calls with replayed
 # ones, and a replay run replays every call.
 #
+# Needs make dev-up and jq.
+#
 # Environment:
 #   EVAL_FIXTURES            fixture tree (default eval/fixtures/models, gitignored)
 #   EVAL_PROXY_ADDR          proxy listen address (default 127.0.0.1:4100)
@@ -167,16 +169,14 @@ for raw in lines:
 PY
 }
 
-# The three helpers below read `trelis-eval proxy fixtures` output, which is
-# one unindented line per role and request model: "<role> <model>: N fixtures".
+# The helpers below read `trelis-eval proxy fixtures --json`, an array of
+# {"role": ..., "model": ... or null, "count": ...} entries.
 
-# fixture_count <role> <model> <summary> prints the fixtures recorded for one
+# fixture_count <role> <model> <json> prints the fixtures recorded for one
 # role and model, or 0.
 fixture_count() {
-  awk -v prefix="$1 $2: " '
-    index($0, prefix) == 1 { count = $(NF - 1) }
-    END { print (count == "" ? 0 : count) }
-  ' <<<"$3"
+  jq --arg role "$1" --arg model "$2" \
+    '[.[] | select(.role == $role and .model == $model) | .count] | add // 0' <<<"$3"
 }
 
 # fixture_word <count> prints "fixture" or "fixtures" for a count.
@@ -188,23 +188,16 @@ fixture_word() {
   fi
 }
 
-# role_fixture_count <role> <summary> prints every fixture recorded for a role.
+# role_fixture_count <role> <json> prints every fixture recorded for a role.
 role_fixture_count() {
-  awk -v role="$1" '$1 == role { total += $(NF - 1) } END { print total + 0 }' <<<"$2"
+  jq --arg role "$1" '[.[] | select(.role == $role) | .count] | add // 0' <<<"$2"
 }
 
-# role_models <role> <summary> prints the models that role's fixtures used,
+# role_models <role> <json> prints the models that role's fixtures used,
 # comma-separated.
 role_models() {
-  awk -v role="$1" '
-    $1 == role {
-      rest = $0
-      sub(/^[^ ]+ /, "", rest)
-      sub(/: [0-9]+ fixtures?$/, "", rest)
-      models = models (models == "" ? "" : ", ") rest
-    }
-    END { print models }
-  ' <<<"$2"
+  jq -r --arg role "$1" \
+    '[.[] | select(.role == $role) | (.model // "(no model)")] | join(", ")' <<<"$2"
 }
 
 cmd=${1:-}
@@ -298,13 +291,17 @@ case "$cmd" in
     mkdir -p "$state" "$fixtures"
 
     uv sync --project eval -q
+    if ! command -v jq >/dev/null 2>&1; then
+      echo "eval-stack.sh: jq is required to read the fixture summary" >&2
+      exit 1
+    fi
 
     # What a paid run is about to send. The model travels in every request, so
     # a changed one misses every recorded fixture and a record run pays again:
     # show each routed role's model and the fixtures already answering it.
     # A broken fixture tree stops here with the harness's one-line error,
     # before the proxy or Trelis starts.
-    fixtures_summary=$(eval/.venv/bin/trelis-eval proxy fixtures --fixtures "$fixtures") || exit 1
+    fixtures_json=$(eval/.venv/bin/trelis-eval proxy fixtures --json --fixtures "$fixtures") || exit 1
     routed_roles=(embedding)
     if [ "$rerank" = true ]; then
       routed_roles+=(rerank)
@@ -318,16 +315,16 @@ case "$cmd" in
     echo "model and recorded fixtures per routed role:" >&2
     for role in "${routed_roles[@]}"; do
       model=$(role_model "$role")
-      total=$(role_fixture_count "$role" "$fixtures_summary")
+      total=$(role_fixture_count "$role" "$fixtures_json")
       noun=$(fixture_word "$total")
       if [ -z "$model" ]; then
         echo "  $role: model: unknown; $total $noun recorded under this role" >&2
         continue
       fi
-      count=$(fixture_count "$role" "$model" "$fixtures_summary")
+      count=$(fixture_count "$role" "$model" "$fixtures_json")
       echo "  $role: model $model; $count $(fixture_word "$count") recorded for it" >&2
       if [ "$count" -eq 0 ] && [ "$total" -gt 0 ]; then
-        recorded=$(role_models "$role" "$fixtures_summary")
+        recorded=$(role_models "$role" "$fixtures_json")
         if [ "$mode" = record ]; then
           echo "eval-stack.sh: warning: $role has $total $noun but none for model $model; every $role call will be paid (recorded models: $recorded)" >&2
         else

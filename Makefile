@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test web-lint web-test web-dev stack-up dev-up dev-down clean
+.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev stack-up dev-up dev-down clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -17,6 +17,7 @@ help:
 	@echo "  test-linked  full tests against the linked anydoc archive"
 	@echo "  eval-lint    ruff lint and format check of the eval harness (needs uv)"
 	@echo "  eval-test    eval harness tests (cd eval && uv run pytest; needs uv)"
+	@echo "  eval-smoke   replay the 50-question CI smoke eval (needs make dev-up)"
 	@echo "  web-lint     install, eslint and tsc in web/ (needs pnpm)"
 	@echo "  web-test     vitest run in web/ (needs pnpm)"
 	@echo "  web-dev      Vite dev server on http://localhost:5173 (needs \`make dev\`)"
@@ -69,6 +70,9 @@ eval-lint:
 
 eval-test:
 	cd eval && uv run pytest
+
+eval-smoke:
+	scripts/eval-smoke.sh replay
 
 # The Vite app (web/); kept out of lint/test so the Go jobs need no pnpm.
 web-lint:

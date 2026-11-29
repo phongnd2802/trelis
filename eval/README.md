@@ -70,12 +70,17 @@ make dev
 In another, from the repository root:
 
 ```sh
-# Download corpus.json and MultiHopRAG.json once; later runs skip them.
+# Download corpus.json and MultiHopRAG.json once; later runs verify them.
 uv run --project eval trelis-eval multihop fetch
 
 # Ingest two questions' evidence documents plus one distractor, and wait.
 uv run --project eval trelis-eval multihop ingest --questions 2 --extra-docs 1 --seed 7
 ```
+
+`multihop fetch` downloads the pinned Hugging Face dataset commit and verifies
+each file's committed SHA-256; a mismatch fails with the expected and actual
+digest instead of changing the sampled questions. `--revision` names another
+commit, but the committed hashes must still match.
 
 The default data directory is `eval/data/multihop-rag` (gitignored), which
 assumes the commands run from the repository root. From inside `eval/`, use
@@ -531,6 +536,46 @@ its `dense/embed_query` step drops to a few milliseconds, so compare latency
 only between runs that made, or replayed, the same model calls.
 `eval/baselines/README.md` lists the kept reference rows and the command for
 each.
+
+## Smoke eval and regression gate
+
+`scripts/eval-smoke.sh replay` is the CI smoke eval: a stratified 50-question
+MultiHop-RAG subset (seed 1) against a throwaway Trelis on `:8090`, with one
+BM25 retrieval run and one Pipeline Answer run graded for faithfulness. It
+needs `make dev-up`, Go and uv, but no provider key: the embedding role is the
+proxy's fake embedding role and the chat and judge calls replay from the
+committed fixtures in `eval/smoke/fixtures/`. `make eval-smoke` is the same
+command. It writes `retrieval/bm25.jsonl` and `answer/bm25.jsonl` under
+`--out` (default `.scratch/eval-smoke/results`) and tears the throwaway stack
+down afterwards.
+
+Compare a candidate with a baseline:
+
+```sh
+uv run --project eval trelis-eval gate \
+  --baseline baseline --candidate smoke-results
+```
+
+`gate` prints each gated metric's baseline, candidate and delta, and exits 1
+when Recall@10 or faithfulness dropped by more than `--max-drop` (default
+0.02); it also fails on question errors, fewer scored questions, Grader errors
+or fewer graded answers, and on a different Golden Set. `--metrics` names
+other metrics. A missing or empty baseline prints "no baseline yet" and passes.
+[docs/metrics.md](docs/metrics.md#smoke-eval-and-regression-gate) defines the
+rule, how runs are matched and the failure cases.
+
+CI searches the last 20 successful push runs on `main` for a
+`smoke-eval-baseline` artifact, gates the PR's results against the newest one,
+and uploads a new baseline on every push to main. Re-record the fixtures after
+a prompt, Chunk or model change:
+
+```sh
+scripts/eval-smoke.sh record
+```
+
+`record` is a human step: it needs the chat and judge keys and models in
+`.local/models.env` and `.local/eval.env`; commit the changed files under
+`eval/smoke/fixtures/` afterwards. A replay miss exits with these instructions.
 
 ## Tests
 

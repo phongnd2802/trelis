@@ -966,3 +966,66 @@ report whose `run_id` and config name match the header, and that results file
 must be an answer run. A label file without such a results file is an error
 that names the run, config and expected digest. Without `--labels` the report
 is byte-identical to the report of the same files before this section existed.
+
+## Smoke eval and regression gate
+
+The CI smoke eval asks 50 MultiHop-RAG questions selected with
+`--sample stratified --seed 1 --extra-docs 0`, then writes two Ablation Runs
+against that Trelis:
+
+- `trelis-eval retrieval run --config bm25`, which measures Recall@5,
+  Recall@10, MRR and nDCG@10;
+- `trelis-eval answer run --config bm25 --graders faithfulness`, a Pipeline
+  Answer run whose judge is also replayed.
+
+The embedding role is the record/replay proxy's fake embedding role, so dense
+retrieval is meaningless there and the gate does not measure it. Chat and judge
+calls come from the committed fixtures under `eval/smoke/fixtures/`; a change
+to a prompt, a Chunk or the model name is a replay miss, not a new metric.
+
+The run is reproducible from one fresh database to the next. BM25 orders equal
+scores by the Chunk's text (byte order) rather than its random UUID, and the
+script rebuilds the BM25 index after ingest: pg_search counts index rows left
+behind by the embedding updates until a merge removes them, and those rows
+would otherwise move the scores. Two runs of the same code therefore select
+the same top-10 in the same order, which is what lets a recorded chat answer
+replay against a new ingest.
+
+`trelis-eval gate --baseline DIR --candidate DIR` reads both directories
+through the same results loader `report` uses and matches runs by Retrieval
+Config name and kind (`retrieval` or `answer`). The ranked metrics gate the
+retrieval run; every other name — `faithfulness` here — gates the answer run.
+An answer run records the ranked metrics too, but gating them twice would
+report the same retrieval twice.
+
+The gated values are the summary means, not recomputed from the questions. A
+metric may drop by at most `--max-drop` (default `0.02`):
+
+```
+pass  when  baseline - candidate <= max_drop
+```
+
+A drop of exactly `0.02` passes. The comparison allows a `1e-9` float
+tolerance, so `0.80 - 0.78` is not a failure just because binary floating point
+makes it `0.020000000000000018`. A candidate run that applies to a gated metric
+but lacks its value fails, and so does a baseline run with no matching
+candidate run. A candidate run with no baseline run passes because there is
+nothing to compare yet. A missing or empty baseline directory prints
+`no baseline yet` and passes, so the first push to `main` establishes the
+baseline rather than failing.
+
+A matched pair also fails when the candidate scored fewer questions, had any
+question error, or, for a gated Grader, took Grader errors or graded fewer
+answers. The table shows these as `scored`, `errors` and `<grader> ok` rows.
+Runs whose `golden_set.sha256` differ fail with a `golden set` row: the
+baseline must come from the same smoke selection, or the means compare
+different questions.
+
+CI searches the last 20 successful push runs on `main` for an unexpired
+`smoke-eval-baseline` artifact and downloads the newest one it finds. If none
+has one it prints a warning and the gate runs without a baseline; any other
+`gh` error fails the job instead of silently disabling the gate. A push to
+`main` gates against the previous baseline before uploading its own.
+Re-record the fixtures with `scripts/eval-smoke.sh record` when a change
+alters the recorded requests, as
+[record-replay.md](record-replay.md#the-fake-embedding-role) describes.

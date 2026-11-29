@@ -22,6 +22,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -41,6 +42,12 @@ import httpx
 
 SCHEMA_VERSION = 1
 """The fixture document layout this build reads and writes."""
+
+DEFAULT_FAKE_DIMENSIONS = 64
+"""The vector length a fake embedding role answers with unless told otherwise."""
+
+FAKE_ROLES = frozenset({"embedding"})
+"""The roles a fake answer is implemented for; only embedding answers fake requests."""
 
 UPSTREAM_TIMEOUT = 300.0
 """Seconds one paid model call may take; a long answer must not be cut off."""
@@ -236,6 +243,66 @@ def _request_model(request: Any) -> str | None:
     return None
 
 
+def fake_embedding_vector(text: str, dimensions: int) -> list[float]:
+    """A deterministic unit vector for one input text.
+
+    SHA-256 chained with a counter fills the vector, so it depends on the text
+    alone and is identical in every process. The role and the request's model
+    are deliberately not inputs: the fake replaces a provider, not a model.
+    """
+    if dimensions < 1:
+        raise ValueError("fake embedding dimensions must be at least 1")
+    seed = hashlib.sha256(text.encode("utf-8")).digest()
+    raw = b""
+    counter = 0
+    while len(raw) < dimensions * 4:
+        raw += hashlib.sha256(seed + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    values = [
+        int.from_bytes(raw[offset : offset + 4], "big") / 2**31 - 1
+        for offset in range(0, dimensions * 4, 4)
+    ]
+    norm = math.sqrt(sum(value * value for value in values))
+    if norm == 0:
+        values[0] = 1.0
+        norm = 1.0
+    return [value / norm for value in values]
+
+
+def _fake_inputs(request: Any) -> list[str] | None:
+    """The texts a fake embeddings request asks for, or None when it is malformed."""
+    if not isinstance(request, dict):
+        return None
+    value = request.get("input")
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
+def fake_embeddings_body(
+    inputs: Sequence[str], model: str | None, dimensions: int
+) -> dict[str, Any]:
+    """The OpenAI-compatible reply a fake embeddings role sends."""
+    tokens = sum(len(text.split()) for text in inputs)
+    body: dict[str, Any] = {
+        "object": "list",
+        "data": [
+            {
+                "object": "embedding",
+                "embedding": fake_embedding_vector(text, dimensions),
+                "index": index,
+            }
+            for index, text in enumerate(inputs)
+        ],
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    }
+    if model is not None:
+        body["model"] = model
+    return body
+
+
 def _utc_now() -> str:
     """The current UTC time in the fixture's timestamp format."""
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -380,16 +447,28 @@ class FixtureStore:
 
 @dataclass(frozen=True)
 class ProxyConfig:
-    """Everything one proxy run needs: its mode, fixture tree and upstreams."""
+    """Everything one proxy run needs: its mode, fixture tree, upstreams and fakes."""
 
     mode: ProxyMode
     fixtures_dir: Path
     upstreams: dict[str, str] = field(default_factory=dict)
+    fakes: frozenset[str] = frozenset()
+    fake_dimensions: int = DEFAULT_FAKE_DIMENSIONS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", ProxyMode(self.mode))
         object.__setattr__(self, "fixtures_dir", Path(self.fixtures_dir))
         object.__setattr__(self, "upstreams", dict(self.upstreams))
+        object.__setattr__(self, "fakes", parse_fakes(tuple(self.fakes)))
+        overlap = self.fakes & set(self.upstreams)
+        if overlap:
+            role = sorted(overlap)[0]
+            raise ValueError(
+                f"--fake {role} cannot also name an --upstream: the fake embedding role "
+                "answers without one"
+            )
+        if self.fake_dimensions < 1:
+            raise ValueError(f"--fake-dimensions must be at least 1, got {self.fake_dimensions}")
         if self.mode is not ProxyMode.REPLAY and not self.upstreams:
             raise ValueError(f"{self.mode.value} mode needs at least one --upstream")
 
@@ -425,6 +504,24 @@ def parse_upstreams(values: Sequence[str]) -> dict[str, str]:
             )
         upstreams[role] = url.rstrip("/")
     return upstreams
+
+
+def parse_fakes(values: Sequence[str]) -> frozenset[str]:
+    """Parse repeated ``--fake ROLE`` flags into the roles a fake answers.
+
+    Only embedding has a fake answer: it is answered locally and never
+    recorded, so it needs no provider. The role may be named once.
+    """
+    fakes: set[str] = set()
+    for role in values:
+        if role not in FAKE_ROLES:
+            raise ValueError(
+                f"--fake role {role!r} is not supported; only embedding answers fake requests"
+            )
+        if role in fakes:
+            raise ValueError(f"--fake role {role!r} was given more than once")
+        fakes.add(role)
+    return frozenset(fakes)
 
 
 def parse_listen(value: str) -> tuple[str, int]:
@@ -556,6 +653,9 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 ),
             )
             return
+        if role in config.fakes:
+            self._fake_embeddings(path, body)
+            return
 
         key = fixture_key(role, path, body)
         request = _request_document(body)
@@ -577,12 +677,15 @@ class _ProxyHandler(BaseHTTPRequestHandler):
     def _accepts_role(self, role: str) -> bool:
         """Whether this role can be routed in the current mode.
 
-        Replay has no upstreams to name roles, so any role shaped like one is
-        routed and simply misses when no fixture exists; record and
+        The fake embedding role is answered locally, so it needs no upstream.
+        Replay has no upstreams to name roles, so any other role shaped like
+        one is routed and simply misses when no fixture exists; record and
         passthrough need a ``--upstream`` before they can answer at all.
         """
         if not _ROLE_RE.fullmatch(role):
             return False
+        if role in self.server.config.fakes:
+            return True
         if self.server.config.mode is ProxyMode.REPLAY:
             return True
         return role in self.server.config.upstreams
@@ -591,8 +694,40 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         """The roles named in the error for an unknown role."""
         config = self.server.config
         if config.mode is ProxyMode.REPLAY:
-            return set(self.server.store.roles()) | set(config.upstreams)
-        return set(config.upstreams)
+            return set(self.server.store.roles()) | set(config.upstreams) | set(config.fakes)
+        return set(config.upstreams) | set(config.fakes)
+
+    def _fake_embeddings(self, path: str, body: bytes) -> None:
+        """Answer the fake embedding role's embeddings request without a fixture or miss."""
+        if path.split("?", 1)[0] != "/embeddings":
+            self._send_json(
+                404,
+                _error("the fake embedding role answers only /embeddings", "not_found"),
+            )
+            return
+        try:
+            request = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            request = None
+        inputs = _fake_inputs(request)
+        if inputs is None:
+            self._send_json(
+                400,
+                _error(
+                    "a fake embeddings request needs a JSON body with 'input' as a "
+                    "string or a list of strings",
+                    "bad_request",
+                ),
+            )
+            return
+        self._send_json(
+            200,
+            fake_embeddings_body(
+                inputs,
+                _request_model(request),
+                self.server.config.fake_dimensions,
+            ),
+        )
 
     def _body_length(self) -> int:
         """The request body's length, refusing framing the proxy cannot read."""

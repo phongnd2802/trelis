@@ -117,6 +117,13 @@ LIMIT sqlc.arg(top_k);
 -- matches exactly. It must also stay identical to the text ingest embeds,
 -- ContextHeader + "\n\n" + Content (chunkText in
 -- internal/application/service/ingest.go).
+--
+-- Ties are ordered by the Chunk text with COLLATE "C", not by its random
+-- UUID, so two fresh ingests of the same Documents return the same order: the
+-- CI smoke eval's replayed prompts and metrics depend on it (#53). COLLATE
+-- "C" keeps the order byte-wise whatever the database's locale is. The ID is
+-- the last resort only when the text itself is identical, where either order
+-- shows the model the same prompt.
 -- name: SearchBM25Chunks :many
 SELECT id, document_id, seq, content, context_header, parent_id, score::float8 AS score
 FROM (
@@ -126,10 +133,10 @@ FROM (
     WHERE chunks.document_id = ANY(sqlc.arg(document_ids)::uuid[])
       AND ((chunks.context_header || E'\n\n' || chunks.content)::pdb.alias('chunk_text') ||| sqlc.arg(query)::text
         OR (chunks.context_header || E'\n\n' || chunks.content)::pdb.alias('chunk_text_folded') ||| sqlc.arg(query)::text)
-    ORDER BY pdb.score(chunks) DESC, chunks.id
+    ORDER BY pdb.score(chunks) DESC, chunks.context_header COLLATE "C", chunks.content COLLATE "C", chunks.id
     LIMIT sqlc.arg(top_k)
 ) ranked
-ORDER BY score DESC, id;
+ORDER BY score DESC, context_header COLLATE "C", content COLLATE "C", id;
 
 -- Parent Chunks of the readable Documents (#36): retrieval matches Chunks,
 -- then replaces them with the Parent Chunks they link to. The readable-ID

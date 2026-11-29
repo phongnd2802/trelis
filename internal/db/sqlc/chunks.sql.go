@@ -326,10 +326,10 @@ FROM (
     WHERE chunks.document_id = ANY($1::uuid[])
       AND ((chunks.context_header || E'\n\n' || chunks.content)::pdb.alias('chunk_text') ||| $2::text
         OR (chunks.context_header || E'\n\n' || chunks.content)::pdb.alias('chunk_text_folded') ||| $2::text)
-    ORDER BY pdb.score(chunks) DESC, chunks.id
+    ORDER BY pdb.score(chunks) DESC, chunks.context_header COLLATE "C", chunks.content COLLATE "C", chunks.id
     LIMIT $3
 ) ranked
-ORDER BY score DESC, id
+ORDER BY score DESC, context_header COLLATE "C", content COLLATE "C", id
 `
 
 type SearchBM25ChunksParams struct {
@@ -367,6 +367,13 @@ type SearchBM25ChunksRow struct {
 // matches exactly. It must also stay identical to the text ingest embeds,
 // ContextHeader + "\n\n" + Content (chunkText in
 // internal/application/service/ingest.go).
+//
+// Ties are ordered by the Chunk text with COLLATE "C", not by its random
+// UUID, so two fresh ingests of the same Documents return the same order: the
+// CI smoke eval's replayed prompts and metrics depend on it (#53). COLLATE
+// "C" keeps the order byte-wise whatever the database's locale is. The ID is
+// the last resort only when the text itself is identical, where either order
+// shows the model the same prompt.
 func (q *Queries) SearchBM25Chunks(ctx context.Context, arg SearchBM25ChunksParams) ([]SearchBM25ChunksRow, error) {
 	rows, err := q.db.Query(ctx, searchBM25Chunks, arg.DocumentIds, arg.Query, arg.TopK)
 	if err != nil {

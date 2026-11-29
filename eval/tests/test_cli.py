@@ -8,7 +8,16 @@ import httpx
 import pytest
 from fakes import AnswerServer
 
-from trelis_eval.ablation_run import file_sha256
+from trelis_eval.ablation_run import (
+    AblationRun,
+    AblationRunFile,
+    GoldenSetRef,
+    ManifestRef,
+    RetrievalConfig,
+    RunSummary,
+    file_sha256,
+    write_ablation_run,
+)
 from trelis_eval.cli import DEFAULT_PRICES, main
 from trelis_eval.golden import (
     Evidence,
@@ -1375,6 +1384,33 @@ def test_proxy_without_mode_fails_with_one_error_line(capsys):
     assert len(error.splitlines()) == 1
 
 
+def test_multihop_fetch_passes_the_revision(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def fake_fetch(data_dir, *, revision):
+        calls.append((data_dir, revision))
+        return []
+
+    monkeypatch.setattr("trelis_eval.cli.fetch", fake_fetch)
+
+    assert (
+        main(
+            [
+                "multihop",
+                "fetch",
+                "--data-dir",
+                str(tmp_path),
+                "--revision",
+                "0123456789abcdef",
+            ]
+        )
+        == 0
+    )
+
+    assert calls == [(tmp_path, "0123456789abcdef")]
+    assert capsys.readouterr().out == ""
+
+
 def save_fixture(fixtures: Path, role: str, request: dict, key: str) -> None:
     """Save one fixture in the layout the proxy writes."""
     FixtureStore(fixtures).save(
@@ -1424,6 +1460,32 @@ def test_proxy_fixtures_lists_a_fixture_without_a_model_last(tmp_path, capsys):
     ]
 
 
+def test_proxy_fixtures_json_lists_role_model_and_count(tmp_path, capsys):
+    fixtures = tmp_path / "fixtures"
+    save_fixture(fixtures, "embedding", {"model": "model-a", "input": ["a"]}, "a" * 64)
+    save_fixture(fixtures, "embedding", {"model": "model-a", "input": ["b"]}, "b" * 64)
+    save_fixture(fixtures, "embedding", {"model": "model-b", "input": ["c"]}, "c" * 64)
+    save_fixture(fixtures, "embedding", {"input": ["d"]}, "d" * 64)
+    save_fixture(fixtures, "rerank", {"model": "model-c", "query": "q"}, "e" * 64)
+
+    assert main(["proxy", "fixtures", "--json", "--fixtures", str(fixtures)]) == 0
+
+    assert json.loads(capsys.readouterr().out) == [
+        {"role": "embedding", "model": "model-a", "count": 2},
+        {"role": "embedding", "model": "model-b", "count": 1},
+        {"role": "embedding", "model": None, "count": 1},
+        {"role": "rerank", "model": "model-c", "count": 1},
+    ]
+
+
+def test_proxy_fixtures_json_prints_an_empty_list(tmp_path, capsys):
+    fixtures = tmp_path / "fixtures"
+
+    assert main(["proxy", "fixtures", "--json", "--fixtures", str(fixtures)]) == 0
+
+    assert json.loads(capsys.readouterr().out) == []
+
+
 def test_proxy_fixtures_says_so_for_an_empty_tree(tmp_path, capsys):
     fixtures = tmp_path / "fixtures"
 
@@ -1457,6 +1519,154 @@ def test_proxy_fixtures_rejects_a_mode(tmp_path, capsys):
     error = capsys.readouterr().err
     assert "--mode" in error
     assert "fixtures" in error
+
+
+@pytest.mark.parametrize(
+    "options",
+    [["--fake", "embedding"], ["--fake-dimensions", "16"]],
+)
+def test_proxy_fixtures_rejects_fake_options(tmp_path, capsys, options):
+    code = main(["proxy", *options, "fixtures", "--fixtures", str(tmp_path)])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert options[0] in error
+    assert "fixtures" in error
+
+
+def test_proxy_rejects_an_unsupported_fake_role(capsys):
+    code = main(["proxy", "--mode", "replay", "--fake", "rerank"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "only embedding" in error
+    assert len(error.splitlines()) == 1
+
+
+def test_proxy_rejects_a_fake_role_that_is_also_an_upstream(capsys):
+    code = main(
+        [
+            "proxy",
+            "--mode",
+            "record",
+            "--upstream",
+            "embedding=https://openrouter.ai/api/v1",
+            "--fake",
+            "embedding",
+        ]
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "--fake embedding" in error
+    assert len(error.splitlines()) == 1
+
+
+def write_gate_run(root: Path, recall: float) -> None:
+    """Write one retrieval results file for the gate tests."""
+    run = AblationRun(
+        config=RetrievalConfig(name="bm25", techniques=("bm25",)),
+        top_k=10,
+        started_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:01:00+00:00",
+        questions=(),
+        summary=RunSummary(
+            recall_at_5=1.0,
+            recall_at_10=recall,
+            mrr=1.0,
+            ndcg_at_10=1.0,
+            scored=50,
+            skipped=0,
+            error=0,
+            latency_p50=1.0,
+            latency_p95=2.0,
+        ),
+    )
+    write_ablation_run(
+        root / "bm25.jsonl",
+        AblationRunFile(
+            run_id="bm25-run",
+            golden_set=GoldenSetRef(
+                path="eval/data/multihop-rag/golden.jsonl",
+                sha256="a" * 64,
+                questions=50,
+            ),
+            manifest=ManifestRef(
+                path="eval/data/multihop-rag/manifest.jsonl",
+                sha256="b" * 64,
+            ),
+            base_url="http://127.0.0.1:8090",
+            harness_version="0.1.0",
+            run=run,
+        ),
+    )
+
+
+def test_gate_prints_the_table_and_exits_one_on_a_drop(tmp_path, capsys):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    write_gate_run(baseline, 0.80)
+    write_gate_run(candidate, 0.70)
+
+    code = main(["gate", "--baseline", str(baseline), "--candidate", str(candidate)])
+
+    assert code == 1
+    output = capsys.readouterr().out
+    assert "bm25 (retrieval)" in output
+    assert "recall@10" in output
+    assert "0.8000" in output
+    assert "0.7000" in output
+    assert "-0.1000" in output
+    assert "FAIL" in output
+
+
+def test_gate_passes_without_a_baseline(tmp_path, capsys):
+    candidate = tmp_path / "candidate"
+    write_gate_run(candidate, 0.80)
+
+    code = main(
+        [
+            "gate",
+            "--baseline",
+            str(tmp_path / "missing"),
+            "--candidate",
+            str(candidate),
+        ]
+    )
+
+    assert code == 0
+    assert "no baseline yet" in capsys.readouterr().out
+
+
+def test_gate_without_a_candidate_fails_with_one_error_line(capsys):
+    code = main(["gate", "--baseline", "unused"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "--baseline" in error
+    assert "--candidate" in error
+    assert len(error.splitlines()) == 1
+
+
+def test_gate_rejects_a_candidate_with_no_results(tmp_path, capsys):
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+
+    code = main(
+        [
+            "gate",
+            "--baseline",
+            str(tmp_path / "missing"),
+            "--candidate",
+            str(candidate),
+        ]
+    )
+
+    assert code == 1
+    assert "no Ablation Run results" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

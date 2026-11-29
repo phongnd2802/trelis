@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "key": "0a8bb15f1d7c1c9efdff991b13105b619af1efb375ff57f77f7bb5a92aa43d72",
+  "role": "judge",
+  "path": "/chat/completions",
+  "request": {
+    "model": "qwen3.8-flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": "You check whether an answer is faithful to the sources it cites.\nQuestion: Which sportsbook, featured in articles by Sporting News, provides a cash-out option to settle bets early and is anticipated to offer new Vermont sign-ups a Bonus Bet up to $1,000 if their first bet loses?\nAnswer: Based on the provided sources, Caesars Sportsbook is the one anticipated to offer new Vermont sign-ups a Bonus Bet up to $1,000 if their first bet loses [1]. However, none of the sources mention a cash-out option to settle bets early.\nCited sources:\n[1] Caesars Vermont promo code\n\nCaesars Sportsbook has become one of the most popular online sportsbooks in the US in several states, and it should prove a favorite in Vermont as well. We expect Caesars to offer the same offer in VT is has elsewhere, with new sign-ups eligible to receive up to a $1,000 Bonus Bet if their first bet loses.\n\n\nList every factual claim the answer makes and say whether the cited sources support it. If the answer cites no source, every claim is unsupported.\nReply with JSON only, no prose and no code fence, in this shape: {\"claims\": [{\"claim\": \"one factual claim\", \"supported\": true}], \"rationale\": \"one short sentence\"}."
+      }
+    ],
+    "temperature": 0
+  },
+  "response": {
+    "status": 200,
+    "content_type": "application/json",
+    "stream": false,
+    "chunks_b64": [
+      "eyJpZCI6ImNoYXRjbXBsLWRjYWEyZjBlLWZjNmUtOWFiMC1iMjllLTNmMWY5MmIyZjYyZiIsIm9iamVjdCI6ImNoYXQuY29tcGxldGlvbiIsImNyZWF0ZWQiOjE3OTU5NjExMzUsIm1vZGVsIjoicXdlbjMuOC1mbGFzaCIsImNob2ljZXMiOlt7ImluZGV4IjowLCJtZXNzYWdlIjp7InJvbGUiOiJhc3Npc3RhbnQiLCJyZWFzb25pbmdfY29udGVudCI6IldlIG5lZWQgYW5zd2VyIHVzZXIncyByZXF1ZXN0LiBOZWVkIHByb2R1Y2UgSlNPTiBvbmx5LCBubyBwcm9zZS9jb2RlIGZlbmNlLiBOZWVkIGxpc3QgZXZlcnkgZmFjdHVhbCBjbGFpbSBhbnN3ZXIgbWFrZXMgYW5kIHdoZXRoZXIgY2l0ZWQgc291cmNlcyBzdXBwb3J0IGl0LiBOZWVkIGFuYWx5emUgYW5zd2VyOlxuXCJCYXNlZCBvbiB0aGUgcHJvdmlkZWQgc291cmNlcywgQ2Flc2FycyBTcG9ydHNib29rIGlzIHRoZSBvbmUgYW50aWNpcGF0ZWQgdG8gb2ZmZXIgbmV3IFZlcm1vbnQgc2lnbi11cHMgYSBCb251cyBCZXQgdXAgdG8gJDEsMDAwIGlmIHRoZWlyIGZpcnN0IGJldCBsb3NlcyBbMV0uIEhvd2V2ZXIsIG5vbmUgb2YgdGhlIHNvdXJjZXMgbWVudGlvbiBhIGNhc2gtb3V0IG9wdGlvbiB0byBzZXR0bGUgYmV0cyBlYXJseS5cIlxuQ2l0ZWQgc291cmNlIFsxXSBzYXlzIENhZXNhcnMgU3BvcnRzYm9vayBwb3B1bGFyLCBzaG91bGQgYmUgZmF2b3JpdGUgaW4gVlQsIGV4cGVjdCBzYW1lIG9mZmVyIGluIFZUIGFzIGVsc2V3aGVyZSwgbmV3IHNpZ24tdXBzIGVsaWdpYmxlIHRvIHJlY2VpdmUgdXAgdG8gJDEsMDAwIEJvbnVzIEJldCBpZiBmaXJzdCBiZXQgbG9zZXMuIERvZXMgbm90IG1lbnRpb24gY2FzaC1vdXQuXG5DbGFpbXM6XG4xLiBDYWVzYXJzIFNwb3J0c2Jvb2sgaXMgYW50aWNpcGF0ZWQgdG8gb2ZmZXIgbmV3IFZlcm1vbnQgc2lnbi11cHMgYSBCb251cyBCZXQgdXAgdG8gJDEsMDAwIGlmIHRoZWlyIGZpcnN0IGJldCBsb3Nlcy4gU3VwcG9ydGVkIHllcy5cbjIuIE5vbmUgb2YgdGhlIHNvdXJjZXMgbWVudGlvbiBhIGNhc2gtb3V0IG9wdGlvbiB0byBzZXR0bGUgYmV0cyBlYXJseS4gTmVlZCBzdXBwb3J0PyBUaGUgY2l0ZWQgc291cmNlIGRvZXNuJ3QgbWVudGlvbiBjYXNoLW91dC4gQnV0IGNsYWltIGFib3V0IGFsbCBwcm92aWRlZCBzb3VyY2VzPyBXZSBvbmx5IGhhdmUgb25lIHNvdXJjZSwgYW5kIGl0IGRvZXNuJ3QgbWVudGlvbi4gU3VwcG9ydGVkIHllcyAoZ2l2ZW4gb25seSBzb3VyY2UpLiBCdXQgY2FyZWZ1bDogXCJub25lIG9mIHRoZSBzb3VyY2VzIG1lbnRpb24gYSBjYXNoLW91dCBvcHRpb24gdG8gc2V0dGxlIGJldHMgZWFybHlcIiBpcyBhIG5lZ2F0aXZlIGNsYWltIGFib3V0IHNvdXJjZXMuIFdlIGNhbiB2ZXJpZnkgZnJvbSBwcm92aWRlZCBzb3VyY2UgdGV4dDogbm8gbWVudGlvbi4gU28gc3VwcG9ydGVkIHRydWUuXG5NYXliZSBhbHNvIFwiQmFzZWQgb24gcHJvdmlkZWQgc291cmNlc1wiIG5vdCBmYWN0dWFsIGNsYWltLiBcIkNhZXNhcnMgU3BvcnRzYm9vayBpcyB0aGUgb25lXCIgbWF5YmUgaW1wbGllcyBvbmx5IG9uZSBhbW9uZyBzb3VyY2VzPyBTb3VyY2Ugb25seSBtZW50aW9ucyBDYWVzYXJzOyB5ZXMuXG5OZWVkIEpTT04gc2hhcGUgZXhhY3RseS4gcmF0aW9uYWxlIG9uZSBzaG9ydCBzZW50ZW5jZS4gRW5zdXJlIG5vIG1hcmtkb3duLiIsImNvbnRlbnQiOiJ7XCJjbGFpbXNcIjpbe1wiY2xhaW1cIjpcIkNhZXNhcnMgU3BvcnRzYm9vayBpcyBhbnRpY2lwYXRlZCB0byBvZmZlciBuZXcgVmVybW9udCBzaWduLXVwcyBhIEJvbnVzIEJldCB1cCB0byAkMSwwMDAgaWYgdGhlaXIgZmlyc3QgYmV0IGxvc2VzLlwiLFwic3VwcG9ydGVkXCI6dHJ1ZX0se1wiY2xhaW1cIjpcIk5vbmUgb2YgdGhlIGNpdGVkIHNvdXJjZXMgbWVudGlvbiBhIGNhc2gtb3V0IG9wdGlvbiB0byBzZXR0bGUgYmV0cyBlYXJseS5cIixcInN1cHBvcnRlZFwiOnRydWV9XSxcInJhdGlvbmFsZVwiOlwiVGhlIGNpdGVkIHNvdXJjZSBzdXBwb3J0cyB0aGUgQ2Flc2FycyBib251cyBjbGFpbSBhbmQgY29udGFpbnMgbm8gbWVudGlvbiBvZiBjYXNoLW91dC5cIn0ifSwiZmluaXNoX3JlYXNvbiI6InN0b3AiLCJsb2dwcm9icyI6bnVsbH1dLCJ1c2FnZSI6eyJwcm9tcHRfdG9rZW5zIjozNDMsInRvdGFsX3Rva2VucyI6NzY2LCJjb21wbGV0aW9uX3Rva2VucyI6NDIzLCJwcm9tcHRfdG9rZW5zX2RldGFpbHMiOnsiY2FjaGVkX3Rva2VucyI6MCwidGV4dF90b2tlbnMiOjM0M30sImNvbXBsZXRpb25fdG9rZW5zX2RldGFpbHMiOnsicmVhc29uaW5nX3Rva2VucyI6MzM3LCJ0ZXh0X3Rva2VucyI6NDIzfX19"
+    ]
+  },
+  "recorded_at": "2026-11-29T14:05:39Z"
+}

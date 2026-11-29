@@ -103,6 +103,65 @@ jobs:
       - name: Test eval harness
         run: cd eval && uv run pytest
 
+  # The 50-question replay smoke eval (#53): BM25 retrieval and a faithfulness
+  # answer run against a throwaway Trelis, with fake embeddings and chat/judge
+  # calls replayed from eval/smoke/fixtures. A PR fails when recall@10 or
+  # faithfulness drops by more than 0.02 against the latest main baseline;
+  # main uploads its own results as that baseline.
+  smoke-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: astral-sh/setup-uv@v6
+      - name: Start the dev dependencies
+        run: make dev-up
+      - name: Restore the MultiHop-RAG Benchmark Corpus
+        uses: actions/cache@v4
+        with:
+          path: eval/data/multihop-rag
+          key: multihop-rag-71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82
+      - name: Replay smoke eval
+        run: scripts/eval-smoke.sh replay --out smoke-results
+      # The current push run is still in progress, so --status success never
+      # picks it; --event push keeps a fork branch named main out too.
+      - name: Download the main baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          runs=$(gh run list --branch main --event push --workflow CI \
+            --status success --limit 20 --json databaseId --jq '.[].databaseId')
+          found=0
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            artifact=$(gh api "repos/${{ github.repository }}/actions/runs/$run_id/artifacts" \
+              --jq '[.artifacts[] | select(.name == "smoke-eval-baseline" and .expired == false)][0].id // empty')
+            if [ -n "$artifact" ]; then
+              gh run download "$run_id" -n smoke-eval-baseline -D baseline
+              found=1
+              break
+            fi
+          done <<<"$runs"
+          if [ "$found" -eq 0 ]; then
+            echo "::warning::No smoke-eval-baseline artifact in the last 20 successful push runs on main; the gate runs without a baseline."
+          fi
+      - name: Regression gate
+        run: uv run --project eval trelis-eval gate --baseline baseline --candidate smoke-results
+      - name: Upload the baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-eval-baseline
+          path: smoke-results
+          retention-days: 90
+
   # The Vite app (web/): ESLint, tsc, vitest and a production build.
   web:
     runs-on: ubuntu-latest

@@ -16,10 +16,20 @@ import httpx
 
 from .golden import Evidence, GoldenQuestion, hop_count, hops_slice
 
-DATA_BASE_URL = "https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/main"
-"""Where the published MultiHop-RAG Benchmark Corpus lives."""
+DATA_REVISION = "71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82"
+"""The Hugging Face dataset commit the Benchmark Corpus files are pinned to."""
+
+DATA_BASE_URL = f"https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/{DATA_REVISION}"
+"""Where the pinned MultiHop-RAG Benchmark Corpus lives."""
 
 _DATA_FILES = ("corpus.json", "MultiHopRAG.json")
+
+DATA_SHA256 = {
+    "corpus.json": "20b61b5ab84de84a927420c5d265b7ec8d859ae49980699958a787ade9e4d28f",
+    "MultiHopRAG.json": "03cfb4926461f868684903aadc8024447bdda5bb3f6804741424cce338515bff",
+}
+"""The SHA-256 of each Benchmark Corpus file at ``DATA_REVISION``."""
+
 _QUESTION_TYPES = frozenset({"inference_query", "comparison_query", "temporal_query", "null_query"})
 
 
@@ -63,8 +73,14 @@ class MultiHopQuestion:
     evidence: tuple[EvidenceFact, ...]
 
 
-def fetch(dest_dir: str | Path, *, client: httpx.Client | None = None) -> list[Path]:
-    """Download both data files into dest_dir, skipping files already there."""
+def fetch(
+    dest_dir: str | Path, *, client: httpx.Client | None = None, revision: str = DATA_REVISION
+) -> list[Path]:
+    """Download both data files at revision into dest_dir, verifying each SHA-256.
+
+    A file already present is verified too, so a stale cache cannot silently
+    change the sampled questions; the error says to delete it and fetch again.
+    """
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     owns_client = client is None
@@ -73,15 +89,44 @@ def fetch(dest_dir: str | Path, *, client: httpx.Client | None = None) -> list[P
     try:
         for name in _DATA_FILES:
             path = dest / name
-            if not path.exists():
-                response = http.get(f"{DATA_BASE_URL}/{name}")
+            expected = DATA_SHA256[name]
+            if path.exists():
+                digest = _sha256_file(path)
+                if digest != expected:
+                    raise MultiHopDataError(
+                        f"{path}: sha256 {digest} does not match the pinned {expected} "
+                        f"for revision {revision}; delete it and run fetch again"
+                    )
+            else:
+                response = http.get(_data_url(revision, name))
                 response.raise_for_status()
-                path.write_bytes(response.content)
+                content = response.content
+                digest = hashlib.sha256(content).hexdigest()
+                if digest != expected:
+                    raise MultiHopDataError(
+                        f"{name}: downloaded sha256 {digest} does not match the pinned "
+                        f"{expected} for revision {revision}; check the revision"
+                    )
+                path.write_bytes(content)
             paths.append(path)
     finally:
         if owns_client:
             http.close()
     return paths
+
+
+def _data_url(revision: str, name: str) -> str:
+    """The download URL of one Benchmark Corpus file at a revision."""
+    return f"https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/{revision}/{name}"
+
+
+def _sha256_file(path: Path) -> str:
+    """The SHA-256 of a file, read in blocks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def load_corpus(path: str | Path) -> list[BenchmarkDocument]:
