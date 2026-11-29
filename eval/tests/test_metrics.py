@@ -8,6 +8,7 @@ from trelis_eval.metrics import (
     mean,
     ndcg_at_k,
     nearest_rank_percentile,
+    recall_all,
     recall_at_k,
     reciprocal_rank,
 )
@@ -37,6 +38,13 @@ def test_recall_ignores_relevant_documents_beyond_k():
 def test_recall_counts_a_document_once_however_many_chunks_it_has():
     # Two Chunks of Document a are worth one of the two relevant Documents.
     assert recall_at_k(("a", "a"), {"a", "b"}, 2) == 1 / 2
+
+
+def test_recall_over_all_sources_counts_every_ranked_entry_once():
+    # An Agent Answer's sources are not ranked, so every entry counts, but a
+    # Document counts once however many of its Chunks appear.
+    assert recall_all(("a", "x", "b", "a", None), RELEVANT) == 2 / 3
+    assert recall_all((), RELEVANT) == 0.0
 
 
 def test_reciprocal_rank_is_the_inverse_of_the_first_relevant_rank():

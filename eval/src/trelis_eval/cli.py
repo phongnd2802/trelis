@@ -19,6 +19,7 @@ from .ablation_run import (
     AblationAborted,
     AblationRun,
     AblationRunFile,
+    AnswerMode,
     GoldenSetRef,
     Manifest,
     ManifestRef,
@@ -390,7 +391,8 @@ def _add_run_options(parser: argparse.ArgumentParser, *, request_help: str) -> N
         action="append",
         dest="configs",
         metavar="TECHNIQUES",
-        help="Retrieval Techniques joined with '+' (repeatable; default: dense)",
+        help="Retrieval Techniques joined with '+' (repeatable; default: dense); prefix "
+        "'agent:' for an Agent Answer (answer run only)",
     )
     parser.add_argument(
         "--model-mode",
@@ -511,7 +513,7 @@ JudgeContextFactory = Callable[[], AbstractContextManager[Judge | None]]
 def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
     """Run every Retrieval Config in turn and write one results file each."""
     model_mode = _model_mode(args)
-    configs = _run_configs(args)
+    configs = _run_configs(args, allow_agent=False)
 
     def make_run(_judge: Judge | None) -> PerConfigRun:
         def run_one(
@@ -546,7 +548,7 @@ def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | No
 def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
     """Ask every question, grade the answers and write one results file each."""
     model_mode = _model_mode(args)
-    configs = _run_configs(args)
+    configs = _run_configs(args, allow_agent=True)
     selected = _grader_names(args.graders)
     judge_base_url, judge_model, judge_key = _judge_settings(args, selected)
 
@@ -707,9 +709,15 @@ def _model_mode(args: argparse.Namespace) -> ModelMode:
     return ModelMode(value)
 
 
-def _run_configs(args: argparse.Namespace) -> list[RetrievalConfig]:
+def _run_configs(args: argparse.Namespace, *, allow_agent: bool) -> list[RetrievalConfig]:
     """Parse --config into canonical configs whose names are unique."""
     configs = [parse_retrieval_config(value) for value in (args.configs or ["dense"])]
+    agent = next((config for config in configs if config.mode is AnswerMode.AGENT), None)
+    if agent is not None and not allow_agent:
+        raise CliError(
+            f"--config {agent.name!r}: an Agent Answer is only available for `answer run`; "
+            "POST /retrieve has no agent"
+        )
     names = [config.name for config in configs]
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
@@ -723,7 +731,7 @@ def _results_paths(
     args: argparse.Namespace, configs: Sequence[RetrievalConfig], run_id: str
 ) -> list[Path]:
     """Return one fresh results path per config, refusing to overwrite one."""
-    paths = [args.out_dir / run_id / f"{config.name}.jsonl" for config in configs]
+    paths = [args.out_dir / run_id / f"{config.file_stem}.jsonl" for config in configs]
     existing = [str(path) for path in paths if path.exists()]
     if existing:
         raise CliError(
@@ -862,11 +870,17 @@ def _print_run_summary(run: AblationRun, path: Path) -> None:
     def latency(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.1f}ms"
 
+    if run.mode is AnswerMode.AGENT:
+        metrics = f"recall@all={metric(summary.recall_all)}"
+    else:
+        metrics = (
+            f"recall@5={metric(summary.recall_at_5)} "
+            f"recall@10={metric(summary.recall_at_10)} mrr={metric(summary.mrr)} "
+            f"ndcg@10={metric(summary.ndcg_at_10)}"
+        )
     line = (
         f"{run.config.name}: scored={summary.scored} skipped={summary.skipped} "
-        f"error={summary.error} recall@5={metric(summary.recall_at_5)} "
-        f"recall@10={metric(summary.recall_at_10)} mrr={metric(summary.mrr)} "
-        f"ndcg@10={metric(summary.ndcg_at_10)} p50={latency(summary.latency_p50)} "
+        f"error={summary.error} {metrics} p50={latency(summary.latency_p50)} "
         f"p95={latency(summary.latency_p95)}"
     )
     first_error = next(

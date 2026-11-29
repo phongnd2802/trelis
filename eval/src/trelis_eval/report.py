@@ -5,8 +5,10 @@ label files alone. Every Retrieval Config gets a row with the four metric
 means, one column per Grader in the report, the two latency percentiles (shown
 only when the run measured the provider), Tokens and Cost per Correct Answer
 from a configured price table, each with a seeded percentile-bootstrap
-confidence interval, plus the counts and the run's concurrency. Each Slice
-then gets a table of the same metric and Grader estimates, each answer run gets
+confidence interval, plus the counts and the run's concurrency. An Agent
+Answer row instead gets Recall over all its sources and, when any agent row is
+present, the matrix adds Steps, Tool calls and Max steps from the stored trace.
+Each Slice then gets a table of the same metric and Grader estimates, each answer run gets
 a Failure Attribution table that labels its scored questions by the stage that
 failed, and each label file gets a Judge calibration table. The same files,
 seed and price table render byte-identical Markdown and HTML: no wall-clock
@@ -24,13 +26,16 @@ from html import escape
 from typing import Any, cast
 
 from .ablation_run import (
+    AGENT_METRIC_NAMES,
     METRIC_NAMES,
     MRR,
     NDCG_10,
     RECALL_5,
     RECALL_10,
+    RECALL_ALL,
     AblationRun,
     AblationRunFile,
+    AnswerMode,
     GoldenSetRef,
     GradeOutcomes,
     ModelMode,
@@ -41,6 +46,7 @@ from .ablation_run import (
 )
 from .attribution import FailureLabel, attribute_failure
 from .calibration import CalibrationStats, LabelFile, calibration_statistics
+from .client import FINISH_REASON_MAX_STEPS, TRACE_STEP_AGENT_STEP, TRACE_STEP_TOOL_CALL
 from .golden import hop_count
 from .graders import CORRECTNESS, GradeStatus, default_grader_names, grader_label
 from .metrics import (
@@ -58,6 +64,12 @@ TOKENS = "tokens"
 """The estimate key of the mean total tokens per scored answer question."""
 COST_PER_CORRECT = "cost_per_correct"
 """The estimate key of mean cost divided by mean correctness score."""
+STEPS = "steps"
+"""The estimate key of the mean number of agent_step trace steps."""
+TOOL_CALLS = "tool_calls"
+"""The estimate key of the mean number of tool_call trace steps."""
+MAX_STEPS_SHARE = "max_steps_share"
+"""The estimate key of the share of answers that hit the agent step limit."""
 
 _MEASURED_MODEL_MODES = frozenset({ModelMode.LIVE, ModelMode.PASSTHROUGH})
 
@@ -67,6 +79,7 @@ METRIC_LABELS = {
     MRR: "MRR",
     NDCG_10: "nDCG@10",
 }
+RECALL_ALL_LABEL = "Recall (all sources)"
 
 
 @dataclass(frozen=True)
@@ -103,6 +116,7 @@ class MatrixRow:
     harness_version: str
     concurrency: int
     kind: RunKind
+    mode: AnswerMode
     model_mode: ModelMode
     scored: int
     skipped: int
@@ -120,6 +134,7 @@ class SliceRow:
     config: str
     questions: int
     scored: int
+    mode: AnswerMode
     graders: frozenset[str]
     grader_outcomes: dict[str, GradeOutcomes]
     estimates: dict[str, MetricEstimate | None]
@@ -214,14 +229,21 @@ def build_matrix(
         run = run_file.run
         config = run.config.name
         run_graders = _graders_in_run(run)
+        metric_names = AGENT_METRIC_NAMES if run.mode is AnswerMode.AGENT else METRIC_NAMES
         metric_values, latencies, grader_outcomes = _observations(
-            run.questions, grader_names, run_graders
+            run.questions, grader_names, run_graders, metric_names
         )
         series: list[_Series] = [
             *_mean_series(metric_values, grader_outcomes),
             (LATENCY_P50, latencies, _resample_percentile(50)),
             (LATENCY_P95, latencies, _resample_percentile(95)),
         ]
+        if run.mode is AnswerMode.AGENT:
+            series += [
+                (STEPS, _step_count_values(run, TRACE_STEP_AGENT_STEP), _resample_mean),
+                (TOOL_CALLS, _step_count_values(run, TRACE_STEP_TOOL_CALL), _resample_mean),
+                (MAX_STEPS_SHARE, _max_steps_values(run), _resample_mean),
+            ]
         cost = _cost_observations(run, prices)
         if run.kind is RunKind.ANSWER:
             series.append((TOKENS, _token_values(run), _resample_mean))
@@ -241,6 +263,7 @@ def build_matrix(
                 harness_version=run_file.harness_version,
                 concurrency=run.concurrency,
                 kind=run.kind,
+                mode=run.mode,
                 model_mode=run.model_mode,
                 scored=run.summary.scored,
                 skipped=run.summary.skipped,
@@ -256,13 +279,14 @@ def build_matrix(
             questions = [result for result in run.questions if name in result.slices]
             scored = sum(1 for result in questions if result.status is QuestionStatus.SCORED)
             slice_metric_values, _, slice_outcomes = _observations(
-                questions, grader_names, run_graders
+                questions, grader_names, run_graders, metric_names
             )
             slice_rows[name].append(
                 SliceRow(
                     config=config,
                     questions=len(questions),
                     scored=scored,
+                    mode=run.mode,
                     graders=run_graders,
                     grader_outcomes=slice_outcomes,
                     estimates=_row_estimates(
@@ -316,9 +340,10 @@ def _observations(
     results: Sequence[QuestionResult],
     grader_names: Sequence[str],
     run_graders: frozenset[str],
+    metric_names: Sequence[str],
 ) -> tuple[dict[str, list[float]], list[float], dict[str, GradeOutcomes]]:
     """Collect one table row's metric values, latencies and Grader outcomes."""
-    metric_values: dict[str, list[float]] = {name: [] for name in METRIC_NAMES}
+    metric_values: dict[str, list[float]] = {name: [] for name in metric_names}
     latencies: list[float] = []
     for result in results:
         if result.status is not QuestionStatus.SCORED:
@@ -326,7 +351,7 @@ def _observations(
         latencies.append(result.latency_ms)
         if result.metrics is not None:
             values = result.metrics.to_json()
-            for name in METRIC_NAMES:
+            for name in metric_names:
                 metric_values[name].append(values[name])
     grader_outcomes = {
         name: grade_outcomes(results, name) for name in grader_names if name in run_graders
@@ -343,13 +368,32 @@ def _token_values(run: AblationRun) -> list[float]:
     ]
 
 
+def _step_count_values(run: AblationRun, step_name: str) -> list[float]:
+    """Return each scored Agent Answer's number of trace steps with that name."""
+    return [
+        float(sum(1 for step in result.trace if step.step == step_name))
+        for result in run.questions
+        if result.status is QuestionStatus.SCORED
+    ]
+
+
+def _max_steps_values(run: AblationRun) -> list[float]:
+    """Return 1 for each scored answer the step limit forced, else 0."""
+    return [
+        1.0 if result.finish_reason == FINISH_REASON_MAX_STEPS else 0.0
+        for result in run.questions
+        if result.status is QuestionStatus.SCORED
+    ]
+
+
 def _cost_observations(run: AblationRun, prices: PriceTable | None) -> CostObservations:
     """Return the cost pairs and the reasons a row's cost can be unavailable.
 
     A question enters the pairs only when its correctness Grade is ``ok`` and
-    its usage is priced. Its cost is the generate call's usage priced by the
-    generate step's model; a model the table does not price, or a trace with no
-    generate step, leaves the row's cost unavailable rather than guessing.
+    its usage is priced. Its cost is the answer's summed chat usage priced by
+    the model that generated it; a model the table does not price, or a trace
+    with no generate or agent_step step, leaves the row's cost unavailable
+    rather than guessing.
     """
     if run.kind is not RunKind.ANSWER or prices is None:
         return CostObservations()
@@ -389,7 +433,7 @@ def _mean_series(
 ) -> list[_Series]:
     """Return one table row's metric and Grader series, before any latency series."""
     return [
-        *((name, metric_values[name], _resample_mean) for name in METRIC_NAMES),
+        *((name, values, _resample_mean) for name, values in metric_values.items()),
         *((name, outcome.scores, _resample_mean) for name, outcome in grader_outcomes.items()),
     ]
 
@@ -418,6 +462,8 @@ def _row_estimates(
         )
         for name, observations, statistic in series
     }
+    for name in (*METRIC_NAMES, RECALL_ALL):
+        estimates.setdefault(name, None)
     for name in grader_names:
         estimates.setdefault(name, None)
     return estimates
@@ -796,11 +842,24 @@ def _format_cost_number(value: float) -> str:
     return f"{value:#.4g}".removesuffix(".")
 
 
-def _cell(
-    name: str, formatter: Callable[[MetricEstimate | None], str]
-) -> Callable[[MatrixRow], str]:
-    """Return the formatter for one estimate cell of a matrix row."""
-    return lambda row: formatter(row.estimates.get(name))
+def _has_agent_rows(rows: Sequence[MatrixRow]) -> bool:
+    """Say whether the report has an Agent Answer row."""
+    return any(row.mode is AnswerMode.AGENT for row in rows)
+
+
+def _mode_cell(
+    name: str,
+    applies_to: AnswerMode,
+    formatter: Callable[[MetricEstimate | None], str],
+) -> Callable[[MatrixRow | SliceRow], str]:
+    """Return a metric cell, dashed when the row's answer mode does not apply."""
+
+    def format_cell(row: MatrixRow | SliceRow) -> str:
+        if row.mode is not applies_to:
+            return "—"
+        return formatter(row.estimates.get(name))
+
+    return format_cell
 
 
 def _latency_cell(name: str) -> Callable[[MatrixRow], str]:
@@ -867,27 +926,70 @@ _LATENCY_NOTE = (
     "model modes is unknown, so those cells show replayed or unknown."
 )
 
-_NO_PRICE_TABLE_NOTE = (
+_NO_PRICE_TABLE_PREFIX = (
     "No price table was given, so Cost per Correct Answer is —; pass --prices with a "
-    "price for each model the generate step names."
+    "price for each model "
+)
+_NO_PRICE_TABLE_NOTE = f"{_NO_PRICE_TABLE_PREFIX}the generate step names."
+_AGENT_NO_PRICE_TABLE_NOTE = f"{_NO_PRICE_TABLE_PREFIX}an Agent Answer names in its agent_step."
+_BOTH_NO_PRICE_TABLE_NOTE = f"{_NO_PRICE_TABLE_PREFIX}a generate or agent_step step names."
+
+_COST_SCOPE_INTRO = "Cost covers every chat call the answer made, as Trelis's debug usage reports:"
+_COST_PIPELINE_SCOPE = (
+    " a Pipeline Answer's generate call and the query rewrite, decomposition and HyDE "
+    "calls its retrieval makes"
+)
+_COST_AGENT_SCOPE = (
+    " an Agent Answer's agent_step calls and the retrieval calls its chunk_search tool makes"
+)
+_COST_SCOPE_EXCLUSIONS = " Embedding, rerank and the judge are not included."
+
+_COST_SCOPE_NOTE = f"{_COST_SCOPE_INTRO}{_COST_PIPELINE_SCOPE}.{_COST_SCOPE_EXCLUSIONS}"
+_AGENT_COST_SCOPE_NOTE = f"{_COST_SCOPE_INTRO}{_COST_AGENT_SCOPE}.{_COST_SCOPE_EXCLUSIONS}"
+_BOTH_COST_SCOPE_NOTE = (
+    f"{_COST_SCOPE_INTRO}{_COST_PIPELINE_SCOPE};{_COST_AGENT_SCOPE}.{_COST_SCOPE_EXCLUSIONS}"
 )
 
-_COST_SCOPE_NOTE = (
-    "Cost covers only the generate call: Trelis's debug object reports only the chat "
-    "call's usage, so embedding, rerank and the judge are not included."
+_AGENT_NOTE = (
+    "An Agent Answer's sources are not a ranked list, so its row shows Recall over all "
+    "sources, counting each relevant Document once, and shows — for Recall@5, Recall@10, MRR "
+    f"and nDCG@10. Steps and Tool calls are the mean {TRACE_STEP_AGENT_STEP} and "
+    f"{TRACE_STEP_TOOL_CALL} trace steps per scored answer; Max steps is the share whose "
+    f"finish_reason is {FINISH_REASON_MAX_STEPS}."
 )
 
 
 def _notes(matrix: AblationMatrix) -> list[str]:
     """Return the notes both renderers put under the main matrix."""
     notes = []
+    if _has_agent_rows(matrix.rows):
+        notes.append(_AGENT_NOTE)
     if _latency_gated(matrix.rows):
         notes.append(_LATENCY_NOTE)
     if matrix.currency is None:
-        if any(_needs_a_price_table(row) for row in matrix.rows):
-            notes.append(_NO_PRICE_TABLE_NOTE)
-    elif any(row.kind is RunKind.ANSWER for row in matrix.rows):
-        notes.append(_COST_SCOPE_NOTE)
+        needs_a_price = [row for row in matrix.rows if _needs_a_price_table(row)]
+        if needs_a_price:
+            pipeline = any(row.mode is AnswerMode.PIPELINE for row in needs_a_price)
+            agent = any(row.mode is AnswerMode.AGENT for row in needs_a_price)
+            if pipeline and agent:
+                notes.append(_BOTH_NO_PRICE_TABLE_NOTE)
+            elif agent:
+                notes.append(_AGENT_NO_PRICE_TABLE_NOTE)
+            else:
+                notes.append(_NO_PRICE_TABLE_NOTE)
+    else:
+        pipeline_answer = any(
+            row.kind is RunKind.ANSWER and row.mode is AnswerMode.PIPELINE for row in matrix.rows
+        )
+        agent_answer = any(
+            row.kind is RunKind.ANSWER and row.mode is AnswerMode.AGENT for row in matrix.rows
+        )
+        if pipeline_answer and agent_answer:
+            notes.append(_BOTH_COST_SCOPE_NOTE)
+        elif pipeline_answer:
+            notes.append(_COST_SCOPE_NOTE)
+        elif agent_answer:
+            notes.append(_AGENT_COST_SCOPE_NOTE)
     notes += [
         _unpriced_note(row)
         for row in matrix.rows
@@ -920,16 +1022,31 @@ def _unpriced_note(row: MatrixRow) -> str:
     missing = row.cost.questions_without_model
     if missing:
         noun = "answer has" if missing == 1 else "answers have"
-        reasons.append(f"{missing} {noun} no generate step")
+        step = TRACE_STEP_AGENT_STEP if row.mode is AnswerMode.AGENT else "generate"
+        reasons.append(f"{missing} {noun} no {step} step")
     return f"Cost per Correct Answer is — for {row.config}: " + "; ".join(reasons) + "."
 
 
 def _columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[MatrixRow], str]], ...]:
     """Return the matrix columns, with one Grader column per Grader in the report."""
-    return (
+    agent_rows = _has_agent_rows(matrix.rows)
+    columns: list[tuple[str, Callable[[MatrixRow], str]]] = [
         ("Retrieval Config", lambda row: row.config),
-        *((METRIC_LABELS[name], _cell(name, _format_metric)) for name in METRIC_NAMES),
-        *((grader_label(name), _grader_cell(name)) for name in matrix.graders),
+        *(
+            (METRIC_LABELS[name], _mode_cell(name, AnswerMode.PIPELINE, _format_metric))
+            for name in METRIC_NAMES
+        ),
+    ]
+    if agent_rows:
+        columns.append((RECALL_ALL_LABEL, _mode_cell(RECALL_ALL, AnswerMode.AGENT, _format_metric)))
+    columns += [(grader_label(name), _grader_cell(name)) for name in matrix.graders]
+    if agent_rows:
+        columns += [
+            ("Steps", _mode_cell(STEPS, AnswerMode.AGENT, _format_one_decimal)),
+            ("Tool calls", _mode_cell(TOOL_CALLS, AnswerMode.AGENT, _format_one_decimal)),
+            ("Max steps", _mode_cell(MAX_STEPS_SHARE, AnswerMode.AGENT, _format_metric)),
+        ]
+    columns += [
         ("Latency p50 (ms)", _latency_cell(LATENCY_P50)),
         ("Latency p95 (ms)", _latency_cell(LATENCY_P95)),
         ("Tokens", _tokens_cell),
@@ -938,7 +1055,8 @@ def _columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[MatrixRow], s
         ("Skipped", lambda row: str(row.skipped)),
         ("Error", lambda row: str(row.error)),
         ("Concurrency", lambda row: str(row.concurrency)),
-    )
+    ]
+    return tuple(columns)
 
 
 _RUN_COLUMNS = ("Retrieval Config", "Run ID", "Harness version")
@@ -957,12 +1075,26 @@ _NO_ANSWER_RUN = "No answer Ablation Run in this report, so there is nothing to 
 
 def _slice_columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[SliceRow], str]], ...]:
     """Return a Slice table's columns: metrics, Graders and the scored count."""
-    return (
+    columns: list[tuple[str, Callable[[SliceRow], str]]] = [
         ("Retrieval Config", lambda row: row.config),
-        *((METRIC_LABELS[name], _slice_cell(name, _format_metric)) for name in METRIC_NAMES),
-        *((grader_label(name), _slice_grader_cell(name)) for name in matrix.graders),
-        ("Scored", _dash_without_questions(lambda row: str(row.scored))),
-    )
+        *(
+            (
+                METRIC_LABELS[name],
+                _dash_without_questions(_mode_cell(name, AnswerMode.PIPELINE, _format_metric)),
+            )
+            for name in METRIC_NAMES
+        ),
+    ]
+    if _has_agent_rows(matrix.rows):
+        columns.append(
+            (
+                RECALL_ALL_LABEL,
+                _dash_without_questions(_mode_cell(RECALL_ALL, AnswerMode.AGENT, _format_metric)),
+            )
+        )
+    columns += [(grader_label(name), _slice_grader_cell(name)) for name in matrix.graders]
+    columns.append(("Scored", _dash_without_questions(lambda row: str(row.scored))))
+    return tuple(columns)
 
 
 def _dash_without_questions(
@@ -976,13 +1108,6 @@ def _dash_without_questions(
         return format_cell(row)
 
     return format_with_dash
-
-
-def _slice_cell(
-    name: str, formatter: Callable[[MetricEstimate | None], str]
-) -> Callable[[SliceRow], str]:
-    """Return a Slice metric cell, dashed when the config has no question there."""
-    return _dash_without_questions(lambda row: formatter(row.estimates.get(name)))
 
 
 def _slice_grader_cell(name: str) -> Callable[[SliceRow], str]:

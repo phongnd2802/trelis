@@ -18,8 +18,10 @@ from trelis_eval.ablation_run import (
     NDCG_10,
     RECALL_5,
     RECALL_10,
+    RECALL_ALL,
     AblationRun,
     AblationRunFile,
+    AnswerMode,
     GoldenSetRef,
     GradeOutcomes,
     GradeSummary,
@@ -53,7 +55,10 @@ from trelis_eval.report import (
     COST_PER_CORRECT,
     LATENCY_P50,
     LATENCY_P95,
+    MAX_STEPS_SHARE,
+    STEPS,
     TOKENS,
+    TOOL_CALLS,
     build_matrix,
     render_html,
     render_markdown,
@@ -253,6 +258,112 @@ def answer_run_file(
             judge_model=judge_model,
             graders=("correctness",),
             model_mode=model_mode,
+        ),
+    )
+
+
+def agent_question(
+    index,
+    *,
+    recall_over_all,
+    correctness,
+    steps,
+    tool_calls,
+    finish_reason="stop",
+    latency_ms=10.0,
+):
+    """Build one scored Agent Answer with its step trace and finish reason."""
+    trace = tuple(
+        TraceStep(
+            step="agent_step",
+            technique=None,
+            duration_ms=5,
+            model=PRICE_CHAT,
+            candidates=None,
+        )
+        for _ in range(steps)
+    ) + tuple(
+        TraceStep(
+            step="tool_call",
+            technique=None,
+            duration_ms=1,
+            model=None,
+            candidates=None,
+            tool="chunk_search",
+        )
+        for _ in range(tool_calls)
+    )
+    return replace(
+        answer_question(index, correctness, latency_ms),
+        metrics=QuestionMetrics(recall_all=recall_over_all),
+        trace=trace,
+        finish_reason=finish_reason,
+        usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+    )
+
+
+def agent_run_file(config="agent:dense", questions=None, *, run_id="agent-1"):
+    """Build one answer results file whose questions are Agent Answers."""
+    if questions is None:
+        questions = (
+            agent_question(0, recall_over_all=1.0, correctness=1.0, steps=2, tool_calls=1),
+            agent_question(
+                1,
+                recall_over_all=0.0,
+                correctness=0.0,
+                steps=1,
+                tool_calls=0,
+                finish_reason="max_steps",
+                latency_ms=20.0,
+            ),
+        )
+    questions = tuple(questions)
+    scores = [question.grades[CORRECTNESS].score for question in questions]
+    recall_values = [
+        question.metrics.recall_all
+        for question in questions
+        if question.metrics is not None and question.metrics.recall_all is not None
+    ]
+    summary = RunSummary(
+        recall_at_5=None,
+        recall_at_10=None,
+        mrr=None,
+        ndcg_at_10=None,
+        recall_all=mean(recall_values),
+        scored=len(questions),
+        skipped=0,
+        error=0,
+        latency_p50=nearest_rank_percentile([question.latency_ms for question in questions], 50),
+        latency_p95=nearest_rank_percentile([question.latency_ms for question in questions], 95),
+        grades={
+            CORRECTNESS: GradeSummary(
+                mean=mean(scores),
+                ok=len(scores),
+                grader_error=0,
+            )
+        },
+    )
+    return AblationRunFile(
+        run_id=run_id,
+        golden_set=GoldenSetRef(path=GOLDEN_PATH, sha256=SHA256, questions=len(questions)),
+        manifest=ManifestRef(
+            path="eval/data/multihop-rag/strat500-manifest.jsonl",
+            sha256="b" * 64,
+        ),
+        base_url="http://localhost:8080",
+        harness_version="0.1.0",
+        run=AblationRun(
+            config=RetrievalConfig(name=config, techniques=("dense",), mode=AnswerMode.AGENT),
+            top_k=10,
+            started_at="2026-01-01T00:00:00+00:00",
+            finished_at="2026-01-01T00:01:00+00:00",
+            questions=questions,
+            summary=summary,
+            kind=RunKind.ANSWER,
+            mode=AnswerMode.AGENT,
+            judge_model="judge-model",
+            graders=(CORRECTNESS,),
+            model_mode=ModelMode.PASSTHROUGH,
         ),
     )
 
@@ -604,6 +715,177 @@ def test_a_report_mixes_a_retrieval_row_and_an_answer_row():
     assert "0.500 [" in answer_row
 
 
+def priced_pipeline_answer_run():
+    """Build one answer run whose two generate steps are priced."""
+    return file_from_questions(
+        "dense",
+        [cost_question(0, 1.0, 10, 2), cost_question(1, 0.0, 10, 2)],
+        kind=RunKind.ANSWER,
+    )
+
+
+def test_an_agent_row_shows_recall_latency_cost_and_step_counts():
+    pipeline = priced_pipeline_answer_run()
+    agent = agent_run_file()
+    mixed = [pipeline, agent]
+
+    matrix = build_matrix(mixed, seed=1, resamples=50, prices=PRICES)
+
+    agent_row = matrix.rows[1]
+    assert agent_row.mode is AnswerMode.AGENT
+    assert agent_row.estimates[RECALL_5] is None
+    recall = agent_row.estimates[RECALL_ALL]
+    assert recall is not None
+    assert recall.point == 0.5
+    steps = agent_row.estimates[STEPS]
+    tool_calls = agent_row.estimates[TOOL_CALLS]
+    max_steps = agent_row.estimates[MAX_STEPS_SHARE]
+    for name, values, estimate in (
+        (STEPS, [2.0, 1.0], steps),
+        (TOOL_CALLS, [1.0, 0.0], tool_calls),
+        (MAX_STEPS_SHARE, [0.0, 1.0], max_steps),
+    ):
+        assert estimate is not None
+        expected = bootstrap_ci(
+            values,
+            statistics_mean,
+            rng=random.Random(f"1:agent:dense:{name}"),
+            resamples=50,
+        )
+        assert expected is not None
+        assert (estimate.low, estimate.high) == expected
+    assert steps.point == 1.5
+    assert tool_calls.point == 0.5
+    assert max_steps.point == 0.5
+    assert agent_row.estimates[CORRECTNESS].point == 0.5
+    assert agent_row.estimates[LATENCY_P50].point == 10.0
+    assert agent_row.estimates[LATENCY_P95].point == 20.0
+    assert agent_row.estimates[TOKENS].point == 12.0
+    # Each of the two chat calls priced 10 prompt tokens at 2/million and 2
+    # completion tokens at 10/million; mean cost over mean correctness 0.5.
+    assert agent_row.estimates[COST_PER_CORRECT].point == pytest.approx(0.00008)
+
+    agent_cells = matrix_cells(matrix, config="agent:dense")
+    assert agent_cells["Recall@5"] == "—"
+    assert agent_cells["Recall (all sources)"].startswith("0.500 [")
+    assert agent_cells["Steps"].startswith("1.5 [")
+    assert agent_cells["Tool calls"].startswith("0.5 [")
+    assert agent_cells["Max steps"].startswith("0.500 [")
+    pipeline_cells = matrix_cells(matrix, config="dense")
+    assert pipeline_cells["Recall (all sources)"] == "—"
+    assert pipeline_cells["Steps"] == "—"
+    assert pipeline_cells["Tool calls"] == "—"
+    assert pipeline_cells["Max steps"] == "—"
+    markdown = render_markdown(matrix)
+    assert "not a ranked list" in markdown
+    assert "query rewrite, decomposition and HyDE" in markdown
+    assert "its chunk_search tool makes" in markdown
+    html = render_html(matrix)
+    assert "Recall (all sources)" in html
+    assert "not a ranked list" in html
+
+
+def test_an_agent_slice_row_keeps_its_recall_and_grader_estimates():
+    matrix = build_matrix(
+        [priced_pipeline_answer_run(), agent_run_file()],
+        seed=1,
+        resamples=20,
+    )
+
+    slice_table = next(table for table in matrix.slice_tables if table.name == "inference_query")
+    agent_row = next(row for row in slice_table.rows if row.config == "agent:dense")
+    assert agent_row.mode is AnswerMode.AGENT
+    assert agent_row.estimates[RECALL_ALL].point == 0.5
+    assert agent_row.estimates[RECALL_5] is None
+    assert agent_row.estimates[CORRECTNESS].point == 0.5
+
+
+def test_an_agent_null_query_counts_for_steps_but_not_recall():
+    normal = agent_question(0, recall_over_all=1.0, correctness=1.0, steps=1, tool_calls=0)
+    null_query = replace(
+        agent_question(
+            1,
+            recall_over_all=0.0,
+            correctness=0.0,
+            steps=2,
+            tool_calls=1,
+            finish_reason="max_steps",
+        ),
+        slices=("null_query",),
+        evidence=(),
+        metrics=None,
+    )
+
+    matrix = build_matrix(
+        [agent_run_file(questions=(normal, null_query))],
+        seed=1,
+        resamples=20,
+    )
+
+    [row] = matrix.rows
+    assert row.estimates[RECALL_ALL].point == 1.0
+    assert row.estimates[STEPS].point == 1.5
+    assert row.estimates[TOOL_CALLS].point == 0.5
+    assert row.estimates[MAX_STEPS_SHARE].point == 0.5
+    null_slice = next(table for table in matrix.slice_tables if table.name == "null_query")
+    assert null_slice.rows[0].estimates[RECALL_ALL] is None
+    [attribution] = matrix.attribution_tables
+    counts = attribution.rows[0].counts
+    assert counts[FailureLabel.GENERATION_ERROR] == 1
+    assert counts[FailureLabel.UNATTRIBUTED] == 1
+
+
+def test_agent_failure_attribution_uses_the_sources_the_agent_saw():
+    missing = agent_question(0, recall_over_all=0.0, correctness=0.0, steps=1, tool_calls=1)
+    seen = replace(
+        agent_question(1, recall_over_all=1.0, correctness=0.0, steps=1, tool_calls=1),
+        retrieved=(
+            RetrievedRecord(
+                chunk_id="chunk-seen",
+                document_id="document-seen",
+                source_id=EVIDENCE,
+                score=0.0,
+                scores={},
+            ),
+        ),
+    )
+
+    matrix = build_matrix(
+        [agent_run_file(questions=(missing, seen))],
+        seed=1,
+        resamples=20,
+    )
+
+    [attribution] = matrix.attribution_tables
+    counts = attribution.rows[0].counts
+    assert counts[FailureLabel.RETRIEVAL_MISS] == 1
+    assert counts[FailureLabel.GENERATION_ERROR] == 1
+
+
+def test_a_report_without_an_agent_row_has_no_agent_columns_or_note():
+    matrix = build_matrix([answer_run_file("dense", [1.0])], seed=1, resamples=20)
+
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    assert "Recall (all sources)" not in header
+    assert "Steps" not in header
+    assert "Tool calls" not in header
+    assert "Max steps" not in header
+    assert "not a ranked list" not in markdown
+
+
+def test_the_mixed_agent_matrix_render_is_golden():
+    matrix = build_matrix(
+        [priced_pipeline_answer_run(), agent_run_file()],
+        seed=1,
+        resamples=50,
+        prices=PRICES,
+    )
+
+    assert_golden("agent-matrix-report.md", render_markdown(matrix))
+    assert_golden("agent-matrix-report.html", render_html(matrix))
+
+
 def test_one_column_per_grader_in_registry_order_then_sorted_unknown_names():
     full = multi_grader_answer_run_file(
         "dense",
@@ -847,14 +1129,21 @@ def test_the_note_names_unpriced_models_and_answers_without_a_generate_step():
     assert "1 answer has no generate step" in markdown
 
 
+def test_an_agent_report_without_a_price_table_names_its_agent_step():
+    markdown = render_markdown(build_matrix([agent_run_file()], seed=1, resamples=10))
+
+    assert "an Agent Answer names in its agent_step" in markdown
+
+
 def test_the_cost_column_names_the_currency_and_says_what_it_covers():
     run = file_from_questions("dense", [cost_question(0, 1.0, 10, 2)], kind=RunKind.ANSWER)
 
     markdown = render_markdown(build_matrix([run], seed=1, resamples=50, prices=PRICES))
 
     assert "Cost per Correct Answer (USD)" in markdown
-    assert "Cost covers only the generate call" in markdown
-    assert "embedding" in markdown
+    assert "Cost covers every chat call the answer made" in markdown
+    assert "query rewrite, decomposition and HyDE" in markdown
+    assert "Embedding, rerank and the judge are not included" in markdown
 
 
 @pytest.mark.parametrize("mode", [ModelMode.LIVE, ModelMode.PASSTHROUGH])

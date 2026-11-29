@@ -3,8 +3,9 @@
 The ranked list holds one ``source_id`` per retrieved Chunk, in rank order;
 ``None`` is a Chunk whose Document is absent from the ingest manifest. The
 relevant collection holds the distinct ``source_id`` values a Golden question
-cites as evidence. ``bootstrap_ci`` gives every report estimate its confidence
-interval. The formulas are documented in ``eval/docs/metrics.md``.
+cites as evidence. ``recall_all`` scores a list that is not ranked, such as an
+Agent Answer's sources. ``bootstrap_ci`` gives every report estimate its
+confidence interval. The formulas are documented in ``eval/docs/metrics.md``.
 """
 
 from __future__ import annotations
@@ -25,6 +26,19 @@ def recall_at_k(ranked: Sequence[str | None], relevant: Collection[str], k: int)
     _check_k(k)
     found = {
         source_id for source_id in ranked[:k] if source_id is not None and source_id in relevant_set
+    }
+    return len(found) / len(relevant_set)
+
+
+def recall_all(ranked: Sequence[str | None], relevant: Collection[str]) -> float:
+    """Return the share of relevant Documents found anywhere in ``ranked``.
+
+    Each relevant Document counts once however many of its Chunks appear, so a
+    list that is not ranked (an Agent Answer's sources) is still scored.
+    """
+    relevant_set = _relevant_set(relevant)
+    found = {
+        source_id for source_id in ranked if source_id is not None and source_id in relevant_set
     }
     return len(found) / len(relevant_set)
 

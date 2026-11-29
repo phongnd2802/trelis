@@ -548,6 +548,19 @@ def test_a_trace_step_keeps_the_hypothetical_answer():
     assert step.expanded is None
 
 
+def test_a_trace_step_keeps_the_tool_name():
+    step = TraceStep.from_json({"step": "tool_call", "duration_ms": 5, "tool": "chunk_search"})
+
+    assert step == TraceStep(
+        step="tool_call",
+        technique=None,
+        duration_ms=5,
+        model=None,
+        candidates=None,
+        tool="chunk_search",
+    )
+
+
 def test_a_trace_step_keeps_the_compaction_summary():
     step = TraceStep.from_json(
         {
@@ -590,6 +603,7 @@ def test_a_trace_step_ignores_an_unknown_field():
         {"rewritten_query": 7},
         {"hypothetical": 7},
         {"summary": 7},
+        {"tool": 7},
         {"compacted_turns": "three"},
         {"queries": "nope"},
         {"queries": [{"query": "q", "chunk_ids": "nope"}]},
@@ -689,6 +703,21 @@ def test_answer_posts_the_query_with_debug_and_parses_the_answer():
             usage=Usage(prompt_tokens=120, completion_tokens=20, total_tokens=140),
         ),
     )
+
+
+def test_answer_sends_the_mode_only_when_it_is_asked_for():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"success": True, "data": answer_data()})
+
+    client = make_client(handler)
+    client.answer("Which?", 10, ["dense"], mode="agent")
+    client.answer("Which?", 10, ["dense"])
+
+    assert seen[0]["mode"] == "agent"
+    assert "mode" not in seen[1]
 
 
 def test_answer_without_debug_keeps_the_debug_object_absent():

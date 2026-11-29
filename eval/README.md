@@ -244,7 +244,12 @@ and counted apart from `not_applicable`, never a zero.
 
 The other options are `retrieval run`'s: `--config` (repeatable), `--top-k`,
 `--concurrency`, `--max-consecutive-errors`, `--request-timeout`, `--out-dir`,
-`--run-id` and `--base-url`. A null query is still asked and graded; it just
+`--run-id` and `--base-url`. Prefix a config with `agent:` to run an Agent
+Answer beside a Pipeline Answer, for example `--config bm25+dense --config
+agent:bm25+dense`; the agent config writes `agent-bm25+dense.jsonl` and scores
+Recall over every source its tools returned instead of the ranked metrics.
+[docs/metrics.md](docs/metrics.md#recall-over-every-source-recallall) defines
+that metric and the agent row. A null query is still asked and graded; it just
 has no retrieval metric. The results file records the judge model and the
 Grader names, and the summary line adds each Grader's mean and counts.
 
@@ -331,7 +336,8 @@ and [Failure Attribution](docs/metrics.md#failure-attribution).
 model this repo's eval stack uses (`deepseek-v4-flash-0731`, with its source
 and date). An answer whose model is not in the table makes Cost per Correct
 Answer `—` for that row. Add one table per model, keyed by the `model` of the
-answer's `generate` trace step exactly as Trelis reports it:
+answer's `generate` (Pipeline Answer) or `agent_step` (Agent Answer) trace
+step exactly as Trelis reports it:
 
 ```toml
 currency = "USD"
@@ -342,9 +348,11 @@ output_per_million = 1.10
 ```
 
 Those numbers are only the shape, not a quote; use what your provider charges.
-Prices are per million tokens and must not be negative. Cost covers only the
-generate call, because Trelis's debug object reports only the chat call's
-usage: embedding, rerank and the judge are not included.
+Prices are per million tokens and must not be negative. Cost covers every chat
+call the answer made, as Trelis's debug usage reports: a Pipeline Answer's
+generate call and the query rewrite, decomposition and HyDE calls its retrieval
+makes; an Agent Answer's `agent_step` calls and the retrieval calls its
+`chunk_search` tool makes. Embedding, rerank and the judge are not included.
 
 ## Record and replay model calls
 

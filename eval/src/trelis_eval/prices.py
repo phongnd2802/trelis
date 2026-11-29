@@ -2,8 +2,9 @@
 
 Prices are configuration, not code: ``eval/prices.toml`` holds the provider's
 per-million-token prices for the models Trelis reports in a question's
-``generate`` trace step, each with its source and the date it was read.
-``eval/docs/metrics.md`` defines Cost per Correct Answer.
+``generate`` (Pipeline Answer) or ``agent_step`` (Agent Answer) trace step,
+each with its source and the date it was read. ``eval/docs/metrics.md``
+defines Cost per Correct Answer.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .client import TraceStep, Usage
+from .client import TRACE_STEP_AGENT_STEP, TraceStep, Usage
 
 _PRICE_FIELDS = ("input_per_million", "output_per_million")
 _TOP_LEVEL_FIELDS = {"currency", "models"}
@@ -31,7 +32,7 @@ class ModelPrice:
 
 @dataclass(frozen=True)
 class PriceTable:
-    """A currency and the price of each model named by a generate step."""
+    """A currency and the price of each model that can generate an answer."""
 
     currency: str
     models: Mapping[str, ModelPrice]
@@ -116,16 +117,27 @@ def _parse_model_price(name: str, entry: Any, add: Callable[[str], None]) -> Mod
 
 
 def generate_model(trace: Sequence[TraceStep]) -> str | None:
-    """Return the model of a question's generate trace step, if it has one."""
-    return next((step.model for step in trace if step.step == "generate"), None)
+    """Return the model that generated the answer.
+
+    A Pipeline Answer names it on its ``generate`` step; an Agent Answer names
+    it on each ``agent_step``, and every such call shares the chat role. The
+    retrieval chat calls priced alongside it use the same chat role.
+    """
+    pipeline = next((step.model for step in trace if step.step == "generate"), None)
+    if pipeline is not None:
+        return pipeline
+    return next(
+        (step.model for step in trace if step.step == TRACE_STEP_AGENT_STEP and step.model), None
+    )
 
 
 def question_cost(usage: Usage, trace: Sequence[TraceStep], prices: PriceTable) -> float | None:
-    """Price one answer's generate call, or ``None`` when its model has no price.
+    """Price one answer's chat usage, or ``None`` when its model has no price.
 
-    Only the chat call's usage is priced, because Trelis's debug object reports
-    only that call. A question whose usage is all zeros made no chat call, so
-    it costs zero without needing a price.
+    Trelis's debug usage sums every chat call the answer made, including the
+    query rewrite, decomposition and HyDE calls its retrieval made. A question
+    whose usage is all zeros made no chat call, so it costs zero without
+    needing a price.
     """
     if usage.prompt_tokens == 0 and usage.completion_tokens == 0 and usage.total_tokens == 0:
         return 0.0

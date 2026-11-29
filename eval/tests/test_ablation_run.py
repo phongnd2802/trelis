@@ -13,6 +13,7 @@ from trelis_eval.ablation_run import (
     HARNESS_VERSION,
     AblationAborted,
     AblationRunFile,
+    AnswerMode,
     GoldenSetRef,
     GradeOutcomes,
     GradeSummary,
@@ -32,6 +33,7 @@ from trelis_eval.ablation_run import (
     parse_retrieval_config,
     run_ablation,
     run_answer_ablation,
+    step_latencies,
     write_ablation_run,
 )
 from trelis_eval.client import ParentExpansion, QueryEvidence, TraceStep, TrelisClient, Usage
@@ -79,6 +81,12 @@ TRACE = (
         "model": "text-embedding-3-small",
     },
     {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 2},
+)
+
+AGENT_TRACE = (
+    {"step": "agent_step", "duration_ms": 100, "model": "chat-model"},
+    {"step": "tool_call", "duration_ms": 7, "tool": "chunk_search"},
+    {"step": "agent_step", "duration_ms": 50, "model": "chat-model"},
 )
 
 QUERY_TRACE = (
@@ -744,24 +752,33 @@ def test_top_k_must_be_between_10_and_100():
 
 
 @pytest.mark.parametrize(
-    ("value", "name", "techniques"),
+    ("value", "name", "techniques", "mode"),
     [
-        ("dense", "dense", ("dense",)),
-        ("bm25+dense", "bm25+dense", ("bm25", "dense")),
-        ("dense+bm25", "bm25+dense", ("bm25", "dense")),
-        (" dense + bm25 ", "bm25+dense", ("bm25", "dense")),
+        ("dense", "dense", ("dense",), AnswerMode.PIPELINE),
+        ("bm25+dense", "bm25+dense", ("bm25", "dense"), AnswerMode.PIPELINE),
+        ("dense+bm25", "bm25+dense", ("bm25", "dense"), AnswerMode.PIPELINE),
+        (" dense + bm25 ", "bm25+dense", ("bm25", "dense"), AnswerMode.PIPELINE),
+        ("agent:bm25+dense", "agent:bm25+dense", ("bm25", "dense"), AnswerMode.AGENT),
+        ("agent: dense + bm25 ", "agent:bm25+dense", ("bm25", "dense"), AnswerMode.AGENT),
     ],
 )
-def test_parse_retrieval_config_canonicalises_the_technique_order(value, name, techniques):
+def test_parse_retrieval_config_canonicalises_the_technique_order(value, name, techniques, mode):
     config = parse_retrieval_config(value)
 
-    assert config == RetrievalConfig(name=name, techniques=techniques)
+    assert config == RetrievalConfig(name=name, techniques=techniques, mode=mode)
 
 
-@pytest.mark.parametrize("value", ["", " ", "+", "dense+", "+dense", "dense++bm25", "dense+dense"])
+@pytest.mark.parametrize(
+    "value", ["", " ", "+", "dense+", "+dense", "dense++bm25", "dense+dense", "agent:"]
+)
 def test_parse_retrieval_config_rejects_bad_syntax(value):
     with pytest.raises(ValueError, match="retrieval config"):
         parse_retrieval_config(value)
+
+
+def test_parse_retrieval_config_rejects_an_unknown_mode_prefix():
+    with pytest.raises(ValueError, match="mode prefix"):
+        parse_retrieval_config("deep:dense")
 
 
 def build_run_file(tmp_path, golden, server):
@@ -1509,8 +1526,6 @@ def test_a_version_2_header_without_a_model_mode_loads_as_unknown(tmp_path):
 
 
 def test_step_latencies_split_the_trace_by_technique_and_step():
-    from trelis_eval.ablation_run import step_latencies
-
     golden = [question(f"q{i}", ["https://example.com/a"]) for i in range(4)]
     golden.append(question("null", [], slices=("null_query", "hops-0")))
     manifest = Manifest(
@@ -1720,6 +1735,151 @@ def test_a_null_query_is_answered_and_graded_but_has_no_retrieval_metrics():
     }
     assert run.summary.grades["correctness"].mean == 1.0
     assert len(server.requests) == 1
+
+
+def test_an_agent_answer_run_records_recall_over_all_sources_and_the_tool_trace(tmp_path):
+    source_a = "https://example.com/a"
+    source_b = "https://example.com/b"
+    golden = [answer_question("q1", source_ids=(source_a, source_b))]
+    manifest_path = write_manifest_lines(
+        tmp_path / "manifest.jsonl",
+        [
+            {
+                "source_id": source_a,
+                "document_id": "doc-a",
+                "file_name": "a.md",
+                "status": "completed",
+                "duplicate": False,
+                "error": "",
+            },
+            {
+                "source_id": source_b,
+                "document_id": "doc-b",
+                "file_name": "b.md",
+                "status": "completed",
+                "duplicate": False,
+                "error": "",
+            },
+        ],
+    )
+    manifest = load_manifest(manifest_path)
+    golden_path = tmp_path / "golden.jsonl"
+    write_golden_set(golden_path, golden)
+    # The agent saw only the first of the two relevant Documents, so Recall
+    # over all its sources is 1/2.
+    server = AnswerServer(
+        {
+            "Question q1?": {
+                "answer": "Paris [1]",
+                "results": [chunk("doc-a", "chunk-1")],
+                "trace": AGENT_TRACE,
+                "citations": [{"marker": 1, "chunk_id": "chunk-1", "document_id": "doc-a"}],
+            }
+        }
+    )
+
+    with make_client(server) as client:
+        run = run_answer_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="agent:dense", techniques=("dense",), mode=AnswerMode.AGENT),
+            [CorrectnessGrader(ScriptedJudge())],
+            judge_model="judge-model",
+        )
+
+    assert server.requests[0]["mode"] == "agent"
+    assert server.requests[0]["retrieval_config"] == {"techniques": ["dense"]}
+    [result] = run.questions
+    assert result.metrics == QuestionMetrics(recall_all=0.5)
+    assert result.metrics.to_json() == {"recall@all": 0.5}
+    assert result.trace[1].tool == "chunk_search"
+    assert run.mode is AnswerMode.AGENT
+    assert run.summary.recall_all == 0.5
+    assert run.summary.recall_at_5 is None
+    assert step_latencies(run) == {
+        "agent_step": (50, 100),
+        "tool_call/chunk_search": (7, 7),
+    }
+
+    run_file = AblationRunFile(
+        run_id="20260101T000000Z",
+        golden_set=GoldenSetRef(
+            path=str(golden_path),
+            sha256=file_sha256(golden_path),
+            questions=len(golden),
+        ),
+        manifest=ManifestRef(path=str(manifest_path), sha256=file_sha256(manifest_path)),
+        base_url=BASE_URL,
+        harness_version=HARNESS_VERSION,
+        run=run,
+    )
+    path = tmp_path / "runs" / "agent" / "agent-dense.jsonl"
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["mode"] == "agent"
+    assert lines[0]["config"] == {"name": "agent:dense", "techniques": ["dense"]}
+    assert lines[1]["metrics"] == {"recall@all": 0.5}
+    assert lines[1]["trace"][1]["tool"] == "chunk_search"
+    assert lines[-1]["metrics"] == {"recall@all": 0.5}
+    assert lines[-1]["grades"]["correctness"] == {
+        "mean": 1.0,
+        "ok": 1,
+        "grader_error": 0,
+        "not_applicable": 0,
+    }
+
+
+def test_a_version_2_pipeline_file_without_mode_loads_as_pipeline(tmp_path):
+    golden = [answer_question("q1")]
+    server = AnswerServer(
+        {"Question q1?": {"answer": "Paris", "results": [chunk("doc-a", "chunk-1")]}}
+    )
+    run_file = build_answer_run_file(tmp_path, golden, server, ScriptedJudge())
+    path = tmp_path / "runs" / "pipeline" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    del lines[0]["mode"]
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+
+    loaded = load_ablation_run(path)
+
+    assert loaded.run.mode is AnswerMode.PIPELINE
+    assert loaded.run.summary.recall_at_5 == run_file.run.summary.recall_at_5
+
+
+def test_a_header_mode_must_match_the_config_name(tmp_path):
+    header = {
+        "schema_version": 2,
+        "type": "run",
+        "kind": "retrieval",
+        "mode": "agent",
+        "model_mode": "live",
+        "run_id": "run",
+        "config": {"name": "dense", "techniques": ["dense"]},
+        "top_k": 10,
+        "concurrency": 1,
+        "golden_set": {"path": "golden.jsonl", "sha256": "0" * 64, "questions": 0},
+        "manifest": {"path": "manifest.jsonl", "sha256": "0" * 64},
+        "base_url": BASE_URL,
+        "harness_version": HARNESS_VERSION,
+        "started_at": "2026-01-01T00:00:00+00:00",
+    }
+    summary = {
+        "schema_version": 2,
+        "type": "summary",
+        "metrics": {"recall@5": None, "recall@10": None, "mrr": None, "ndcg@10": None},
+        "counts": {"scored": 0, "skipped": 0, "error": 0},
+        "latency_ms": {"p50": None, "p95": None},
+        "finished_at": "2026-01-01T00:00:01+00:00",
+    }
+    path = tmp_path / "bad.jsonl"
+    path.write_text(json.dumps(header) + "\n" + json.dumps(summary) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="mode"):
+        load_ablation_run(path)
 
 
 def test_repeated_answer_question_errors_abort_the_run():

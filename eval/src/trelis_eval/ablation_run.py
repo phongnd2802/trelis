@@ -35,6 +35,7 @@ from ._fields import (
     string_list_field,
 )
 from .client import (
+    TRACE_STEP_TOOL_CALL,
     Citation,
     ParentExpansion,
     QueryEvidence,
@@ -50,6 +51,7 @@ from .metrics import (
     mean,
     ndcg_at_k,
     nearest_rank_percentile,
+    recall_all,
     recall_at_k,
     reciprocal_rank,
 )
@@ -64,7 +66,11 @@ RECALL_5 = "recall@5"
 RECALL_10 = "recall@10"
 MRR = "mrr"
 NDCG_10 = "ndcg@10"
+RECALL_ALL = "recall@all"
 METRIC_NAMES = (RECALL_5, RECALL_10, MRR, NDCG_10)
+"""The ranked retrieval metrics a pipeline run computes."""
+AGENT_METRIC_NAMES = (RECALL_ALL,)
+"""The one retrieval metric an agent run computes: Recall over every source."""
 
 
 class QuestionStatus(StrEnum):
@@ -111,26 +117,63 @@ class AblationAborted(RuntimeError):
         super().__init__(message)
 
 
+class AnswerMode(StrEnum):
+    """How a run produced its answers: the Pipeline Answer or the Agent Answer."""
+
+    PIPELINE = "pipeline"
+    AGENT = "agent"
+
+
+def _split_mode_prefix(value: str) -> tuple[AnswerMode, str]:
+    """Split an optional ``agent:`` prefix, rejecting any other prefix."""
+    prefix, separator, rest = value.partition(":")
+    if not separator:
+        return AnswerMode.PIPELINE, value
+    if prefix != AnswerMode.AGENT.value:
+        raise ValueError(f"unknown mode prefix {prefix!r}; only 'agent:' is supported")
+    return AnswerMode.AGENT, rest
+
+
+def _config_name(mode: AnswerMode, techniques: Sequence[str]) -> str:
+    """Join techniques into a canonical config name, prefixed for an agent."""
+    name = "+".join(techniques)
+    return f"{AnswerMode.AGENT.value}:{name}" if mode is AnswerMode.AGENT else name
+
+
 @dataclass(frozen=True)
 class RetrievalConfig:
     """A named combination of Retrieval Techniques switched on together."""
 
     name: str
     techniques: tuple[str, ...]
+    mode: AnswerMode = AnswerMode.PIPELINE
+
+    @property
+    def file_stem(self) -> str:
+        """Return the results file name stem, which never contains ``:``."""
+        return self.name.replace(":", "-")
 
 
 def parse_retrieval_config(value: str) -> RetrievalConfig:
-    """Parse ``techniques joined with '+'`` into a canonical config."""
-    parts = tuple(part.strip() for part in value.split("+"))
-    if not value.strip() or any(not part for part in parts):
+    """Parse ``techniques joined with '+'``, optionally prefixed ``agent:``.
+
+    A bare config is a Pipeline Answer config as before. The ``agent:`` prefix
+    selects an Agent Answer, and the part after it is parsed the same way.
+    """
+    try:
+        mode, techniques_text = _split_mode_prefix(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid retrieval config {value!r}: {exc}") from None
+    parts = tuple(part.strip() for part in techniques_text.split("+"))
+    if not techniques_text.strip() or any(not part for part in parts):
         raise ValueError(
             f"invalid retrieval config {value!r}: name techniques joined with '+' "
-            "(for example 'dense' or 'bm25+dense')"
+            "(for example 'dense', 'bm25+dense' or 'agent:bm25+dense')"
         )
     if len(set(parts)) != len(parts):
         raise ValueError(f"invalid retrieval config {value!r}: a technique is listed twice")
     techniques = tuple(sorted(parts))
-    return RetrievalConfig(name="+".join(techniques), techniques=techniques)
+    return RetrievalConfig(name=_config_name(mode, techniques), techniques=techniques, mode=mode)
 
 
 @dataclass(frozen=True)
@@ -199,21 +242,29 @@ class RetrievedRecord:
 
 @dataclass(frozen=True)
 class QuestionMetrics:
-    """The four retrieval metrics of one scored Golden question."""
+    """The retrieval metrics of one scored Golden question.
 
-    recall_at_5: float
-    recall_at_10: float
-    mrr: float
-    ndcg_at_10: float
+    A pipeline question fills the four ranked metrics. An agent question fills
+    only ``recall_all``: its sources are not a ranked list, so a rank cutoff
+    and reciprocal rank would measure nothing.
+    """
+
+    recall_at_5: float | None = None
+    recall_at_10: float | None = None
+    mrr: float | None = None
+    ndcg_at_10: float | None = None
+    recall_all: float | None = None
 
     def to_json(self) -> dict[str, float]:
         """Return the metric names and values written to JSONL."""
-        return {
+        values = {
             RECALL_5: self.recall_at_5,
             RECALL_10: self.recall_at_10,
             MRR: self.mrr,
             NDCG_10: self.ndcg_at_10,
+            RECALL_ALL: self.recall_all,
         }
+        return {name: value for name, value in values.items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -273,10 +324,12 @@ class RunSummary:
     latency_p50: float | None
     latency_p95: float | None
     grades: dict[str, GradeSummary] = field(default_factory=dict)
+    # An agent run's one retrieval mean; a pipeline run leaves it None.
+    recall_all: float | None = None
 
     @property
     def metrics(self) -> dict[str, float | None]:
-        """Return the metric names and means written to JSONL."""
+        """Return the ranked metric means a pipeline run writes to JSONL."""
         return {
             RECALL_5: self.recall_at_5,
             RECALL_10: self.recall_at_10,
@@ -308,6 +361,8 @@ class AblationRun:
     # runs' latencies compare only at the same concurrency.
     concurrency: int = 1
     kind: RunKind = RunKind.RETRIEVAL
+    # Whether the answers came from the Pipeline Answer or the Agent Answer.
+    mode: AnswerMode = AnswerMode.PIPELINE
     # Where the model answers came from. Latency is the provider's only in a
     # live or passthrough run: a record run mixes upstream calls with replayed
     # ones, and a replay run replays every call.
@@ -365,7 +420,7 @@ def run_ablation(
         started_at=started_at,
         finished_at=finished_at,
         questions=results,
-        summary=_summarize(results, ()),
+        summary=_summarize(results, (), AnswerMode.PIPELINE),
         concurrency=concurrency,
         model_mode=model_mode,
     )
@@ -417,9 +472,10 @@ def run_answer_ablation(
         started_at=started_at,
         finished_at=finished_at,
         questions=results,
-        summary=_summarize(results, names),
+        summary=_summarize(results, names, config.mode),
         concurrency=concurrency,
         kind=RunKind.ANSWER,
+        mode=config.mode,
         model_mode=model_mode,
         judge_model=judge_model,
         graders=names,
@@ -448,16 +504,32 @@ def _check_run_options(top_k: int, concurrency: int, max_consecutive_errors: int
         )
 
 
-def _summarize(results: tuple[QuestionResult, ...], grader_names: Sequence[str]) -> RunSummary:
+def _summarize(
+    results: tuple[QuestionResult, ...],
+    grader_names: Sequence[str],
+    mode: AnswerMode,
+) -> RunSummary:
     """Average the scored questions and count every Grader outcome."""
     scored = [result for result in results if result.status is QuestionStatus.SCORED]
     scored_metrics = [result.metrics for result in scored if result.metrics is not None]
     latencies = [result.latency_ms for result in scored]
+    if mode is AnswerMode.AGENT:
+        recall_at_5 = recall_at_10 = mrr = ndcg_at_10 = None
+        recall_all = mean(
+            [metrics.recall_all for metrics in scored_metrics if metrics.recall_all is not None]
+        )
+    else:
+        recall_at_5 = mean([metrics.recall_at_5 for metrics in scored_metrics])
+        recall_at_10 = mean([metrics.recall_at_10 for metrics in scored_metrics])
+        mrr = mean([metrics.mrr for metrics in scored_metrics])
+        ndcg_at_10 = mean([metrics.ndcg_at_10 for metrics in scored_metrics])
+        recall_all = None
     return RunSummary(
-        recall_at_5=mean([metrics.recall_at_5 for metrics in scored_metrics]),
-        recall_at_10=mean([metrics.recall_at_10 for metrics in scored_metrics]),
-        mrr=mean([metrics.mrr for metrics in scored_metrics]),
-        ndcg_at_10=mean([metrics.ndcg_at_10 for metrics in scored_metrics]),
+        recall_at_5=recall_at_5,
+        recall_at_10=recall_at_10,
+        mrr=mrr,
+        ndcg_at_10=ndcg_at_10,
+        recall_all=recall_all,
         scored=len(scored),
         skipped=sum(1 for result in results if result.status is QuestionStatus.SKIPPED),
         error=sum(1 for result in results if result.status is QuestionStatus.ERROR),
@@ -529,7 +601,12 @@ def step_latencies(run: AblationRun) -> dict[str, tuple[int, int]]:
         if result.status is not QuestionStatus.SCORED:
             continue
         for step in result.trace:
-            name = f"{step.technique}/{step.step}" if step.technique else step.step
+            if step.technique:
+                name = f"{step.technique}/{step.step}"
+            elif step.step == TRACE_STEP_TOOL_CALL and step.tool:
+                name = f"{TRACE_STEP_TOOL_CALL}/{step.tool}"
+            else:
+                name = step.step
             durations.setdefault(name, []).append(step.duration_ms)
     return {
         name: (nearest_rank_percentile(values, 50), nearest_rank_percentile(values, 95))
@@ -700,7 +777,12 @@ def _score_answer_question(
 
     started = clock()
     try:
-        answer = client.answer(question.question, top_k, config.techniques)
+        answer = client.answer(
+            question.question,
+            top_k,
+            config.techniques,
+            mode=config.mode.value if config.mode is AnswerMode.AGENT else None,
+        )
     except TrelisError as exc:
         if exc.status in (400, 503):
             raise AblationAborted(exc.status, str(exc)) from exc
@@ -733,7 +815,7 @@ def _score_answer_question(
         evidence=evidence,
         retrieved=retrieved,
         trace=debug.trace,
-        metrics=_question_metrics(retrieved, evidence) if evidence else None,
+        metrics=_question_metrics(retrieved, evidence, config.mode) if evidence else None,
         latency_ms=latency_ms,
         answer=answer.answer,
         citations=answer.citations,
@@ -800,11 +882,19 @@ def _retrieved_records(
 
 
 def _question_metrics(
-    retrieved: Sequence[RetrievedRecord], evidence: Sequence[str]
+    retrieved: Sequence[RetrievedRecord],
+    evidence: Sequence[str],
+    mode: AnswerMode = AnswerMode.PIPELINE,
 ) -> QuestionMetrics:
-    """Compute the four retrieval metrics of one ranked, evidenced question."""
+    """Compute the retrieval metrics of one evidenced question.
+
+    A pipeline question gets the four ranked metrics. An agent question gets
+    Recall over every source its tools returned, at Document level.
+    """
     ranked = [record.source_id for record in retrieved]
     relevant = set(evidence)
+    if mode is AnswerMode.AGENT:
+        return QuestionMetrics(recall_all=recall_all(ranked, relevant))
     return QuestionMetrics(
         recall_at_5=recall_at_k(ranked, relevant, 5),
         recall_at_10=recall_at_k(ranked, relevant, 10),
@@ -871,6 +961,7 @@ class _RunHeader:
     started_at: str
     concurrency: int
     kind: RunKind
+    mode: AnswerMode
     model_mode: ModelMode
     judge_model: str | None
     graders: tuple[str, ...]
@@ -911,6 +1002,7 @@ def _run_record(run_file: AblationRunFile) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "type": "run",
         "kind": run.kind.value,
+        "mode": run.mode.value,
         "model_mode": run.model_mode.value,
         "run_id": run_file.run_id,
         "config": {
@@ -1010,6 +1102,8 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
         record["model"] = step.model
     if step.candidates is not None:
         record["candidates"] = step.candidates
+    if step.tool is not None:
+        record["tool"] = step.tool
     if step.rewritten_query is not None:
         record["rewritten_query"] = step.rewritten_query
     if step.hypothetical is not None:
@@ -1044,7 +1138,11 @@ def _summary_record(run: AblationRun) -> dict[str, Any]:
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "type": "summary",
-        "metrics": run.summary.metrics,
+        "metrics": (
+            {RECALL_ALL: run.summary.recall_all}
+            if run.mode is AnswerMode.AGENT
+            else run.summary.metrics
+        ),
         "counts": run.summary.counts,
         "latency_ms": {
             "p50": run.summary.latency_p50,
@@ -1092,9 +1190,10 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
 
     header = _parse_run_record(first, first_where)
     questions = tuple(
-        _parse_question_record(value, where, header.kind) for where, value in records[1:-1]
+        _parse_question_record(value, where, header.kind, header.mode)
+        for where, value in records[1:-1]
     )
-    summary, finished_at = _parse_summary_record(last, last_where, header.kind)
+    summary, finished_at = _parse_summary_record(last, last_where, header.kind, header.mode)
     return AblationRunFile(
         run_id=header.run_id,
         golden_set=header.golden_set,
@@ -1110,6 +1209,7 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             questions=questions,
             summary=summary,
             kind=header.kind,
+            mode=header.mode,
             model_mode=header.model_mode,
             judge_model=header.judge_model,
             graders=header.graders,
@@ -1152,18 +1252,28 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
     }
     check_fields(
         value,
-        required | {"kind", "model_mode", "judge_model", "graders"},
+        required | {"kind", "mode", "model_mode", "judge_model", "graders"},
         where,
         required=required,
     )
     version = value.get("schema_version")
     if version == 1 and "kind" in value:
         raise ValueError(f"{where}: a version-1 run must not carry 'kind'")
+    if version == 1 and "mode" in value:
+        raise ValueError(f"{where}: a version-1 run must not carry 'mode'")
     if version == 1 and "model_mode" in value:
         raise ValueError(f"{where}: a version-1 run must not carry 'model_mode'")
     if version == SCHEMA_VERSION and "kind" not in value:
         raise ValueError(f"{where}: a version-{SCHEMA_VERSION} run needs 'kind'")
     kind = _parse_run_kind(value, where)
+    config = _parse_config(value.get("config"), f"{where}: config")
+    mode = _parse_answer_mode(value, where)
+    if mode is not config.mode:
+        raise ValueError(
+            f"{where}: 'mode' {mode.value!r} does not match the config name {config.name!r}"
+        )
+    if kind is RunKind.RETRIEVAL and mode is AnswerMode.AGENT:
+        raise ValueError(f"{where}: only an answer run may be an agent run")
     if kind is RunKind.ANSWER:
         missing = sorted({"judge_model", "graders"} - set(value))
         if missing:
@@ -1184,7 +1294,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         graders = ()
     return _RunHeader(
         run_id=string_field(value, "run_id", where),
-        config=_parse_config(value.get("config"), f"{where}: config"),
+        config=config,
         top_k=_top_k_field(value, where),
         golden_set=_parse_golden_set_ref(value.get("golden_set"), f"{where}: golden_set"),
         manifest=_parse_manifest_ref(value.get("manifest"), f"{where}: manifest"),
@@ -1193,6 +1303,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         started_at=string_field(value, "started_at", where),
         concurrency=_concurrency_field(value, where),
         kind=kind,
+        mode=mode,
         model_mode=_parse_model_mode(value, where),
         judge_model=judge_model,
         graders=graders,
@@ -1207,6 +1318,18 @@ def _parse_run_kind(value: dict[str, Any], where: str) -> RunKind:
     except (TypeError, ValueError):
         choices = ", ".join(repr(item.value) for item in RunKind)
         raise ValueError(f"{where}: 'kind' must be one of {choices}, got {raw_kind!r}") from None
+
+
+def _parse_answer_mode(value: dict[str, Any], where: str) -> AnswerMode:
+    """Read the header's answer mode; a file written before it is a pipeline run."""
+    if "mode" not in value:
+        return AnswerMode.PIPELINE
+    raw_mode = value["mode"]
+    try:
+        return AnswerMode(raw_mode)
+    except (TypeError, ValueError):
+        choices = ", ".join(repr(item.value) for item in AnswerMode)
+        raise ValueError(f"{where}: 'mode' must be one of {choices}, got {raw_mode!r}") from None
 
 
 def _parse_model_mode(value: dict[str, Any], where: str) -> ModelMode:
@@ -1254,10 +1377,14 @@ def _parse_config(value: Any, where: str) -> RetrievalConfig:
         raise ValueError(f"{where}: 'techniques' must not list a technique twice")
     if tuple(sorted(techniques)) != techniques:
         raise ValueError(f"{where}: 'techniques' must be in canonical (sorted) order")
-    expected = "+".join(techniques)
+    try:
+        mode, _ = _split_mode_prefix(name)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from None
+    expected = _config_name(mode, techniques)
     if name != expected:
         raise ValueError(f"{where}: 'name' must be the join of the techniques, {expected!r}")
-    return RetrievalConfig(name=name, techniques=techniques)
+    return RetrievalConfig(name=name, techniques=techniques, mode=mode)
 
 
 def _parse_golden_set_ref(value: Any, where: str) -> GoldenSetRef:
@@ -1283,7 +1410,9 @@ def _parse_manifest_ref(value: Any, where: str) -> ManifestRef:
     )
 
 
-def _parse_question_record(value: dict[str, Any], where: str, kind: RunKind) -> QuestionResult:
+def _parse_question_record(
+    value: dict[str, Any], where: str, kind: RunKind, mode: AnswerMode
+) -> QuestionResult:
     """Validate one question line, which an answer run extends."""
     base_fields = {
         "schema_version",
@@ -1347,7 +1476,7 @@ def _parse_question_record(value: dict[str, Any], where: str, kind: RunKind) -> 
             # retrieval metric to compute.
             metrics = None
         else:
-            metrics = _parse_question_metrics(metrics_value, f"{where}: metrics")
+            metrics = _parse_question_metrics(metrics_value, f"{where}: metrics", mode)
     else:
         if metrics_value is not None:
             raise ValueError(
@@ -1523,6 +1652,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 "expanded",
                 "summary",
                 "compacted_turns",
+                "tool",
             },
             item_where,
             required={"step", "technique", "duration_ms"},
@@ -1572,6 +1702,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 ),
                 summary=summary,
                 compacted_turns=compacted_turns,
+                tool=optional_string_field(item, "tool", item_where),
             )
         )
     return tuple(steps)
@@ -1620,10 +1751,13 @@ def _parse_parent_expansion(item: dict[str, Any], where: str) -> ParentExpansion
     )
 
 
-def _parse_question_metrics(value: Any, where: str) -> QuestionMetrics:
-    """Validate the metrics object of a scored question."""
+def _parse_question_metrics(value: Any, where: str, mode: AnswerMode) -> QuestionMetrics:
+    """Validate the metrics object of a scored question for its answer mode."""
     if not isinstance(value, dict):
         raise ValueError(f"{where}: expected a JSON object")
+    if mode is AnswerMode.AGENT:
+        check_fields(value, set(AGENT_METRIC_NAMES), where)
+        return QuestionMetrics(recall_all=float_field(value, RECALL_ALL, where))
     check_fields(value, set(METRIC_NAMES), where)
     return QuestionMetrics(
         recall_at_5=float_field(value, RECALL_5, where),
@@ -1634,7 +1768,7 @@ def _parse_question_metrics(value: Any, where: str) -> QuestionMetrics:
 
 
 def _parse_summary_record(
-    value: dict[str, Any], where: str, kind: RunKind
+    value: dict[str, Any], where: str, kind: RunKind, mode: AnswerMode
 ) -> tuple[RunSummary, str]:
     """Validate the summary line and return it with its finished_at."""
     check_fields(
@@ -1656,7 +1790,8 @@ def _parse_summary_record(
     metrics = value.get("metrics")
     if not isinstance(metrics, dict):
         raise ValueError(f"{where}: 'metrics' must be a JSON object")
-    check_fields(metrics, set(METRIC_NAMES), f"{where}: metrics")
+    metric_names = AGENT_METRIC_NAMES if mode is AnswerMode.AGENT else METRIC_NAMES
+    check_fields(metrics, set(metric_names), f"{where}: metrics")
     counts = value.get("counts")
     if not isinstance(counts, dict):
         raise ValueError(f"{where}: 'counts' must be a JSON object")
@@ -1666,11 +1801,21 @@ def _parse_summary_record(
         raise ValueError(f"{where}: 'latency_ms' must be a JSON object")
     check_fields(latency, {"p50", "p95"}, f"{where}: latency_ms")
     finished_at = string_field(value, "finished_at", where)
+    if mode is AnswerMode.AGENT:
+        recall_at_5 = recall_at_10 = mrr = ndcg_at_10 = None
+        recall_all = optional_float_field(metrics, RECALL_ALL, where)
+    else:
+        recall_at_5 = optional_float_field(metrics, RECALL_5, where)
+        recall_at_10 = optional_float_field(metrics, RECALL_10, where)
+        mrr = optional_float_field(metrics, MRR, where)
+        ndcg_at_10 = optional_float_field(metrics, NDCG_10, where)
+        recall_all = None
     summary = RunSummary(
-        recall_at_5=optional_float_field(metrics, RECALL_5, where),
-        recall_at_10=optional_float_field(metrics, RECALL_10, where),
-        mrr=optional_float_field(metrics, MRR, where),
-        ndcg_at_10=optional_float_field(metrics, NDCG_10, where),
+        recall_at_5=recall_at_5,
+        recall_at_10=recall_at_10,
+        mrr=mrr,
+        ndcg_at_10=ndcg_at_10,
+        recall_all=recall_all,
         scored=int_field(counts, "scored", where),
         skipped=int_field(counts, "skipped", where),
         error=int_field(counts, "error", where),
