@@ -24,6 +24,8 @@ make web-dev
 
 Open http://localhost:5173. Vite proxies `/api` to Trelis on port 8080 and
 strips the prefix.
+Set `TRELIS_WEB_API_URL` to proxy to another Trelis instead, such as a
+`scripts/smoke-env.sh` one on port 8090.
 
 Get an API key with `trelis admin key create <principal>` (from the repo
 root, `go run ./cmd/server admin key create <principal>`), then paste it into
