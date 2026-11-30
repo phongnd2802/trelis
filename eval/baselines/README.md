@@ -174,7 +174,7 @@ faithfulness and citation precision.
 | Metric | `bm25+dense` | `agent:bm25+dense` |
 |---|---|---|
 | Correctness | 0.690 [0.600, 0.780] | 0.859 [0.788, 0.919] |
-| Faithfulness | 0.816 [0.757, 0.872] | 0.823 [0.778, 0.865] |
+| Faithfulness | 0.911 [0.877, 0.942] · 20 n/a | 0.917 [0.888, 0.943] · 6 n/a |
 | Citation precision | 0.938 [0.910, 0.963] | 0.942 [0.919, 0.962] |
 | Recall@10 / Recall (all sources) | 0.817 [0.762, 0.867] | 0.966 [0.942, 0.987] |
 | Steps / Tool calls per answer | — | 4.7 [4.3, 5.2] / 8.1 [7.0, 9.3] |
@@ -193,6 +193,13 @@ times as much per correct answer, at the peak price in `../prices.toml`;
 cost counts Trelis's chat calls only, not the judge. One fifth of the agent's
 answers hit the step limit. The one agent error is a request that ran past
 the 300 s timeout.
+
+Faithfulness was re-graded on 2026-11-30 with `answer regrade` after #225,
+which stops counting a refusal or a statement about the sources as a factual
+claim: an uncited refusal is now `not_applicable` instead of 0. The answers
+are unchanged. The means moved from 0.816 to 0.911 (Pipeline, 20 refusals now
+`not_applicable`) and from 0.823 to 0.917 (agent, 6). The other Grades are
+the original run's.
 
 How they were produced (2026-11-29, Trelis `744698a`, harness 0.1.0, run
 `agent-vs-pipeline-strat100`):

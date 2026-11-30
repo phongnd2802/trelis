@@ -251,7 +251,10 @@ statement the marker is attached to. Both read a cited Chunk's
 `context_header` and content from the answer's debug payload, and both are
 `not_applicable` rather than a zero when the answer gives them nothing to
 check. A judge that cannot answer is a `grader_error`, excluded from the mean
-and counted apart from `not_applicable`, never a zero.
+and counted apart from `not_applicable`, never a zero. Each Grader carries a
+version that bumps when its prompt or scoring rule changes; `faithfulness` is
+version 2 for the refusal rule, and Grades from two versions are not
+comparable.
 
 The other options are `retrieval run`'s: `--config` (repeatable), `--top-k`,
 `--concurrency`, `--max-consecutive-errors`, `--request-timeout`, `--out-dir`,
@@ -261,8 +264,9 @@ agent:bm25+dense`; the agent config writes `agent-bm25+dense.jsonl` and scores
 Recall over every source its tools returned instead of the ranked metrics.
 [docs/metrics.md](docs/metrics.md#recall-over-every-source-recallall) defines
 that metric and the agent row. A null query is still asked and graded; it just
-has no retrieval metric. The results file records the judge model and the
-Grader names, and the summary line adds each Grader's mean and counts.
+has no retrieval metric. The results file records the judge model, the Grader
+names and each Grader's version, and the summary line adds each Grader's mean
+and counts.
 
 To record and replay the judge too, point its base URL at the proxy: pass
 `--upstream judge=<provider URL>` in `record` mode and set
@@ -271,6 +275,47 @@ proxy already routes any `[a-z]+` role, so it needs no change. The harness
 still requires a non-empty `TRELIS_EVAL_JUDGE_API_KEY` in replay, because it
 always sends an `Authorization` header; the proxy ignores its value when no
 upstream is called.
+
+## Re-grade a kept answer run
+
+`answer regrade` re-runs Graders over answers a results file already holds,
+without asking Trelis the questions again:
+
+```sh
+uv run --project eval trelis-eval answer regrade \
+  eval/baselines/agent-strat100/bm25+dense-strat100-seed1.jsonl \
+  --golden eval/data/multihop-rag/strat100-golden.jsonl \
+  --out eval/runs/regraded \
+  --concurrency 8
+```
+
+`RESULTS` is one or more answer-run results files. `--golden` names a Golden
+Set to check every run against and defaults to the path each header recorded;
+its SHA-256 is checked against the header before any request. `--out` is a
+directory: each output keeps its input's file name, and differs from it only in
+the re-run Grades and a header note (`regraded_at`, `regraded_from`, the
+original file's digest `regraded_from_sha256`, and the judge model). Because
+the note keeps that digest, `report --labels` accepts a label file made from
+the run before it was regraded. `--graders` defaults to the Graders each run
+recorded; an unselected Grader keeps its stored Grade. Unanswered and errored
+questions are copied through unchanged.
+
+Each cited Chunk is read back with `GET /chunks/{id}` using the key in the
+environment variable named by `--api-key-env` (default `TRELIS_API_KEY`), so a
+run asked by another Principal is regraded as that Principal: the adversarial
+sets use `TRELIS_EVAL_KEY_<NAME>`. Only `faithfulness` and `citation_precision`
+read the Chunks, so a correctness-only regrade fetches nothing. A Chunk that
+can no longer be read makes those two Grades a `grader_error` on that question
+and the run continues. A citation the run did not list among the question's
+retrieved Chunks keeps the original `grader_error` (`does not name a retrieved
+Chunk`) and is not fetched. The schema and the Grade rules are in
+[docs/metrics.md](docs/metrics.md#graders).
+
+The judge options are `answer run`'s: `--judge-base-url` and `--judge-model`
+override `TRELIS_EVAL_JUDGE_BASE_URL` and `TRELIS_EVAL_JUDGE_MODEL`, and the key
+comes from `TRELIS_EVAL_JUDGE_API_KEY`. To record or replay the judge through
+the proxy, point `--judge-base-url` at the proxy's `judge` role in both modes,
+as above.
 
 ## Run the adversarial access set
 
@@ -401,7 +446,7 @@ uv run --project eval trelis-eval report \
 | Grader | n | Agreement | Cohen's kappa |
 | --- | --- | --- | --- |
 | Correctness | 60 | 0.950 [0.883, 1.000] | 0.893 [0.757, 1.000] |
-| Faithfulness | 60 | 0.517 [0.383, 0.633] | 0.063 [0.000, 0.167] |
+| Faithfulness | 48 | 0.729 [0.604, 0.854] | 0.175 [0.000, 0.413] |
 | Citation precision | 53 | 0.792 [0.679, 0.906] | 0.286 [0.000, 0.564] |
 
 What the disagreements show:
@@ -409,14 +454,18 @@ What the disagreements show:
 - **Correctness** agrees closely. All 3 disagreements are compound yes/no
   questions that the answer takes part by part without giving an overall
   verdict, so judge and labeller read the implied verdict differently.
-- **Faithfulness** disagrees on 29 of 60. In 6 of them the answer is a refusal
-  with no citations ("I could not find the answer in the provided sources"),
-  and the judge counts the refusal itself as an unsupported claim and scores
-  it 0. The other 23 are partial judge scores between 0.57 and 0.93: a Grade
-  passes only at exactly 1.0, so one doubtful claim fails the answer, while
-  the labeller passed answers whose claims were supported apart from
-  interpretation or attribution. The labeller passed 58 of 60, and with that
-  few fails kappa is near 0 even at this agreement.
+- **Faithfulness** disagrees on 13 of 48. Before #225 it disagreed on 29 of
+  60 (agreement 0.517, kappa 0.063): 6 of those were refusals with no
+  citations ("I could not find the answer in the provided sources") that the
+  judge counted as an unsupported claim and scored 0. The run is now
+  re-graded with `answer regrade`, and a refusal or a statement about the
+  sources is not a factual claim, so the 12 answers that make no factual
+  claim are `not_applicable` and excluded. All 13 remaining disagreements are
+  partial judge scores between 0.33 and 0.92 on answers the labeller passed:
+  a Grade passes only at exactly 1.0, so one doubtful claim fails the answer,
+  while the labeller passed answers whose claims were supported apart from
+  interpretation or attribution. With almost no labelled fails, kappa stays
+  low even at this agreement.
 - **Citation precision** disagrees on 11 of 53, mostly partial judge scores
   where the labeller saw every citation support its claim. The 7 excluded
   questions cite no source, so this Grader is `not_applicable` on them.
@@ -600,10 +649,13 @@ uv run --project eval trelis-eval gate \
 `gate` prints each gated metric's baseline, candidate and delta, and exits 1
 when Recall@10 or faithfulness dropped by more than `--max-drop` (default
 0.02); it also fails on question errors, fewer scored questions, Grader errors
-or fewer graded answers, and on a different Golden Set. `--metrics` names
-other metrics. A missing or empty baseline prints "no baseline yet" and passes.
-[docs/metrics.md](docs/metrics.md#smoke-eval-and-regression-gate) defines the
-rule, how runs are matched and the failure cases.
+or fewer graded answers, and on a different Golden Set. When the baseline and
+candidate record different versions of a gated Grader, that Grader's rows pass
+with a `grader changed (v1 → v2): not comparable` note, because the two runs
+measured different things; a candidate Grader error still fails. `--metrics`
+names other metrics. A missing or empty baseline prints "no baseline yet" and
+passes. [docs/metrics.md](docs/metrics.md#smoke-eval-and-regression-gate)
+defines the rule, how runs are matched and the failure cases.
 
 CI searches the last 20 successful push runs on `main` for a
 `smoke-eval-baseline` artifact, gates the PR's results against the newest one,

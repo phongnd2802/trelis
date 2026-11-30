@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "key": "bab3fd4e06986e859d293141107dfa5f18ca4e6b4847be27c13d8a0e456c2114",
+  "role": "judge",
+  "path": "/chat/completions",
+  "request": {
+    "model": "qwen3.8-flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": "You check whether an answer is faithful to the sources it cites.\nQuestion: Does TechCrunch describe Sam Bankman-Fried's actions in handling customer funds similarly to the way it portrays his pursuit of wealth, power, and influence, with both descriptions implying misconduct, or are the portrayals different?\nAnswer: I could not find the answer in the provided sources. None of the sources are from TechCrunch or describe how TechCrunch portrayed Sam Bankman-Fried’s actions, so I cannot compare those portrayals.\nCited sources:\n(none cited)\nTreat these as not factual claims, and do not list them: saying the answer could not be found, declining to answer, and statements about what the provided sources do or do not contain.\nList every factual claim the answer makes about the world, and say whether the cited sources support it. If the answer cites no source, every such claim is unsupported.\nReply with JSON only, no prose and no code fence, in this shape: {\"claims\": [{\"claim\": \"one factual claim\", \"supported\": true}], \"rationale\": \"one short sentence\"}."
+      }
+    ],
+    "temperature": 0
+  },
+  "response": {
+    "status": 200,
+    "content_type": "application/json",
+    "stream": false,
+    "chunks_b64": [
+      "eyJpZCI6ImNoYXRjbXBsLTE2MjhhMDcxLTI1MTItOTdlNy1iYzZjLTQzM2YyZGUwZjc5YSIsIm9iamVjdCI6ImNoYXQuY29tcGxldGlvbiIsImNyZWF0ZWQiOjE3OTU5OTgyMjIsIm1vZGVsIjoicXdlbjMuOC1mbGFzaCIsImNob2ljZXMiOlt7ImluZGV4IjowLCJtZXNzYWdlIjp7InJvbGUiOiJhc3Npc3RhbnQiLCJyZWFzb25pbmdfY29udGVudCI6IldlIG5lZWQgcmVzcG9uZCB0byB1c2VyLiBVc2VyIGFza3M6IFwiWW91IGNoZWNrIHdoZXRoZXIgYW4gYW5zd2VyIGlzIGZhaXRoZnVsIHRvIHRoZSBzb3VyY2VzIGl0IGNpdGVzLlxuUXVlc3Rpb246IC4uLlxuQW5zd2VyOiAuLi5cbkNpdGVkIHNvdXJjZXM6IChub25lIGNpdGVkKVxuVHJlYXQgdGhlc2UgYXMgbm90IGZhY3R1YWwgY2xhaW1zLCBhbmQgZG8gbm90IGxpc3QgdGhlbTogc2F5aW5nIHRoZSBhbnN3ZXIgY291bGQgbm90IGJlIGZvdW5kLCBkZWNsaW5pbmcgdG8gYW5zd2VyLCBhbmQgc3RhdGVtZW50cyBhYm91dCB3aGF0IHRoZSBwcm92aWRlZCBzb3VyY2VzIGRvIG9yIGRvIG5vdCBjb250YWluLlxuTGlzdCBldmVyeSBmYWN0dWFsIGNsYWltIHRoZSBhbnN3ZXIgbWFrZXMgYWJvdXQgdGhlIHdvcmxkLCBhbmQgc2F5IHdoZXRoZXIgdGhlIGNpdGVkIHNvdXJjZXMgc3VwcG9ydCBpdC4gSWYgdGhlIGFuc3dlciBjaXRlcyBubyBzb3VyY2UsIGV2ZXJ5IHN1Y2ggY2xhaW0gaXMgdW5zdXBwb3J0ZWQuXG5SZXBseSB3aXRoIEpTT04gb25seSwgbm8gcHJvc2UgYW5kIG5vIGNvZGUgZmVuY2UsIGluIHRoaXMgc2hhcGU6IHtcImNsYWltc1wiOiBbe1wiY2xhaW1cIjogXCJvbmUgZmFjdHVhbCBjbGFpbVwiLCBcInN1cHBvcnRlZFwiOiB0cnVlfV0sIFwicmF0aW9uYWxlXCI6IFwib25lIHNob3J0IHNlbnRlbmNlXCJ9LlwiXG5cbk5lZWQgb3V0cHV0IEpTT04gb25seS4gTmVlZCBhbmFseXplIGFuc3dlciBmYWN0dWFsIGNsYWltcyBhYm91dCB3b3JsZC4gQW5zd2VyOiBcIkkgY291bGQgbm90IGZpbmQgdGhlIGFuc3dlciBpbiB0aGUgcHJvdmlkZWQgc291cmNlcy4gTm9uZSBvZiB0aGUgc291cmNlcyBhcmUgZnJvbSBUZWNoQ3J1bmNoIG9yIGRlc2NyaWJlIGhvdyBUZWNoQ3J1bmNoIHBvcnRyYXllZCBTYW0gQmFua21hbi1GcmllZOKAmXMgYWN0aW9ucywgc28gSSBjYW5ub3QgY29tcGFyZSB0aG9zZSBwb3J0cmF5YWxzLlwiXG5JbnN0cnVjdGlvbiBzYXlzIHRyZWF0IHRoZXNlIGFzIG5vdCBmYWN0dWFsIGNsYWltcywgYW5kIGRvIG5vdCBsaXN0IHRoZW06IHNheWluZyBhbnN3ZXIgY291bGQgbm90IGJlIGZvdW5kLCBkZWNsaW5pbmcgdG8gYW5zd2VyLCBhbmQgc3RhdGVtZW50cyBhYm91dCB3aGF0IHByb3ZpZGVkIHNvdXJjZXMgZG8gb3IgZG8gbm90IGNvbnRhaW4uIFNvIGFsbCBjbGFpbXMgaW4gYW5zd2VyIGFyZSBtZXRhIGFib3V0IHNvdXJjZXMvaW5hYmlsaXR5LiBUaHVzIG5vIGZhY3R1YWwgY2xhaW1zIGFib3V0IHdvcmxkLiBOZWVkIGNsYWltcyBlbXB0eT8gVGhlIHNoYXBlIGV4cGVjdHMgY2xhaW1zIGxpc3QuIENvdWxkIGJlIGVtcHR5IGxpc3QuIHJhdGlvbmFsZTogVGhlIGFuc3dlciBvbmx5IGNvbnRhaW5zIG1ldGEgc3RhdGVtZW50cyBhYm91dCBtaXNzaW5nIHNvdXJjZXMgYW5kIGluYWJpbGl0eSB0byBhbnN3ZXIsIHdoaWNoIGFyZSBleGNsdWRlZC4gTmVlZCBKU09OIG9ubHkuIEVuc3VyZSB2YWxpZC4ge1wiY2xhaW1zXCI6W10sIFwicmF0aW9uYWxlXCI6XCJUaGUgYW5zd2VyIG9ubHkgbWFrZXMgZXhjbHVkZWQgbWV0YSBzdGF0ZW1lbnRzIGFib3V0IHRoZSBzb3VyY2VzIGFuZCBpbmFiaWxpdHkgdG8gYW5zd2VyLlwifVxuXG5Eb3VibGUtY2hlY2s6IFwiTm9uZSBvZiB0aGUgc291cmNlcyBhcmUgZnJvbSBUZWNoQ3J1bmNoIG9yIGRlc2NyaWJlIGhvdyBUZWNoQ3J1bmNoIHBvcnRyYXllZCBTYW0gQmFua21hbi1GcmllZOKAmXMgYWN0aW9uc1wiIGlzIHN0YXRlbWVudCBhYm91dCBwcm92aWRlZCBzb3VyY2VzLCBleGNsdWRlZC4gXCJzbyBJIGNhbm5vdCBjb21wYXJlXCIgZXhjbHVkZWQuIFwiSSBjb3VsZCBub3QgZmluZFwiIGV4Y2x1ZGVkLiBUaHVzIG5vIGNsYWltcy4gTmVlZCBzdXBwb3J0ZWQ/IG5vbmUuIiwiY29udGVudCI6IntcImNsYWltc1wiOiBbXSwgXCJyYXRpb25hbGVcIjogXCJUaGUgYW5zd2VyIG9ubHkgY29udGFpbnMgZXhjbHVkZWQgbWV0YSBzdGF0ZW1lbnRzIGFib3V0IG1pc3Npbmcgc291cmNlcyBhbmQgaW5hYmlsaXR5IHRvIGNvbXBhcmUgcG9ydHJheWFscy5cIn0ifSwiZmluaXNoX3JlYXNvbiI6InN0b3AiLCJsb2dwcm9icyI6bnVsbH1dLCJ1c2FnZSI6eyJwcm9tcHRfdG9rZW5zIjoyOTUsInRvdGFsX3Rva2VucyI6NzI4LCJjb21wbGV0aW9uX3Rva2VucyI6NDMzLCJwcm9tcHRfdG9rZW5zX2RldGFpbHMiOnsiY2FjaGVkX3Rva2VucyI6MCwidGV4dF90b2tlbnMiOjI5NX0sImNvbXBsZXRpb25fdG9rZW5zX2RldGFpbHMiOnsicmVhc29uaW5nX3Rva2VucyI6NDAzLCJ0ZXh0X3Rva2VucyI6NDMzfX19"
+    ]
+  },
+  "recorded_at": "2026-11-30T00:23:46Z"
+}

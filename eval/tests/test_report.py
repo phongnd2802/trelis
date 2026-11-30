@@ -370,7 +370,7 @@ def agent_run_file(config="agent:dense", questions=None, *, run_id="agent-1"):
     )
 
 
-def multi_grader_answer_run_file(config, grades_by_name, *, run_id):
+def multi_grader_answer_run_file(config, grades_by_name, *, run_id, grader_versions=None):
     """Build one answer results file with one Grade per named Grader and question."""
     count = len(next(iter(grades_by_name.values())))
     questions = []
@@ -417,6 +417,7 @@ def multi_grader_answer_run_file(config, grades_by_name, *, run_id):
             kind=RunKind.ANSWER,
             judge_model="judge-model",
             graders=tuple(grades_by_name),
+            grader_versions=dict(grader_versions or {}),
             model_mode=ModelMode.PASSTHROUGH,
         ),
     )
@@ -727,6 +728,22 @@ def test_an_answer_run_with_all_three_graders_gets_three_columns_in_registry_ord
         "Faithfulness",
         "Citation precision",
     ]
+
+
+def test_a_mixed_grader_version_report_names_the_grader_and_versions():
+    old = multi_grader_answer_run_file("dense", {"faithfulness": [1.0, 0.5]}, run_id="run-old")
+    new = multi_grader_answer_run_file(
+        "bm25",
+        {"faithfulness": [1.0, 0.5]},
+        run_id="run-new",
+        grader_versions={"faithfulness": 2},
+    )
+    matrix = build_matrix([old, new], seed=1, resamples=20)
+
+    markdown = render_markdown(matrix)
+    assert "Grader Faithfulness mixes versions across these runs (v1, v2)" in markdown
+    assert "not comparable" in markdown
+    assert "Grader Faithfulness mixes versions" in render_html(matrix)
 
 
 def test_a_grader_cell_shows_the_error_and_n_a_parts_only_when_non_zero():

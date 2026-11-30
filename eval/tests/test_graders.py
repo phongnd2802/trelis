@@ -8,6 +8,9 @@ from fakes import ScriptedJudge
 
 from trelis_eval.client import Citation, RetrievedChunk
 from trelis_eval.graders import (
+    CITATION_PRECISION,
+    CORRECTNESS,
+    FAITHFULNESS,
     CitationPrecisionGrader,
     CorrectnessGrader,
     FaithfulnessGrader,
@@ -17,6 +20,7 @@ from trelis_eval.graders import (
     build_graders,
     default_grader_names,
     grader_label_question,
+    grader_version,
     judge_grader_names,
     normalize_answer,
 )
@@ -342,6 +346,83 @@ def test_faithfulness_with_zero_claims_is_not_applicable():
         rationale="answer makes no factual claim",
         status=GradeStatus.NOT_APPLICABLE,
     )
+
+
+def test_an_uncited_refusal_is_not_applicable():
+    judge = ScriptedJudge(claims_reply())
+
+    grade = FaithfulnessGrader(judge).grade(
+        grading_input("I could not find the answer in the provided sources.")
+    )
+
+    assert grade == Grade(
+        score=None,
+        rationale="answer makes no factual claim",
+        status=GradeStatus.NOT_APPLICABLE,
+    )
+    assert len(judge.prompts) == 1
+
+
+def test_a_refusal_that_lists_what_the_sources_lack_is_not_applicable():
+    judge = ScriptedJudge(claims_reply())
+
+    grade = FaithfulnessGrader(judge).grade(
+        grading_input(
+            "The provided sources do not mention a TechCrunch article on this, "
+            "and no launch date is included."
+        )
+    )
+
+    assert grade == Grade(
+        score=None,
+        rationale="answer makes no factual claim",
+        status=GradeStatus.NOT_APPLICABLE,
+    )
+
+
+def test_a_refusal_mixed_with_a_cited_claim_is_scored_on_the_claim_only():
+    judge = ScriptedJudge(claims_reply(("The mission launched in 2024.", True)))
+    item = grading_input(
+        "I could not find a launch date in the other sources, but the mission "
+        "launched in 2024 [1].",
+        citations=(citation(1, "c1"),),
+        retrieved=(retrieved_chunk("c1"),),
+    )
+
+    grade = FaithfulnessGrader(judge).grade(item)
+
+    assert grade.status is GradeStatus.OK
+    assert grade.score == 1.0
+    assert "1 of 1 claims supported" in grade.rationale
+
+
+def test_the_faithfulness_prompt_excludes_refusals_and_source_statements():
+    judge = ScriptedJudge(claims_reply())
+    item = grading_input(
+        "I could not find the answer in the provided sources.",
+        citations=(citation(1, "c1"),),
+        retrieved=(retrieved_chunk("c1"),),
+    )
+
+    FaithfulnessGrader(judge).grade(item)
+
+    prompt = judge.prompts[0]
+    assert "saying the answer could not be found" in prompt
+    assert "declining to answer" in prompt
+    assert "statements about what the provided sources do or do not contain" in prompt
+    assert "If the answer cites no source, every claim is unsupported." not in prompt
+    assert "every such claim is unsupported" in prompt
+
+
+def test_each_grader_pins_its_scoring_version():
+    assert CorrectnessGrader.version == 1
+    assert FaithfulnessGrader.version == 2
+    assert CitationPrecisionGrader.version == 1
+
+    assert grader_version(CORRECTNESS) == 1
+    assert grader_version(FAITHFULNESS) == 2
+    assert grader_version(CITATION_PRECISION) == 1
+    assert grader_version("a_grader_from_a_newer_file") == 1
 
 
 def test_an_empty_answer_is_not_applicable_without_calling_the_judge():

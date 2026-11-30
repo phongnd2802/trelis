@@ -124,6 +124,7 @@ class MatrixRow:
     skipped: int
     error: int
     graders: frozenset[str]
+    grader_versions: dict[str, int]
     grader_outcomes: dict[str, GradeOutcomes]
     estimates: dict[str, MetricEstimate | None]
     cost: CostObservations = CostObservations()
@@ -276,6 +277,7 @@ def build_matrix(
                 skipped=run.summary.skipped,
                 error=run.summary.error,
                 graders=run_graders,
+                grader_versions=dict(run.grader_versions),
                 grader_outcomes=grader_outcomes,
                 estimates=estimates,
                 cost=cost,
@@ -585,8 +587,13 @@ def _match_label_run(
             f"{label_file.run.sha256} does not match any results file in the report"
         )
     run_file = matches[0]
-    if not run_file.sha256 or run_file.sha256 != label_file.run.sha256:
+    accepted = {run_file.sha256}
+    if run_file.regraded_from_sha256:
+        accepted.add(run_file.regraded_from_sha256)
+    if not run_file.sha256 or label_file.run.sha256 not in accepted:
         actual = run_file.sha256 or "no digest"
+        if run_file.regraded_from_sha256:
+            actual += f", regraded from {run_file.regraded_from_sha256}"
         raise ValueError(
             f"label file for run {label_file.run.run_id!r}, config "
             f"{label_file.run.config!r} names results file sha256 "
@@ -1013,6 +1020,7 @@ def _notes(matrix: AblationMatrix) -> list[str]:
         notes.append(_LEAKAGE_NOTE)
     if _latency_gated(matrix.rows):
         notes.append(_LATENCY_NOTE)
+    notes.extend(_mixed_grader_version_notes(matrix))
     if matrix.currency is None:
         needs_a_price = [row for row in matrix.rows if _needs_a_price_table(row)]
         if needs_a_price:
@@ -1042,6 +1050,22 @@ def _notes(matrix: AblationMatrix) -> list[str]:
         for row in matrix.rows
         if row.cost.unpriced_models or row.cost.questions_without_model
     ]
+    return notes
+
+
+def _mixed_grader_version_notes(matrix: AblationMatrix) -> list[str]:
+    """Name every Grader whose rows mix scoring versions."""
+    notes = []
+    for name in matrix.graders:
+        versions = sorted(
+            {row.grader_versions.get(name, 1) for row in matrix.rows if name in row.graders}
+        )
+        if len(versions) > 1:
+            rendered = ", ".join(f"v{version}" for version in versions)
+            notes.append(
+                f"Grader {grader_label(name)} mixes versions across these runs "
+                f"({rendered}); its means are not comparable."
+            )
     return notes
 
 

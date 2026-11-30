@@ -80,6 +80,7 @@ from .multihop import (
     to_golden_set,
 )
 from .prices import PriceTable, load_prices
+from .regrade import plan_regrades, regrade_targets, required_grader_names
 from .report import build_matrix, render_html, render_markdown
 
 DEFAULT_DATA_DIR = Path("eval/data/multihop-rag")
@@ -244,6 +245,84 @@ def _build_parser() -> argparse.ArgumentParser:
         help="judge model (default: $TRELIS_EVAL_JUDGE_MODEL)",
     )
     answer_run.set_defaults(handler=_run_answer)
+
+    answer_regrade = answer_commands.add_parser(
+        "regrade",
+        help="re-grade a kept answer Ablation Run without asking Trelis again",
+        epilog=(
+            "Each cited Chunk is read back with GET /chunks/{id} as "
+            "TRELIS_API_KEY, so the Graders see the sources the original "
+            "grading saw. --out is a directory; one regraded file per RESULTS "
+            "keeps the input's name and differs only in its re-run Grades and "
+            "the header's regraded_at, regraded_from and judge_model. A cited "
+            "Chunk that can no longer be read makes that question's "
+            "faithfulness and citation_precision Grades a grader_error; the "
+            "run continues, and unanswered or errored questions are copied "
+            "through."
+        ),
+    )
+    answer_regrade.add_argument(
+        "results",
+        type=Path,
+        nargs="*",
+        metavar="RESULTS",
+        help="answer Ablation Run results files to re-grade",
+    )
+    answer_regrade.add_argument(
+        "--golden",
+        type=Path,
+        default=None,
+        help="Golden Set to check every run against (default: the path each run recorded)",
+    )
+    answer_regrade.add_argument(
+        "--graders",
+        default=None,
+        help="comma-separated Grader names (default: the Graders each run recorded)",
+    )
+    answer_regrade.add_argument(
+        "--judge-base-url",
+        default=None,
+        help="judge base URL (default: $TRELIS_EVAL_JUDGE_BASE_URL)",
+    )
+    answer_regrade.add_argument(
+        "--judge-model",
+        default=None,
+        help="judge model (default: $TRELIS_EVAL_JUDGE_MODEL)",
+    )
+    answer_regrade.add_argument(
+        "--concurrency",
+        type=_concurrency,
+        default=1,
+        help=f"questions in flight at once, 1 to {MAX_CONCURRENCY} (default: 1)",
+    )
+    answer_regrade.add_argument(
+        "--request-timeout",
+        type=_positive_float,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help=(
+            "seconds to wait for one GET /chunks/{id} or one judge call, including "
+            "the provider's own call"
+        ),
+    )
+    answer_regrade.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="directory for the regraded results files (same file names as the inputs)",
+    )
+    answer_regrade.add_argument(
+        "--base-url", default=None, help="Trelis base URL (default: $TRELIS_BASE_URL)"
+    )
+    answer_regrade.add_argument(
+        "--api-key-env",
+        default="TRELIS_API_KEY",
+        metavar="NAME",
+        help=(
+            "environment variable holding the Trelis API key (default: TRELIS_API_KEY); "
+            "use TRELIS_EVAL_KEY_<NAME> to regrade as another Principal"
+        ),
+    )
+    answer_regrade.set_defaults(handler=_run_answer_regrade)
 
     adversarial = commands.add_parser(
         "adversarial", help="set up an adversarial access set and its Leakage probes"
@@ -726,6 +805,41 @@ def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None)
     )
 
 
+def _run_answer_regrade(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Re-grade kept answer runs against their Golden Set and write new files."""
+    if args.out is None:
+        raise CliError("answer regrade needs --out DIR")
+    targets = plan_regrades(args.results, golden=args.golden, out_dir=args.out)
+
+    explicit = _grader_names(args.graders) if args.graders is not None else None
+    recorded = required_grader_names(targets, explicit)
+    if not recorded:
+        raise CliError("the run(s) record no Grader to re-run")
+    judge_base_url, judge_model, judge_key = _judge_settings(args, recorded)
+
+    base_url, api_key = _connection(args.base_url, args.api_key_env)
+    with ExitStack() as stack:
+        judge: Judge | None = None
+        if judge_base_url is not None:
+            judge = stack.enter_context(
+                JudgeClient(judge_base_url, judge_key, judge_model, timeout=args.request_timeout)
+            )
+        client = stack.enter_context(
+            TrelisClient(base_url, api_key, transport=transport, timeout=args.request_timeout)
+        )
+        outcomes = regrade_targets(
+            targets,
+            explicit,
+            judge,
+            client.get_chunk,
+            judge_model=judge_model,
+            concurrency=args.concurrency,
+        )
+    for outcome in outcomes:
+        print(f"{outcome.config}: regraded {outcome.scored} scored answer(s) -> {outcome.path}")
+    return 0
+
+
 def _run_calibrate_label(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
     """Sample an answer run, label its answers interactively and save as it goes."""
     run_file = load_ablation_run(args.run)
@@ -1206,12 +1320,12 @@ def _named_principal_keys(names: Sequence[str]) -> dict[str, str]:
         raise CliError(str(exc)) from exc
 
 
-def _connection(base_url: str | None) -> tuple[str, str]:
+def _connection(base_url: str | None, api_key_env: str = "TRELIS_API_KEY") -> tuple[str, str]:
     """Resolve the base URL and API key, refusing to run without a key."""
-    api_key = os.environ.get("TRELIS_API_KEY")
+    api_key = os.environ.get(api_key_env)
     if not api_key:
         raise CliError(
-            "TRELIS_API_KEY is not set; create a key with `trelis admin key create <principal>` "
+            f"{api_key_env} is not set; create a key with `trelis admin key create <principal>` "
             "and export it (the key is read from the environment, never a flag)"
         )
     resolved_url = base_url or os.environ.get("TRELIS_BASE_URL") or DEFAULT_BASE_URL

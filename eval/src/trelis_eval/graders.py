@@ -27,6 +27,12 @@ CORRECTNESS = "correctness"
 FAITHFULNESS = "faithfulness"
 CITATION_PRECISION = "citation_precision"
 
+# A Grader's version names what it measures. Bump it when a change to its
+# prompt or its scoring rule makes its Grades incomparable with earlier ones.
+CORRECTNESS_VERSION = 1
+FAITHFULNESS_VERSION = 2
+CITATION_PRECISION_VERSION = 1
+
 _SOURCE_MARKER = re.compile(r"\[\s*\d+\s*\]")
 
 _MAX_CLAIM_EXCERPT = 100
@@ -46,8 +52,12 @@ _FAITHFULNESS_PROMPT = (
     "Question: {question}\n"
     "Answer: {answer}\n"
     "Cited sources:\n{sources}\n"
-    "List every factual claim the answer makes and say whether the cited sources "
-    "support it. If the answer cites no source, every claim is unsupported.\n"
+    "Treat these as not factual claims, and do not list them: saying the answer "
+    "could not be found, declining to answer, and statements about what the "
+    "provided sources do or do not contain.\n"
+    "List every factual claim the answer makes about the world, and say whether "
+    "the cited sources support it. If the answer cites no source, every such "
+    "claim is unsupported.\n"
     "Reply with JSON only, no prose and no code fence, in this shape: "
     '{{"claims": [{{"claim": "one factual claim", "supported": true}}], '
     '"rationale": "one short sentence"}}.'
@@ -108,6 +118,10 @@ class Grader(Protocol):
     """One check that scores an answer on one aspect."""
 
     name: str
+    # A change to what this Grader measures (its prompt or its scoring rule)
+    # must bump this version: Grades under different versions are not
+    # comparable.
+    version: int
 
     def grade(self, item: GradingInput) -> Grade:
         """Score one answer, or say it could not or had nothing to check."""
@@ -121,6 +135,7 @@ class GraderSpec:
     label: str
     factory: Callable[[Judge | None], Grader]
     requires_judge: bool
+    version: int
     label_question: str | None = None
 
 
@@ -128,6 +143,7 @@ class CorrectnessGrader:
     """Compare the answer with the expected answer, by rule then by judge."""
 
     name = CORRECTNESS
+    version = CORRECTNESS_VERSION
 
     def __init__(self, judge: Judge):
         self._judge = judge
@@ -159,6 +175,7 @@ class FaithfulnessGrader:
     """Score the share of the answer's factual claims its cited sources support."""
 
     name = FAITHFULNESS
+    version = FAITHFULNESS_VERSION
 
     def __init__(self, judge: Judge):
         self._judge = judge
@@ -198,6 +215,7 @@ class CitationPrecisionGrader:
     """Score the share of cited markers whose source supports their statement."""
 
     name = CITATION_PRECISION
+    version = CITATION_PRECISION_VERSION
 
     def __init__(self, judge: Judge):
         self._judge = judge
@@ -273,6 +291,12 @@ def grader_label_question(name: str) -> str:
     if spec is not None and spec.label_question is not None:
         return spec.label_question
     return f"Does the {grader_label(name)} check pass?"
+
+
+def grader_version(name: str) -> int:
+    """Return a Grader's scoring version; an unknown name reads as version 1."""
+    spec = _REGISTRY.get(name)
+    return 1 if spec is None else spec.version
 
 
 def grade_is_ok(grade: Grade | None) -> bool:
@@ -465,18 +489,21 @@ _REGISTRY: dict[str, GraderSpec] = {
         label="Correctness",
         factory=CorrectnessGrader,
         requires_judge=True,
+        version=CORRECTNESS_VERSION,
         label_question="Does the answer say the same as the expected answer?",
     ),
     FAITHFULNESS: GraderSpec(
         label="Faithfulness",
         factory=FaithfulnessGrader,
         requires_judge=True,
+        version=FAITHFULNESS_VERSION,
         label_question="Is every factual claim supported by the cited sources?",
     ),
     CITATION_PRECISION: GraderSpec(
         label="Citation precision",
         factory=CitationPrecisionGrader,
         requires_judge=True,
+        version=CITATION_PRECISION_VERSION,
         label_question="Does every cited source support what it is cited for?",
     ),
 }

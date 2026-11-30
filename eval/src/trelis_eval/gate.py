@@ -5,7 +5,9 @@ the baseline artifact from the latest successful push run on ``main``. A gated
 metric may drop by at most ``--max-drop``; a missing candidate value fails,
 while a missing or empty baseline passes with "no baseline yet". A matched pair
 also fails on question or Grader errors, fewer scored questions, fewer graded
-answers, or a different Golden Set.
+answers, or a different Golden Set. A gated Grader whose recorded version
+changed between the runs passes its rows with a "not comparable" note, because
+the two runs measured different things; a candidate Grader error still fails.
 """
 
 from __future__ import annotations
@@ -105,7 +107,9 @@ def evaluate_gate(
     were not scored on the same questions. A metric is checked on the run kind
     it applies to; a candidate run that lacks a gated metric fails even when
     the baseline lacks it too, a metric only the baseline carries also fails,
-    and a candidate run with no baseline run passes with a note.
+    and a candidate run with no baseline run passes with a note. When both
+    runs list a gated Grader under different versions, its rows pass with a
+    not-comparable note instead; a candidate Grader error still fails.
     """
     if not metrics:
         raise ValueError("the gate needs at least one metric")
@@ -161,11 +165,36 @@ def _pair_rows(
             continue
         baseline_value = gate_metric(baseline_run, metric)
         candidate_value = gate_metric(candidate_run, metric)
+        change = _grader_change(baseline_run, candidate_run, metric)
         if candidate_value is None:
-            rows.append(_missing_candidate_row(key, metric, baseline_value))
+            if change is not None:
+                rows.append(
+                    _row(
+                        key,
+                        metric,
+                        baseline_value,
+                        None,
+                        True,
+                        _grader_changed_note(*change),
+                    )
+                )
+            else:
+                rows.append(_missing_candidate_row(key, metric, baseline_value))
             continue
         if baseline_value is None:
-            rows.append(_no_baseline_row(key, metric, candidate_value))
+            if change is not None:
+                rows.append(
+                    _row(
+                        key,
+                        metric,
+                        None,
+                        candidate_value,
+                        True,
+                        _grader_changed_note(*change),
+                    )
+                )
+            else:
+                rows.append(_no_baseline_row(key, metric, candidate_value))
             continue
         drop = baseline_value - candidate_value
         rows.append(
@@ -174,7 +203,8 @@ def _pair_rows(
                 metric,
                 baseline_value,
                 candidate_value,
-                drop <= max_drop + _TOLERANCE,
+                True if change is not None else drop <= max_drop + _TOLERANCE,
+                _grader_changed_note(*change) if change is not None else None,
             )
         )
 
@@ -234,17 +264,30 @@ def _stat_rows(key: RunKey, baseline: RunSummary, candidate: RunSummary) -> list
 def _grader_ok_row(
     key: RunKey, metric: str, baseline: AblationRun, candidate: AblationRun
 ) -> GateRow | None:
-    """Fail when a gated Grader took errors or graded fewer answers."""
+    """Fail when a gated Grader took errors or graded fewer answers.
+
+    A changed Grader version passes the count row with a not-comparable note,
+    because the two runs measured different things; a candidate Grader error
+    still fails whatever the versions.
+    """
     baseline_grade = baseline.summary.grades.get(metric)
     candidate_grade = candidate.summary.grades.get(metric)
     if baseline_grade is None or candidate_grade is None:
         return None
-    passed = candidate_grade.grader_error == 0 and candidate_grade.ok >= baseline_grade.ok
+    change = _grader_change(baseline, candidate, metric)
     notes: list[str] = []
     if candidate_grade.grader_error > 0:
+        passed = False
         notes.append(f"candidate had {_plural(candidate_grade.grader_error, 'Grader error')}")
-    if candidate_grade.ok < baseline_grade.ok:
-        notes.append("candidate graded fewer answers")
+        if candidate_grade.ok < baseline_grade.ok:
+            notes.append("candidate graded fewer answers")
+    elif change is not None:
+        passed = True
+        notes.append(_grader_changed_note(*change))
+    else:
+        passed = candidate_grade.ok >= baseline_grade.ok
+        if not passed:
+            notes.append("candidate graded fewer answers")
     return _count_row(
         key,
         f"{metric} ok",
@@ -253,6 +296,26 @@ def _grader_ok_row(
         passed,
         "; ".join(notes) if notes else None,
     )
+
+
+def _grader_change(
+    baseline: AblationRun, candidate: AblationRun, metric: str
+) -> tuple[int, int] | None:
+    """Return both versions when a gated Grader changed between the two runs."""
+    if not _is_grader_metric(metric):
+        return None
+    if metric not in baseline.graders or metric not in candidate.graders:
+        return None
+    baseline_version = baseline.grader_version(metric)
+    candidate_version = candidate.grader_version(metric)
+    if baseline_version == candidate_version:
+        return None
+    return baseline_version, candidate_version
+
+
+def _grader_changed_note(baseline_version: int, candidate_version: int) -> str:
+    """Explain why a gated Grader's rows pass without comparing."""
+    return f"grader changed (v{baseline_version} → v{candidate_version}): not comparable"
 
 
 def _count_row(

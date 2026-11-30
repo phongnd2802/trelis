@@ -12,19 +12,29 @@ from trelis_eval.ablation_run import (
     AblationRun,
     AblationRunFile,
     GoldenSetRef,
+    GradeSummary,
     ManifestRef,
+    QuestionResult,
+    QuestionStatus,
     RetrievalConfig,
+    RetrievedRecord,
+    RunKind,
     RunSummary,
+    Usage,
     file_sha256,
+    grade_outcomes,
     write_ablation_run,
 )
 from trelis_eval.cli import DEFAULT_PRICES, main
+from trelis_eval.client import Citation
 from trelis_eval.golden import (
     Evidence,
     GoldenQuestion,
     load_golden_set,
     write_golden_set,
 )
+from trelis_eval.graders import Grade, GradeStatus
+from trelis_eval.metrics import mean
 from trelis_eval.model_proxy import (
     Fixture,
     FixtureError,
@@ -2090,3 +2100,737 @@ def test_report_with_labels_writes_the_judge_calibration_section(tmp_path, monke
     assert "Judge model: `judge-model`" in markdown
     assert "Labelled (n)" in markdown
     assert "Cohen's kappa" in markdown
+
+
+class ChunkServer:
+    """A MockTransport handler for GET /chunks/{id}."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.requests = []
+        self.authorizations = []
+
+    def __call__(self, request):
+        chunk_id = request.url.path.rsplit("/", 1)[-1]
+        self.requests.append(chunk_id)
+        self.authorizations.append(request.headers.get("authorization"))
+        if chunk_id not in self.chunks:
+            return httpx.Response(
+                404,
+                json={"success": False, "error": {"code": 4040, "message": "chunk not found"}},
+            )
+        return httpx.Response(200, json={"success": True, "data": self.chunks[chunk_id]})
+
+
+def chunk_payload(chunk_id, content="An answer."):
+    return {
+        "id": chunk_id,
+        "document_id": "doc-a",
+        "seq": 0,
+        "content": content,
+        "context_header": "# Header",
+    }
+
+
+def answer_question_result(
+    question_id,
+    answer,
+    *,
+    status=QuestionStatus.SCORED,
+    citations=(),
+    retrieved=(),
+    grades=None,
+    error=None,
+):
+    scored = status is QuestionStatus.SCORED
+    return QuestionResult(
+        id=question_id,
+        slices=("inference_query",),
+        status=status,
+        evidence=(),
+        retrieved=tuple(retrieved),
+        trace=(),
+        metrics=None,
+        latency_ms=1.5,
+        error=error,
+        answer=answer if scored else None,
+        citations=tuple(citations) if scored else (),
+        finish_reason="stop" if scored else None,
+        usage=Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12) if scored else None,
+        grades=dict(grades or {}) if scored else {},
+    )
+
+
+def retrieved_record(chunk_id, document_id="doc-a"):
+    return RetrievedRecord(
+        chunk_id=chunk_id,
+        document_id=document_id,
+        source_id="https://example.com/a",
+        score=0.9,
+        scores={"dense": 0.9},
+    )
+
+
+def grade_summary(name, questions):
+    outcomes = grade_outcomes(questions, name)
+    return GradeSummary(
+        mean=mean(outcomes.scores),
+        ok=len(outcomes.scores),
+        grader_error=outcomes.grader_error,
+        not_applicable=outcomes.not_applicable,
+    )
+
+
+def write_answer_results(
+    tmp_path, questions, *, graders=("faithfulness",), judge_model="old-judge"
+):
+    """Write a kept answer run with the given hand-built question results."""
+    golden_path = tmp_path / "golden.jsonl"
+    write_golden_set(golden_path, [retrieval_question(question.id, []) for question in questions])
+    path = tmp_path / "kept" / "dense.jsonl"
+    write_ablation_run(
+        path,
+        AblationRunFile(
+            run_id="20260101T000000Z",
+            golden_set=GoldenSetRef(
+                path=str(golden_path),
+                sha256=file_sha256(golden_path),
+                questions=len(questions),
+            ),
+            manifest=ManifestRef(path="manifest.jsonl", sha256="c" * 64),
+            base_url="http://trelis.test",
+            harness_version="0.1.0",
+            run=AblationRun(
+                config=RetrievalConfig(name="dense", techniques=("dense",)),
+                top_k=10,
+                started_at="2026-01-01T00:00:00+00:00",
+                finished_at="2026-01-01T00:01:00+00:00",
+                questions=tuple(questions),
+                summary=RunSummary(
+                    recall_at_5=None,
+                    recall_at_10=None,
+                    mrr=None,
+                    ndcg_at_10=None,
+                    scored=sum(q.status is QuestionStatus.SCORED for q in questions),
+                    skipped=sum(q.status is QuestionStatus.SKIPPED for q in questions),
+                    error=sum(q.status is QuestionStatus.ERROR for q in questions),
+                    latency_p50=1.5,
+                    latency_p95=1.5,
+                    grades={name: grade_summary(name, questions) for name in graders},
+                ),
+                kind=RunKind.ANSWER,
+                judge_model=judge_model,
+                graders=tuple(graders),
+            ),
+        ),
+    )
+    return path, golden_path
+
+
+def install_judge(monkeypatch, replies):
+    """Answer each judge call with the next scripted reply."""
+    import trelis_eval.cli as cli
+
+    real_judge = cli.JudgeClient
+
+    def judge_handler(_request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": replies.pop(0),
+                        }
+                    }
+                ]
+            },
+        )
+
+    def judge_factory(base_url, api_key, model, **kwargs):
+        return real_judge(
+            base_url,
+            api_key,
+            model,
+            transport=httpx.MockTransport(judge_handler),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(cli, "JudgeClient", judge_factory)
+
+
+def json_lines(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def without(record, *names):
+    return {name: value for name, value in record.items() if name not in names}
+
+
+def test_answer_regrade_rewrites_the_grades_and_notes_the_original_file(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    old_faithfulness = Grade(score=0.0, rationale="old judgement", status=GradeStatus.OK)
+    old_correctness = Grade(score=1.0, rationale="normalized match", status=GradeStatus.OK)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id="chunk-1", document_id="doc-a"),),
+            retrieved=(retrieved_record("chunk-1"),),
+            grades={"correctness": old_correctness, "faithfulness": old_faithfulness},
+        ),
+        answer_question_result(
+            "mhr-0001",
+            "I could not find the answer in the provided sources.",
+            grades={
+                "correctness": Grade(score=0.0, rationale="wrong", status=GradeStatus.OK),
+                "faithfulness": old_faithfulness,
+            },
+        ),
+        answer_question_result("mhr-0002", None, status=QuestionStatus.SKIPPED),
+        answer_question_result(
+            "mhr-0003",
+            None,
+            status=QuestionStatus.ERROR,
+            error="HTTP 500 (code 1000): boom",
+        ),
+    ]
+    run_path, golden_path = write_answer_results(
+        tmp_path, questions, graders=("correctness", "faithfulness")
+    )
+    install_judge(
+        monkeypatch,
+        [
+            '{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}',
+            '{"claims": [], "rationale": "a refusal"}',
+        ],
+    )
+    server = ChunkServer({"chunk-1": chunk_payload("chunk-1")})
+    out_dir = tmp_path / "regraded"
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--golden",
+            str(golden_path),
+            "--out",
+            str(out_dir),
+            "--graders",
+            "faithfulness",
+        ],
+        transport=httpx.MockTransport(server),
+    )
+
+    assert code == 0
+    out_path = out_dir / run_path.name
+    original = json_lines(run_path)
+    output = json_lines(out_path)
+    assert output[0]["regraded_from"] == run_path.name
+    assert output[0]["regraded_from_sha256"] == file_sha256(run_path)
+    assert "regraded_at" in output[0]
+    assert output[0]["judge_model"] == "judge-model"
+    assert output[0]["graders"] == ["correctness", "faithfulness"]
+    assert output[0]["grader_versions"] == {"correctness": 1, "faithfulness": 2}
+    assert output[1]["grades"]["faithfulness"]["score"] == 1.0
+    assert output[2]["grades"]["faithfulness"] == {
+        "score": None,
+        "rationale": "answer makes no factual claim",
+        "status": "not_applicable",
+    }
+    assert output[1]["grades"]["correctness"] == original[1]["grades"]["correctness"]
+    assert output[3] == original[3]
+    assert output[4] == original[4]
+    assert output[-1]["grades"]["faithfulness"] == {
+        "mean": 1.0,
+        "ok": 1,
+        "grader_error": 0,
+        "not_applicable": 1,
+    }
+    note = (
+        "judge_model",
+        "regraded_at",
+        "regraded_from",
+        "regraded_from_sha256",
+        "grader_versions",
+    )
+    assert without(output[0], *note) == without(original[0], *note)
+    for before, after in zip(original[1:-1], output[1:-1], strict=True):
+        assert without(before, "grades") == without(after, "grades")
+    assert without(output[-1], "grades") == without(original[-1], "grades")
+    assert str(out_path) in capsys.readouterr().out
+
+    report_dir = tmp_path / "reports"
+    assert main(["report", str(out_path), "--out-dir", str(report_dir)]) == 0
+    markdown = (report_dir / "ablation-matrix.md").read_text(encoding="utf-8")
+    assert "Faithfulness" in markdown
+
+
+def test_answer_regrade_defaults_to_the_graders_the_run_recorded(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id="chunk-1", document_id="doc-a"),),
+            retrieved=(retrieved_record("chunk-1"),),
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--out",
+            str(tmp_path / "regraded"),
+        ],
+        transport=httpx.MockTransport(ChunkServer({"chunk-1": chunk_payload("chunk-1")})),
+    )
+
+    assert code == 0
+    output = json_lines(tmp_path / "regraded" / run_path.name)
+    assert output[0]["graders"] == ["faithfulness"]
+    assert output[0]["grader_versions"] == {"faithfulness": 2}
+    assert output[1]["grades"]["faithfulness"]["score"] == 1.0
+
+
+def test_answer_regrade_rejects_a_changed_golden_set(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+    ]
+    run_path, golden_path = write_answer_results(tmp_path, questions)
+    write_golden_set(golden_path, [retrieval_question("mhr-0009", [])])
+
+    def should_not_be_called(request):
+        pytest.fail("a Golden Set hash mismatch must fail before any request")
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--golden",
+            str(golden_path),
+            "--out",
+            str(tmp_path / "regraded"),
+        ],
+        transport=httpx.MockTransport(should_not_be_called),
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "sha256" in error
+    assert len(error.splitlines()) == 1
+    assert not (tmp_path / "regraded").exists()
+
+
+def test_answer_regrade_refuses_to_overwrite_its_input(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+
+    def should_not_be_called(request):
+        pytest.fail("an in-place regrade must fail before any request")
+
+    code = main(
+        ["answer", "regrade", str(run_path), "--out", str(run_path.parent)],
+        transport=httpx.MockTransport(should_not_be_called),
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "overwrite" in error
+    assert len(error.splitlines()) == 1
+
+
+def test_answer_regrade_marks_a_missing_chunk_and_keeps_going(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id="chunk-1", document_id="doc-a"),),
+            retrieved=(retrieved_record("chunk-1"),),
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        ),
+        answer_question_result(
+            "mhr-0001",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id="gone", document_id="doc-a"),),
+            retrieved=(retrieved_record("gone"),),
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        ),
+    ]
+    run_path, golden_path = write_answer_results(tmp_path, questions)
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+    server = ChunkServer({"chunk-1": chunk_payload("chunk-1")})
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--golden",
+            str(golden_path),
+            "--out",
+            str(tmp_path / "regraded"),
+            "--graders",
+            "faithfulness",
+            "--concurrency",
+            "2",
+        ],
+        transport=httpx.MockTransport(server),
+    )
+
+    assert code == 0
+    output = json_lines(tmp_path / "regraded" / run_path.name)
+    assert output[1]["grades"]["faithfulness"]["score"] == 1.0
+    failed = output[2]["grades"]["faithfulness"]
+    assert failed["status"] == "grader_error"
+    assert failed["score"] is None
+    assert "could not be fetched" in failed["rationale"]
+    assert sorted(server.requests) == ["chunk-1", "gone"]
+    assert output[-1]["grades"]["faithfulness"]["grader_error"] == 1
+
+
+def test_answer_regrade_reads_the_trelis_key_from_the_named_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRELIS_API_KEY", raising=False)
+    monkeypatch.setenv("TRELIS_EVAL_KEY_ALICE", "alice-key-never-logged")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id="chunk-1", document_id="doc-a"),),
+            retrieved=(retrieved_record("chunk-1"),),
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+    server = ChunkServer({"chunk-1": chunk_payload("chunk-1")})
+    out_dir = tmp_path / "regraded"
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--out",
+            str(out_dir),
+            "--graders",
+            "faithfulness",
+            "--api-key-env",
+            "TRELIS_EVAL_KEY_ALICE",
+        ],
+        transport=httpx.MockTransport(server),
+    )
+
+    assert code == 0
+    assert server.authorizations == ["Bearer alice-key-never-logged"]
+    raw = (out_dir / run_path.name).read_text(encoding="utf-8")
+    assert "alice-key-never-logged" not in raw
+
+
+def test_answer_regrade_concurrency_does_not_change_the_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            f"mhr-000{index}",
+            "An answer. [1]",
+            citations=(Citation(marker=1, chunk_id=f"chunk-{index}", document_id="doc-a"),),
+            retrieved=(retrieved_record(f"chunk-{index}"),),
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+        for index in range(2)
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    reply = '{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'
+    chunks = {f"chunk-{index}": chunk_payload(f"chunk-{index}") for index in range(2)}
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+
+    install_judge(monkeypatch, [reply, reply, reply, reply])
+    assert (
+        main(
+            [
+                "answer",
+                "regrade",
+                str(run_path),
+                "--out",
+                str(first),
+                "--graders",
+                "faithfulness",
+                "--concurrency",
+                "1",
+            ],
+            transport=httpx.MockTransport(ChunkServer(chunks)),
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "answer",
+                "regrade",
+                str(run_path),
+                "--out",
+                str(second),
+                "--graders",
+                "faithfulness",
+                "--concurrency",
+                "4",
+            ],
+            transport=httpx.MockTransport(ChunkServer(chunks)),
+        )
+        == 0
+    )
+
+    one = json_lines(first / run_path.name)
+    four = json_lines(second / run_path.name)
+    for before, after in zip(one, four, strict=True):
+        assert without(before, "regraded_at") == without(after, "regraded_at")
+
+
+def test_gate_passes_a_regraded_candidate_against_the_original_baseline(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(1.0, "supported", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / run_path.name).write_bytes(run_path.read_bytes())
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+    candidate = tmp_path / "candidate"
+
+    assert (
+        main(
+            [
+                "answer",
+                "regrade",
+                str(run_path),
+                "--out",
+                str(candidate),
+                "--graders",
+                "faithfulness",
+            ],
+            transport=httpx.MockTransport(
+                lambda request: pytest.fail(f"no Chunk request was expected: {request.url}")
+            ),
+        )
+        == 0
+    )
+
+    code = main(
+        [
+            "gate",
+            "--baseline",
+            str(baseline),
+            "--candidate",
+            str(candidate),
+            "--metrics",
+            "faithfulness",
+        ]
+    )
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "faithfulness" in output
+    assert "PASS" in output
+
+
+def test_report_accepts_labels_from_the_file_a_run_was_regraded_from(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(1.0, "supported", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    labels = tmp_path / "labels.jsonl"
+    monkeypatch.setattr("builtins.input", lambda: "y")
+
+    def no_request(request):
+        pytest.fail(f"no request was expected: {request.url}")
+
+    assert (
+        main(
+            [
+                "calibrate",
+                "label",
+                "--run",
+                str(run_path),
+                "--labels-out",
+                str(labels),
+                "--size",
+                "1",
+                "--seed",
+                "1",
+            ],
+            transport=httpx.MockTransport(no_request),
+        )
+        == 0
+    )
+    assert json.loads(labels.read_text(encoding="utf-8").splitlines()[0])["run"][
+        "sha256"
+    ] == file_sha256(run_path)
+
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+    regraded = tmp_path / "regraded"
+    assert (
+        main(
+            [
+                "answer",
+                "regrade",
+                str(run_path),
+                "--out",
+                str(regraded),
+                "--graders",
+                "faithfulness",
+            ],
+            transport=httpx.MockTransport(no_request),
+        )
+        == 0
+    )
+    regraded_path = regraded / run_path.name
+    assert file_sha256(regraded_path) != file_sha256(run_path)
+
+    report_dir = tmp_path / "reports"
+    code = main(
+        [
+            "report",
+            str(regraded_path),
+            "--labels",
+            str(labels),
+            "--resamples",
+            "50",
+            "--out-dir",
+            str(report_dir),
+        ]
+    )
+
+    assert code == 0
+    markdown = (report_dir / "ablation-matrix.md").read_text(encoding="utf-8")
+    assert "## Judge calibration" in markdown
+    assert "Faithfulness" in markdown
+    assert capsys.readouterr().err == ""
+
+
+def test_calibrate_label_reads_a_regraded_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(1.0, "supported", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+    regraded = tmp_path / "regraded"
+    assert (
+        main(
+            [
+                "answer",
+                "regrade",
+                str(run_path),
+                "--out",
+                str(regraded),
+                "--graders",
+                "faithfulness",
+            ],
+            transport=httpx.MockTransport(
+                lambda request: pytest.fail(f"no request was expected: {request.url}")
+            ),
+        )
+        == 0
+    )
+    regraded_path = regraded / run_path.name
+    labels = tmp_path / "labels.jsonl"
+    monkeypatch.setattr("builtins.input", lambda: "y")
+
+    code = main(
+        [
+            "calibrate",
+            "label",
+            "--run",
+            str(regraded_path),
+            "--labels-out",
+            str(labels),
+            "--size",
+            "1",
+            "--seed",
+            "1",
+        ],
+        transport=httpx.MockTransport(
+            lambda request: pytest.fail(f"no request was expected: {request.url}")
+        ),
+    )
+
+    assert code == 0
+    header = json.loads(labels.read_text(encoding="utf-8").splitlines()[0])
+    assert header["run"]["sha256"] == file_sha256(regraded_path)
