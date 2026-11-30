@@ -1,0 +1,7 @@
+# Frontend
+
+Part of the [feature map](../feature-map.md), which holds the status legend and the other areas.
+
+| Feature | Status | Where | Entry points | Tests | Decisions / issues |
+|---|---|---|---|---|---|
+| Ask screen on the Tailwind and shadcn/ui app shell: ask questions, stream one Pipeline Answer per question as Markdown with source cards and inline citation chips, preview a source on hover, open its Chunk, Document and Figures in a sheet, and run in compose behind nginx | done | `web/`, `web/components.json`, `web/src/index.css`, `web/src/theme.ts`, `web/src/hooks/use-mobile.ts`, `web/src/api/client.ts`, `web/src/api/sse.ts`, `web/src/answer.ts`, `web/src/citations.ts`, `web/src/markdown.ts`, `web/src/sources.ts`, `web/src/figures.ts`, `web/src/components/AppShell.tsx`, `web/src/components/AskScreen.tsx`, `web/src/components/Markdown.tsx`, `web/src/components/CitationChip.tsx`, `web/src/components/SourceCards.tsx`, `web/src/components/ChunkPanel.tsx`, `web/src/components/KeyScreen.tsx`, `web/src/components/ui/`, `web/Dockerfile`, `web/nginx.conf` | `make web-dev`, http://localhost:3000 | `web/src/api/sse.test.ts`, `web/src/answer.test.ts`, `web/src/citations.test.ts`, `web/src/markdown.test.ts`, `web/src/sources.test.ts`, `web/src/figures.test.ts`, `web/src/theme.test.tsx`, `web/src/components/Markdown.test.tsx`, `web/src/components/AskScreen.test.tsx`, `web/src/components/ChunkPanel.test.tsx`, `web/src/components/KeyScreen.test.tsx`, `web/src/App.test.tsx` | #83, #106, #213, #214 |

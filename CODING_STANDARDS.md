@@ -38,7 +38,7 @@ Log through `logger.Ctx(ctx)` (ADR-0008).
 
 - Names, comments, log messages and test names use the terms in `GLOSSARY.md`, not the synonyms it lists under _Avoid_.
 - Every exported identifier has a doc comment that says what it is for; comments explain why, not what the next line does.
-- A change that adds, moves or changes the status of a feature updates its row in `docs/feature-map.md`.
+- A change that adds, moves or changes the status of a feature updates its row in that area's file under `docs/features/` (indexed by `docs/feature-map.md`).
 - A decision that is hard to reverse, surprising without context, and the result of a real trade-off gets an ADR in `docs/adr/`.
 - Code copied near-verbatim from WeKnora or Omnisc keeps the Tencent copyright header and a NOTICE entry; code rewritten from their ideas carries neither.
 
