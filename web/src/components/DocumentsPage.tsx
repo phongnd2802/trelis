@@ -9,13 +9,16 @@ import {
   listDocuments,
   streamIngestEvents,
 } from '../api/client';
+import type { PageChange } from '../hooks/useRoute';
 import { cn } from '../lib/utils';
+import { pageCount } from '../pagination';
 import type {
   DocumentRow,
   IngestEvent,
   ParseStatus,
   Principal,
 } from '../types';
+import { DocumentsPager } from './DocumentsPager';
 import { UploadDialog } from './UploadDialog';
 import {
   AlertDialog,
@@ -114,25 +117,28 @@ interface DocumentsPageProps {
   apiKey: string;
   principal: Principal;
   active: boolean;
+  page: number;
+  onPageChange: PageChange;
   onUnauthorized: () => void;
 }
 
 /**
- * DocumentsPage lists the Documents the caller can read, uploads a Source File
- * with an Access List, follows its ingest, and deletes owned Documents after
- * confirming.
+ * DocumentsPage lists one page of the Documents the caller can read, uploads a
+ * Source File with an Access List, follows its ingest, and deletes owned
+ * Documents after confirming.
  */
 export function DocumentsPage({
   apiKey,
   principal,
   active,
+  page,
+  onPageChange,
   onUnauthorized,
 }: DocumentsPageProps) {
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
   const [total, setTotal] = useState(0);
-  const [pagesLoaded, setPagesLoaded] = useState(0);
+  const [shownPage, setShownPage] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [deleting, setDeleting] = useState<DocumentRow | null>(null);
@@ -140,6 +146,9 @@ export function DocumentsPage({
   const [eventsByDocument, setEventsByDocument] = useState<
     Record<string, IngestEvent[]>
   >({});
+  const pageRef = useRef(page);
+  const eventsRef = useRef(eventsByDocument);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const followers = useRef(new Map<string, AbortController>());
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
 
@@ -162,6 +171,19 @@ export function DocumentsPage({
     );
   }
 
+  const withRecordedEvents = useCallback(
+    (rows: DocumentRow[]) =>
+      rows.map((row) =>
+        (eventsRef.current[row.id] ?? []).reduce(applyIngestEvent, row),
+      ),
+    [],
+  );
+
+  useEffect(() => {
+    pageRef.current = page;
+    eventsRef.current = eventsByDocument;
+  });
+
   useEffect(() => {
     if (active) return;
     setUploadOpen(false);
@@ -169,20 +191,41 @@ export function DocumentsPage({
   }, [active]);
 
   useEffect(() => {
+    if (!active) {
+      setLoading(false);
+      return;
+    }
+    if (shownPage === page) {
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     setError('');
 
-    listDocuments(apiKey, 1, PAGE_SIZE).then(
-      (page) => {
+    listDocuments(apiKey, page, PAGE_SIZE).then(
+      (result) => {
         if (cancelled) return;
-        setDocuments(page.documents);
-        setTotal(page.total);
-        setPagesLoaded(1);
+        const last = pageCount(result.total, PAGE_SIZE);
+        if (page > last) {
+          setTotal(result.total);
+          onPageChange(last, { replace: true });
+          return;
+        }
+        if (shownPage !== 0 && scrollRef.current) {
+          scrollRef.current.scrollTop = 0;
+        }
+        setDocuments(withRecordedEvents(result.documents));
+        setTotal(result.total);
+        setShownPage(page);
       },
       (err: unknown) => {
         if (cancelled) return;
         reportFailure(err);
+        if (!isUnauthorized(err)) {
+          onPageChange(shownPage || 1, { replace: true });
+        }
       },
     ).finally(() => {
       if (!cancelled) setLoading(false);
@@ -191,7 +234,15 @@ export function DocumentsPage({
     return () => {
       cancelled = true;
     };
-  }, [apiKey, reportFailure]);
+  }, [
+    active,
+    apiKey,
+    page,
+    shownPage,
+    reportFailure,
+    onPageChange,
+    withRecordedEvents,
+  ]);
 
   useEffect(() => {
     const running = followers.current;
@@ -245,45 +296,17 @@ export function DocumentsPage({
     [apiKey, reportFailure],
   );
 
-  async function loadMore() {
-    setLoadingMore(true);
-    setError('');
-    try {
-      const page = await listDocuments(apiKey, pagesLoaded + 1, PAGE_SIZE);
-      setDocuments((current) => {
-        const known = new Set(current.map((document) => document.id));
-        return [
-          ...current,
-          ...page.documents.filter((document) => !known.has(document.id)),
-        ];
-      });
-      setTotal(page.total);
-      setPagesLoaded((current) => current + 1);
-    } catch (err) {
-      reportFailure(err);
-    } finally {
-      setLoadingMore(false);
-    }
-  }
+  async function reloadPage() {
+    const requested = pageRef.current;
+    const result = await listDocuments(apiKey, requested, PAGE_SIZE);
+    if (pageRef.current !== requested) return;
 
-  async function refreshLoadedPages() {
-    const rows: DocumentRow[] = [];
-    let latestTotal = 0;
-    for (let page = 1; page <= Math.max(1, pagesLoaded); page += 1) {
-      const result = await listDocuments(apiKey, page, PAGE_SIZE);
-      if (page === 1) latestTotal = result.total;
-      rows.push(...result.documents);
+    setTotal(result.total);
+    if (result.documents.length === 0 && requested > 1) {
+      onPageChange(requested - 1, { replace: true });
+      return;
     }
-
-    const known = new Set<string>();
-    setDocuments(
-      rows.filter((document) => {
-        if (known.has(document.id)) return false;
-        known.add(document.id);
-        return true;
-      }),
-    );
-    setTotal(latestTotal);
+    setDocuments(withRecordedEvents(result.documents));
   }
 
   async function confirmDelete() {
@@ -309,15 +332,19 @@ export function DocumentsPage({
     setDeleting(null);
 
     try {
-      await refreshLoadedPages();
+      await reloadPage();
     } catch (err) {
       reportFailure(err, 'Could not refresh the list.');
     }
   }
 
   function handleUploaded(document: DocumentRow) {
-    insertDocument(document);
-    setTotal((current) => current + 1);
+    if (page === 1) {
+      insertDocument(document);
+      setTotal((current) => current + 1);
+    } else {
+      onPageChange(1);
+    }
     follow(document);
   }
 
@@ -343,14 +370,19 @@ export function DocumentsPage({
           </Button>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
-          {loading && documents.length === 0 ? (
+        <div
+          ref={scrollRef}
+          className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6"
+        >
+          {loading && shownPage === 0 && documents.length === 0 ? (
             <p className="text-sm text-muted-foreground">Loading Documents…</p>
-          ) : documents.length === 0 && !error ? (
+          ) : null}
+          {documents.length === 0 && shownPage > 0 && total === 0 && !error ? (
             <p className="text-sm text-muted-foreground">
               No Documents yet. Upload one to start.
             </p>
-          ) : documents.length === 0 ? null : (
+          ) : null}
+          {documents.length > 0 ? (
             <>
               <Table className="table-fixed">
                 <TableHeader>
@@ -437,19 +469,17 @@ export function DocumentsPage({
                   })}
                 </TableBody>
               </Table>
-
-              {documents.length < total && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="mt-4 w-full"
-                  disabled={loadingMore}
-                  onClick={loadMore}
-                >
-                  {loadingMore ? 'Loading…' : 'Load more'}
-                </Button>
-              )}
             </>
+          ) : null}
+
+          {shownPage > 0 && (
+            <DocumentsPager
+              page={shownPage}
+              total={total}
+              pageSize={PAGE_SIZE}
+              disabled={loading}
+              onChange={onPageChange}
+            />
           )}
 
           {error && (
