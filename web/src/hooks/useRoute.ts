@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 /** RoutePath is one view the workspace can show. */
-export type RoutePath = '/' | '/documents';
+export type RoutePath = '/' | '/documents' | '/mcp-servers';
 
 /** ASK_PATH is the route of the Ask view. */
 export const ASK_PATH: RoutePath = '/';
@@ -9,14 +9,26 @@ export const ASK_PATH: RoutePath = '/';
 /** DOCUMENTS_PATH is the route of the Documents page. */
 export const DOCUMENTS_PATH: RoutePath = '/documents';
 
+/** MCP_SERVERS_PATH is the route of the MCP Servers page. */
+export const MCP_SERVERS_PATH: RoutePath = '/mcp-servers';
+
 function readPath(): RoutePath {
-  return window.location.pathname === DOCUMENTS_PATH ? DOCUMENTS_PATH : ASK_PATH;
+  switch (window.location.pathname) {
+    case DOCUMENTS_PATH:
+      return DOCUMENTS_PATH;
+    case MCP_SERVERS_PATH:
+      return MCP_SERVERS_PATH;
+    default:
+      return ASK_PATH;
+  }
 }
 
 /** Route is the open view, its navigation token and the way to navigate. */
 export interface Route {
   path: RoutePath;
   navigate: (path: RoutePath) => void;
+  /** replace opens path by rewriting the current history entry. */
+  replace: (path: RoutePath) => void;
   /**
    * navigationToken changes on every navigation, including a Back or a
    * navigation to the path already open, so an async pick can tell it was
@@ -57,7 +69,13 @@ export function useRoute(): Route {
     setPath(next);
   }, []);
 
+  const replace = useCallback((next: RoutePath) => {
+    token.current += 1;
+    window.history.replaceState(null, '', next);
+    setPath(next);
+  }, []);
+
   const navigationToken = useCallback(() => token.current, []);
 
-  return { path, navigate, navigationToken };
+  return { path, navigate, replace, navigationToken };
 }

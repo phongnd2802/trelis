@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { ASK_PATH, DOCUMENTS_PATH, useRoute } from '../hooks/useRoute';
+import {
+  ASK_PATH,
+  DOCUMENTS_PATH,
+  MCP_SERVERS_PATH,
+  useRoute,
+} from '../hooks/useRoute';
 import { useSources } from '../sources';
 import type { Principal, SelectedSource } from '../types';
 import { useConversation } from '../useConversation';
@@ -8,6 +13,7 @@ import { AppShell } from './AppShell';
 import { AskScreen, type AskScreenHandle } from './AskScreen';
 import { ChunkPanel } from './ChunkPanel';
 import { DocumentsPage } from './DocumentsPage';
+import { McpServersPage } from './McpServersPage';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 
 interface WorkspaceProps {
@@ -28,7 +34,7 @@ export function Workspace({
   onSignOut,
   onUnauthorized,
 }: WorkspaceProps) {
-  const { path, navigate, navigationToken } = useRoute();
+  const { path, navigate, replace, navigationToken } = useRoute();
   const [visitedDocuments, setVisitedDocuments] = useState(
     () => path === DOCUMENTS_PATH,
   );
@@ -47,13 +53,21 @@ export function Workspace({
     startNewConversation: beginConversation,
   } = useConversation(apiKey, principal.id);
 
-  const askVisible = path === ASK_PATH;
+  const askVisible =
+    path === ASK_PATH || (!principal.operator && path === MCP_SERVERS_PATH);
   const documentsVisible = path === DOCUMENTS_PATH;
+  const mcpServersVisible = principal.operator && path === MCP_SERVERS_PATH;
   const documentsMounted = visitedDocuments || documentsVisible;
 
   useEffect(() => {
     if (documentsVisible) setVisitedDocuments(true);
   }, [documentsVisible]);
+
+  useEffect(() => {
+    if (!principal.operator && path === MCP_SERVERS_PATH) {
+      replace(ASK_PATH);
+    }
+  }, [principal.operator, path, replace]);
 
   useEffect(() => {
     if (!askVisible) setSelectedSource(null);
@@ -73,6 +87,10 @@ export function Workspace({
 
   const openDocuments = useCallback(() => {
     navigate(DOCUMENTS_PATH);
+  }, [navigate]);
+
+  const openMcpServers = useCallback(() => {
+    navigate(MCP_SERVERS_PATH);
   }, [navigate]);
 
   const openRecent = useCallback(
@@ -101,14 +119,22 @@ export function Workspace({
     <AppShell
       principalName={principal.name}
       onSignOut={onSignOut}
-      headerTitle={documentsVisible ? 'Documents' : 'Trelis'}
+      headerTitle={
+        documentsVisible
+          ? 'Documents'
+          : mcpServersVisible
+            ? 'MCP Servers'
+            : 'Trelis'
+      }
       sidebarContent={
         <WorkspaceSidebar
           view={path}
+          operator={principal.operator}
           conversations={conversations}
           activeId={conversationId}
           onNewConversation={startNewConversation}
           onDocuments={openDocuments}
+          onMcpServers={openMcpServers}
           onOpen={openRecent}
           onGone={handleConversationGone}
           onUnauthorized={onUnauthorized}
@@ -164,6 +190,14 @@ export function Workspace({
             apiKey={apiKey}
             principal={principal}
             active={documentsVisible}
+            onUnauthorized={onUnauthorized}
+          />
+        </div>
+      )}
+      {mcpServersVisible && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <McpServersPage
+            apiKey={apiKey}
             onUnauthorized={onUnauthorized}
           />
         </div>

@@ -394,6 +394,16 @@ func TestAnOperatorCreatesListsUpdatesAndDeletesAnMCPServer(t *testing.T) {
 	}
 	manager.statuses["yaml"] = types.MCPConnectionStatus{
 		Connected: true, MissingTools: []string{"missing_one"},
+		OfferedTools: []types.MCPToolInfo{
+			{Name: "search", Description: "Search the yaml corpus"},
+		},
+	}
+	offeredDocs := []types.MCPToolInfo{
+		{Name: "fetch", Description: "Fetch a page"},
+		{Name: "search", Description: "Search the docs corpus"},
+	}
+	manager.statuses["docs"] = types.MCPConnectionStatus{
+		Connected: true, MissingTools: []string{}, OfferedTools: offeredDocs,
 	}
 	h := newMCPServerRouter(mcpService(t, repo, manager, yaml))
 
@@ -407,8 +417,9 @@ func TestAnOperatorCreatesListsUpdatesAndDeletesAnMCPServer(t *testing.T) {
 	if item.Name != "docs" || item.Source != types.MCPServerSourceAPI ||
 		item.Transport != config.MCPTransportHTTP || item.URL != "http://docs-mcp:8000/mcp" ||
 		item.Timeout != "5s" || !slices.Equal(item.Tools, []string{"search", "fetch"}) ||
-		item.Status != types.MCPStateConnected || len(item.MissingTools) != 0 || item.LastError != nil {
-		t.Errorf("created item = %+v, want the stored http server", item)
+		item.Status != types.MCPStateConnected || len(item.MissingTools) != 0 || item.LastError != nil ||
+		!slices.Equal(item.OfferedTools, offeredDocs) {
+		t.Errorf("created item = %+v, want the stored http server with its offered tools", item)
 	}
 	if len(manager.applied) != 1 || manager.applied[0].Name != "docs" ||
 		manager.applied[0].Timeout == nil || *manager.applied[0].Timeout != 5*time.Second {
@@ -428,11 +439,24 @@ func TestAnOperatorCreatesListsUpdatesAndDeletesAnMCPServer(t *testing.T) {
 		t.Fatalf("list = %+v, want the YAML server then the stored one", items)
 	}
 	if items[0].URL != "http://yaml-mcp/mcp" || items[0].Status != types.MCPStateConnected ||
-		!slices.Equal(items[0].MissingTools, []string{"missing_one"}) {
-		t.Errorf("yaml item = %+v, want its url, status and missing tool", items[0])
+		!slices.Equal(items[0].MissingTools, []string{"missing_one"}) ||
+		!slices.Equal(items[0].OfferedTools, manager.statuses["yaml"].OfferedTools) {
+		t.Errorf("yaml item = %+v, want its url, status, missing tool and offered tools", items[0])
+	}
+	if !slices.Equal(items[1].OfferedTools, offeredDocs) {
+		t.Errorf("stored item offered tools = %+v, want the connected server's tools", items[1].OfferedTools)
 	}
 	if strings.Contains(listed.Body.String(), `"command"`) || strings.Contains(listed.Body.String(), `"args"`) {
 		t.Errorf("list body = %s, want no command or args", listed.Body)
+	}
+	if !strings.Contains(listed.Body.String(), `"offered_tools"`) {
+		t.Errorf("list body = %s, want offered_tools on every item", listed.Body)
+	}
+
+	// A save that fails to connect keeps the server but offers no tools.
+	manager.statuses["docs"] = types.MCPConnectionStatus{
+		MissingTools: []string{},
+		Failure:      &types.MCPFailure{Cause: types.MCPFailureTimeout},
 	}
 
 	updated := doJSON(t, h, http.MethodPut, "/mcp-servers/docs",
@@ -444,6 +468,13 @@ func TestAnOperatorCreatesListsUpdatesAndDeletesAnMCPServer(t *testing.T) {
 	if item.URL != "http://docs-mcp:9000/mcp" || item.Timeout != "30s" ||
 		!slices.Equal(item.Tools, []string{"lookup"}) {
 		t.Errorf("updated item = %+v, want the new endpoint, default timeout and tools", item)
+	}
+	if item.Status != types.MCPStateFailed || item.LastError == nil ||
+		item.LastError.Cause != types.MCPFailureTimeout || len(item.OfferedTools) != 0 {
+		t.Errorf("updated item = %+v, want failed with no offered tools", item)
+	}
+	if !strings.Contains(updated.Body.String(), `"offered_tools":[]`) {
+		t.Errorf("updated body = %s, want offered_tools as an empty list", updated.Body)
 	}
 	if len(manager.applied) != 2 || manager.applied[1].URL != "http://docs-mcp:9000/mcp" ||
 		manager.applied[1].Timeout != nil {

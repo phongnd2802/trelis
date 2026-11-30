@@ -454,6 +454,7 @@ func configuredMCPServer(server config.MCPServer, status *types.MCPConnectionSta
 		Transport:    server.Transport,
 		Timeout:      server.TimeoutOrDefault().String(),
 		Tools:        nonNilTools(server.Tools),
+		OfferedTools: []types.MCPToolInfo{},
 		Status:       types.MCPStateFailed,
 		MissingTools: []string{},
 		Auth:         types.MCPServerAuth{Kind: types.MCPAuthNone},
@@ -491,6 +492,7 @@ func storedMCPServerItem(record types.MCPServerRecord) types.MCPServer {
 		URL:          record.URL,
 		Timeout:      storedTimeout(&record).String(),
 		Tools:        nonNilTools(record.Tools),
+		OfferedTools: []types.MCPToolInfo{},
 		Status:       types.MCPStateFailed,
 		MissingTools: []string{},
 		Auth: types.MCPServerAuth{
@@ -514,6 +516,7 @@ func applyMCPStatus(item *types.MCPServer, status *types.MCPConnectionStatus) {
 	}
 	if status.Connected {
 		item.Status = types.MCPStateConnected
+		item.OfferedTools = nonNilToolInfos(status.OfferedTools)
 	}
 	if !status.Connected && status.Failure != nil {
 		switch status.Failure.Cause {
@@ -542,6 +545,15 @@ func mcpStatus(statuses map[string]types.MCPConnectionStatus, name string) *type
 func nonNilTools(tools []string) []string {
 	if tools == nil {
 		return []string{}
+	}
+	return slices.Clone(tools)
+}
+
+// nonNilToolInfos returns a copy of tools, as an empty list when it is nil, so
+// offered_tools always renders [] rather than null.
+func nonNilToolInfos(tools []types.MCPToolInfo) []types.MCPToolInfo {
+	if tools == nil {
+		return []types.MCPToolInfo{}
 	}
 	return slices.Clone(tools)
 }

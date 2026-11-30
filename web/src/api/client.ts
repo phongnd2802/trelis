@@ -9,6 +9,12 @@ import type {
   DocumentRow,
   IngestEvent,
   IngestEventType,
+  MCPServer,
+  MCPServerConnectResult,
+  MCPServerCreate,
+  MCPServerTestRequest,
+  MCPServerTestResult,
+  MCPServerUpdate,
   Principal,
   ResolvedToolApproval,
   RetrievalConfig,
@@ -91,11 +97,29 @@ export function isAbortError(error: unknown): boolean {
   );
 }
 
-/** Returns the user-facing message to show for error. */
+/**
+ * Returns the user-facing message to show for error. A list load shows this;
+ * a user action that reports next to a control uses describeInlineError,
+ * which withholds a 500's internal message.
+ */
 export function describeError(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error && error.message) return error.message;
   return 'Something went wrong.';
+}
+
+/**
+ * Returns the API's client-safe message for a 400, 409 or 502, and a generic
+ * message for every other failure.
+ */
+export function describeInlineError(error: unknown): string {
+  if (
+    error instanceof ApiError &&
+    (error.status === 400 || error.status === 409 || error.status === 502)
+  ) {
+    return error.message;
+  }
+  return 'Something went wrong. Please try again.';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,9 +181,15 @@ async function getJSON<T>(path: string, key: string): Promise<T> {
   return dataFromBody<T>(await readBody(response));
 }
 
-async function postJSON<T>(path: string, key: string, body: unknown): Promise<T> {
+/** sendJSON sends one JSON body with method and reads the data envelope. */
+async function sendJSON<T>(
+  method: 'POST' | 'PUT',
+  path: string,
+  key: string,
+  body: unknown,
+): Promise<T> {
   const response = await fetch(path, {
-    method: 'POST',
+    method,
     headers: {
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
@@ -187,7 +217,7 @@ export function getDocument(key: string, documentId: string): Promise<DocumentIn
 
 /** Creates a Conversation owned by the caller for a follow-up question series. */
 export function createConversation(key: string): Promise<ConversationCreated> {
-  return postJSON<ConversationCreated>('/api/conversations', key, {});
+  return sendJSON<ConversationCreated>('POST', '/api/conversations', key, {});
 }
 
 /** Returns the caller's Conversation with its turns, or throws a 404 ApiError. */
@@ -208,7 +238,8 @@ export function resolveToolApproval(
   decision: ToolApprovalDecision,
   remember: boolean,
 ): Promise<ResolvedToolApproval> {
-  return postJSON<ResolvedToolApproval>(
+  return sendJSON<ResolvedToolApproval>(
+    'POST',
     `/api/tool-approvals/${encodeURIComponent(approvalId)}`,
     key,
     { decision, remember },
@@ -677,4 +708,69 @@ export async function streamIngestEvents(
     if (!(await waitForReconnect(reconnectDelay, signal))) return;
     reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
   }
+}
+
+/** Returns every MCP server: the config entries first, then the stored ones. */
+export function listMcpServers(key: string): Promise<MCPServer[]> {
+  return getJSON<MCPServer[]>('/api/mcp-servers', key);
+}
+
+/** Creates one stored HTTP MCP server and applies it without a restart. */
+export function createMcpServer(
+  key: string,
+  server: MCPServerCreate,
+): Promise<MCPServer> {
+  return sendJSON<MCPServer>('POST', '/api/mcp-servers', key, server);
+}
+
+/** Replaces one stored MCP server's endpoint, tools, timeout and auth. */
+export function updateMcpServer(
+  key: string,
+  name: string,
+  server: MCPServerUpdate,
+): Promise<MCPServer> {
+  return sendJSON<MCPServer>(
+    'PUT',
+    `/api/mcp-servers/${encodeURIComponent(name)}`,
+    key,
+    server,
+  );
+}
+
+/** Deletes one stored MCP server and drops its session. */
+export async function deleteMcpServer(key: string, name: string): Promise<void> {
+  const response = await fetch(
+    `/api/mcp-servers/${encodeURIComponent(name)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${key}` },
+    },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+}
+
+/** Dials one endpoint and returns every tool it offers, storing nothing. */
+export function testMcpServer(
+  key: string,
+  request: MCPServerTestRequest,
+): Promise<MCPServerTestResult> {
+  return sendJSON<MCPServerTestResult>(
+    'POST',
+    '/api/mcp-servers/test',
+    key,
+    request,
+  );
+}
+
+/** Starts one stored OAuth server's Connect flow. */
+export function connectMcpServer(
+  key: string,
+  name: string,
+): Promise<MCPServerConnectResult> {
+  return sendJSON<MCPServerConnectResult>(
+    'POST',
+    `/api/mcp-servers/${encodeURIComponent(name)}/oauth/connect`,
+    key,
+    {},
+  );
 }

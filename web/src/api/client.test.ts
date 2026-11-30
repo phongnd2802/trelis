@@ -4,14 +4,21 @@ import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
 import type { IngestEvent } from '../types';
 import {
   ApiError,
+  connectMcpServer,
   createConversation,
+  createMcpServer,
+  deleteMcpServer,
+  describeInlineError,
   DuplicateDocumentError,
   getConversation,
   isNotFound,
   listDocuments,
+  listMcpServers,
   resolveToolApproval,
   streamAnswer,
   streamIngestEvents,
+  testMcpServer,
+  updateMcpServer,
   uploadDocument,
 } from './client';
 
@@ -696,5 +703,235 @@ describe('streamIngestEvents', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+const mcpServer = {
+  name: 'docs',
+  source: 'api',
+  transport: 'http',
+  url: 'https://mcp.example.com/mcp',
+  timeout: '30s',
+  tools: ['search'],
+  status: 'connected',
+  missing_tools: [],
+  last_error: null,
+  auth: {
+    kind: 'none',
+    header_value_set: false,
+    client_secret_set: false,
+    oauth_connected: false,
+  },
+};
+
+describe('listMcpServers', () => {
+  it('gets every server from the data envelope', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true, data: [mcpServer] }));
+
+    const servers = await listMcpServers('secret');
+
+    expect(servers).toEqual([mcpServer]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/mcp-servers',
+      expect.objectContaining({
+        headers: { Authorization: 'Bearer secret' },
+      }),
+    );
+  });
+});
+
+describe('createMcpServer', () => {
+  it('posts the server and its write-only secret', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true, data: mcpServer }, 201));
+    const body = {
+      name: 'docs',
+      url: 'https://mcp.example.com/mcp',
+      tools: ['search'],
+      timeout: '30s',
+      auth: {
+        kind: 'header' as const,
+        header_name: 'X-API-Key',
+        header_value: 'hunter2',
+      },
+    };
+
+    const created = await createMcpServer('secret', body);
+
+    expect(created).toEqual(mcpServer);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/mcp-servers');
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({
+      Authorization: 'Bearer secret',
+      'Content-Type': 'application/json',
+    });
+    expect(JSON.parse(String(init.body))).toEqual(body);
+  });
+
+  it('shows the API message of a rejected create', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        {
+          success: false,
+          error: { code: 1003, message: 'MCP server "docs" already exists' },
+        },
+        409,
+      ),
+    );
+
+    await expect(
+      createMcpServer('secret', {
+        name: 'docs',
+        url: 'https://mcp.example.com/mcp',
+        tools: ['search'],
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'MCP server "docs" already exists',
+    });
+  });
+
+  it('reports a 401 as an UnauthorizedError', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse({ error: 'invalid API key' }, 401),
+    );
+
+    await expect(listMcpServers('secret')).rejects.toMatchObject({
+      name: 'UnauthorizedError',
+      status: 401,
+    });
+  });
+});
+
+describe('updateMcpServer', () => {
+  it('puts the body to the encoded name and keeps an untouched secret off the wire', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true, data: mcpServer }));
+
+    await updateMcpServer('secret', 'docs v2', {
+      url: 'https://mcp.example.com/mcp',
+      tools: ['search'],
+      timeout: '30s',
+      auth: { kind: 'header', header_name: 'X-API-Key' },
+    });
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/mcp-servers/docs%20v2');
+    expect(init.method).toBe('PUT');
+    const body = JSON.parse(String(init.body));
+    expect(body.auth).toEqual({ kind: 'header', header_name: 'X-API-Key' });
+    expect(body.auth).not.toHaveProperty('header_value');
+  });
+});
+
+describe('deleteMcpServer', () => {
+  it('deletes the named server', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse(null, 204));
+
+    await deleteMcpServer('secret', 'docs');
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/mcp-servers/docs',
+      expect.objectContaining({
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer secret' },
+      }),
+    );
+  });
+});
+
+describe('testMcpServer', () => {
+  it('posts the endpoint and returns the offered tools', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: { tools: [{ name: 'search', description: 'Search docs' }] },
+      }),
+    );
+
+    const result = await testMcpServer('secret', {
+      url: 'https://mcp.example.com/mcp',
+      timeout: '5s',
+      auth: {
+        kind: 'header',
+        header_name: 'X-API-Key',
+        header_value: 'hunter2',
+      },
+    });
+
+    expect(result.tools).toEqual([{ name: 'search', description: 'Search docs' }]);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/mcp-servers/test');
+    expect(init.method).toBe('POST');
+  });
+
+  it('shows the classified cause of an unreachable server', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        {
+          success: false,
+          error: {
+            code: 1011,
+            message: 'MCP server could not be reached: unauthorized',
+          },
+        },
+        502,
+      ),
+    );
+
+    await expect(
+      testMcpServer('secret', { url: 'https://mcp.example.com/mcp' }),
+    ).rejects.toMatchObject({
+      status: 502,
+      message: 'MCP server could not be reached: unauthorized',
+    });
+  });
+});
+
+describe('connectMcpServer', () => {
+  it('starts the flow and returns the authorization URL', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: { authorization_url: 'https://auth.example.com/authorize?state=s' },
+      }),
+    );
+
+    const result = await connectMcpServer('secret', 'docs');
+
+    expect(result.authorization_url).toBe(
+      'https://auth.example.com/authorize?state=s',
+    );
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/mcp-servers/docs/oauth/connect');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({});
+  });
+});
+
+describe('describeInlineError', () => {
+  it('shows the API message for 400, 409 and 502', () => {
+    for (const status of [400, 409, 502]) {
+      expect(describeInlineError(new ApiError(`message ${status}`, status))).toBe(
+        `message ${status}`,
+      );
+    }
+  });
+
+  it('shows a generic message for anything else', () => {
+    expect(describeInlineError(new ApiError('internal detail', 500))).toBe(
+      'Something went wrong. Please try again.',
+    );
+    expect(describeInlineError(new Error('network'))).toBe(
+      'Something went wrong. Please try again.',
+    );
   });
 });

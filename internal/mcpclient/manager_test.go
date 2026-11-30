@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,6 +206,30 @@ func TestManagerLogsAConfiguredToolTheServerDoesNotOffer(t *testing.T) {
 	if len(entries) != 1 || entries[0].ContextMap()["server"] != "web" ||
 		entries[0].ContextMap()["tool"] != "missing" {
 		t.Errorf("missing-tool logs = %v, want web/missing", entries)
+	}
+}
+
+func TestManagerStatusCarriesTheOfferedToolsOfAConnectedServer(t *testing.T) {
+	server := newTestServer(t)
+	addEchoTool(server, "search")
+	addEchoTool(server, "fetch")
+	m := newManager(inMemoryDialer(t, server))
+	t.Cleanup(m.Close)
+	ctx := context.Background()
+
+	m.Apply(ctx, httpServerConfig("web", "search"))
+	status := m.Statuses()["web"]
+	want := []types.MCPToolInfo{
+		{Name: "fetch", Description: "the fetch tool"},
+		{Name: "search", Description: "the search tool"},
+	}
+	if !status.Connected || !slices.Equal(status.OfferedTools, want) {
+		t.Fatalf("Statuses[web] = %+v, want the sorted offered tools", status)
+	}
+
+	m.Fail(ctx, "web", types.MCPFailureTransport, nil)
+	if offered := m.Statuses()["web"].OfferedTools; len(offered) != 0 {
+		t.Errorf("offered tools after Fail = %+v, want none", offered)
 	}
 }
 

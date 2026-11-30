@@ -218,5 +218,114 @@ export interface SelectedSource {
   documentId: string;
 }
 
+/** MCPServerSource is where an MCP server entry comes from. */
+export type MCPServerSource = 'config' | 'api';
+
+/** MCPServerStatus is one MCP server's last connection outcome. */
+export type MCPServerStatus =
+  | 'connected'
+  | 'failed'
+  | 'conflict'
+  | 'needs_reconnect'
+  | 'not_connected';
+
+/** MCPFailureCause is the fixed classification of an MCP failure. */
+export type MCPFailureCause =
+  | 'timeout'
+  | 'canceled'
+  | 'server_error'
+  | 'transport'
+  | 'unauthorized'
+  | 'not_connected'
+  | 'needs_reconnect'
+  | 'secret_key_missing'
+  | 'secret_unreadable'
+  | 'storage';
+
+/** MCPFailure is the log-safe classification of an MCP error. */
+export interface MCPFailure {
+  cause: MCPFailureCause;
+  code?: number;
+}
+
+/** MCPAuthKind is how a stored MCP server authenticates. */
+export type MCPAuthKind = 'none' | 'header' | 'oauth';
+
+/** MCPServerAuth is a server's authentication; a secret is only ever "set". */
+export interface MCPServerAuth {
+  kind: MCPAuthKind;
+  header_name?: string;
+  header_value_set: boolean;
+  client_id?: string;
+  client_secret_set: boolean;
+  oauth_connected: boolean;
+}
+
+/** MCPServer is one MCP server as GET /mcp-servers lists it. */
+export interface MCPServer {
+  name: string;
+  source: MCPServerSource;
+  transport: string;
+  url?: string;
+  timeout: string;
+  tools: string[];
+  /** offered_tools are every tool a connected server offers, sorted by name. */
+  offered_tools: MCPToolInfo[];
+  status: MCPServerStatus;
+  missing_tools: string[];
+  last_error: MCPFailure | null;
+  auth: MCPServerAuth;
+}
+
+/** MCPServerAuthInput is the auth part of a create, update or test body. */
+export interface MCPServerAuthInput {
+  kind: MCPAuthKind;
+  header_name?: string;
+  header_value?: string;
+  client_id?: string;
+  client_secret?: string;
+}
+
+/** MCPServerCreate is the body of POST /mcp-servers. */
+export interface MCPServerCreate {
+  name: string;
+  url: string;
+  tools: string[];
+  timeout?: string;
+  auth?: MCPServerAuthInput;
+}
+
+/** MCPServerUpdate is the body of PUT /mcp-servers/{name}. */
+export interface MCPServerUpdate {
+  url: string;
+  tools: string[];
+  timeout?: string;
+  auth?: MCPServerAuthInput;
+}
+
+/** MCPServerTestRequest is the body of POST /mcp-servers/test. */
+export interface MCPServerTestRequest {
+  url: string;
+  timeout?: string;
+  auth?: MCPServerAuthInput;
+}
+
+/** MCPToolInfo is one tool an MCP server offers. */
+export interface MCPToolInfo {
+  name: string;
+  description: string;
+}
+
+/** MCPServerTestResult is what a test connection answers. */
+export interface MCPServerTestResult {
+  tools: MCPToolInfo[];
+}
+
+/** MCPServerConnectResult is what an OAuth connect answers. */
+export interface MCPServerConnectResult {
+  authorization_url?: string;
+  status?: string;
+}
+
 /** OpenSource opens the source panel for a source from the clicked control. */
 export type OpenSource = (source: SelectedSource, trigger: HTMLButtonElement) => void;
