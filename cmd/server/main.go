@@ -283,9 +283,13 @@ func run(configPath string, args []string) (err error) {
 	defer func() { _ = graph.Close(context.Background()) }()
 
 	temporal, err := client.NewLazyClient(client.Options{
-		HostPort:     cfg.Temporal.HostPort(),
-		Namespace:    cfg.Temporal.Namespace,
-		Logger:       logger.NewTemporal(l),
+		HostPort:  cfg.Temporal.HostPort(),
+		Namespace: cfg.Temporal.Namespace,
+		Logger:    logger.NewTemporal(l),
+		// The SDK applies a client interceptor that also implements
+		// WorkerInterceptor to every worker built from this client. Adding it
+		// to worker options too would record every workflow and activity span
+		// twice.
 		Interceptors: []interceptor.ClientInterceptor{temporalTracing},
 	})
 	if err != nil {
@@ -368,12 +372,12 @@ func run(configPath string, args []string) (err error) {
 		})), documentService)
 	stopIngestWorker := startWorker(ctx, "ingest", cfg.Temporal.TaskQueue, func() worker.Worker {
 		return ingest.NewWorker(temporal, cfg.Temporal.TaskQueue, cfg.Temporal.ModelTaskQueue,
-			cfg.Models.Embedding.BatchSize, ingestActivities, temporalTracing)
+			cfg.Models.Embedding.BatchSize, ingestActivities)
 	})
 	defer stopIngestWorker()
 	stopModelWorker := startWorker(ctx, "models", cfg.Temporal.ModelTaskQueue, func() worker.Worker {
 		return ingest.NewModelWorker(temporal, cfg.Temporal.ModelTaskQueue,
-			cfg.Temporal.ModelActivitiesPerSecond, ingestActivities, temporalTracing)
+			cfg.Temporal.ModelActivitiesPerSecond, ingestActivities)
 	})
 	defer stopModelWorker()
 	stopReconciler := startReconciler(ctx,

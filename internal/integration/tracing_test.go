@@ -112,6 +112,25 @@ func withTrace(spans []exportedSpan, traceID, name string) (exportedSpan, bool) 
 	return exportedSpan{}, false
 }
 
+// countTemporalSpans counts every workflow-start, workflow-run and activity
+// span name in one trace. Each name should occur once per execution; a second
+// interceptor registration makes every one occur twice.
+func countTemporalSpans(spans []exportedSpan, traceID string) map[string]int {
+	counts := make(map[string]int)
+	for _, span := range spans {
+		if span.traceID != traceID {
+			continue
+		}
+		if strings.HasPrefix(span.name, "StartWorkflow:") ||
+			strings.HasPrefix(span.name, "RunWorkflow:") ||
+			strings.HasPrefix(span.name, "StartActivity:") ||
+			strings.HasPrefix(span.name, "RunActivity:") {
+			counts[span.name]++
+		}
+	}
+	return counts
+}
+
 // anyWithChain reports whether a trace has a span named name whose ancestor
 // chain includes every name in ancestors. It walks the parent IDs within the
 // trace, so a replayed workflow's several spans do not have to be told apart
@@ -194,6 +213,19 @@ func TestAnIngestIsOneTraceAcrossTheRequestWorkflowAndModelCalls(t *testing.T) {
 	} {
 		if _, ok := withTrace(spans, traceID, name); !ok {
 			t.Errorf("trace %s has no span %q with temporalWorkflowID %s*", traceID, name, workflowPrefix)
+		}
+	}
+
+	// The client interceptor is also a worker interceptor, so registering it
+	// once on the client must yield one span per workflow/activity execution.
+	// Registering it on the workers too produces a second of every name.
+	counts := countTemporalSpans(spans, traceID)
+	if len(counts) == 0 {
+		t.Fatalf("trace %s has no Temporal spans", traceID)
+	}
+	for name, count := range counts {
+		if count != 1 {
+			t.Errorf("%s occurs %d times in trace %s, want once per execution", name, count, traceID)
 		}
 	}
 
