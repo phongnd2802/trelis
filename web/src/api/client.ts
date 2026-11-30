@@ -1,4 +1,5 @@
 import type {
+  AnswerMode,
   Chunk,
   Citation,
   Conversation,
@@ -9,7 +10,13 @@ import type {
   IngestEvent,
   IngestEventType,
   Principal,
+  ResolvedToolApproval,
   RetrievalConfig,
+  ToolApprovalDecision,
+  ToolApprovalEvent,
+  ToolApprovalResolvedEvent,
+  ToolCallEvent,
+  ToolResultEvent,
 } from '../types';
 import { SSEParser, type SSEEvent } from './sse';
 
@@ -67,6 +74,11 @@ export function isUnauthorized(error: unknown): boolean {
 /** Reports whether error is a 404 from the API. */
 export function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
+}
+
+/** Reports whether error is a 409 from the API. */
+export function isConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
 }
 
 /** Reports whether error is an AbortError from a stopped request. */
@@ -186,6 +198,23 @@ export function getConversation(key: string, conversationId: string): Promise<Co
   );
 }
 
+/**
+ * Answers one pending Tool Approval. An approval that is no longer pending or
+ * has expired throws a 409 ApiError; an unknown or foreign one throws a 404.
+ */
+export function resolveToolApproval(
+  key: string,
+  approvalId: string,
+  decision: ToolApprovalDecision,
+  remember: boolean,
+): Promise<ResolvedToolApproval> {
+  return postJSON<ResolvedToolApproval>(
+    `/api/tool-approvals/${encodeURIComponent(approvalId)}`,
+    key,
+    { decision, remember },
+  );
+}
+
 /** DocumentPage is one page of the Documents the caller can read. */
 export interface DocumentPage {
   /** documents are the rows on this page, newest first. */
@@ -296,12 +325,22 @@ export interface AnswerOptions {
   conversationId?: string;
   /** retrievalConfig names the Retrieval Techniques the answer runs. */
   retrievalConfig?: RetrievalConfig;
+  /** Selects an Agent Answer; the Pipeline Answer when omitted. */
+  mode?: AnswerMode;
   /** signal aborts the answer request. */
   signal?: AbortSignal;
 }
 
-/** AnswerHandlers receives the Answer Events of one streamed Pipeline Answer. */
+/** AnswerHandlers receives the Answer Events of one streamed answer. */
 export interface AnswerHandlers {
+  /** onToolCall receives one tool call as it starts. */
+  onToolCall?: (call: ToolCallEvent) => void;
+  /** onToolApproval receives one External Tool call waiting for an approval. */
+  onToolApproval?: (approval: ToolApprovalEvent) => void;
+  /** onToolApprovalResolved receives the final status of one Tool Approval. */
+  onToolApprovalResolved?: (resolved: ToolApprovalResolvedEvent) => void;
+  /** onToolResult receives one tool call's sources or error as it ends. */
+  onToolResult?: (result: ToolResultEvent) => void;
   /** onToken receives one raw model delta to append to the answer. */
   onToken?: (text: string) => void;
   /** onCitation receives one source the finished answer cites. */
@@ -323,6 +362,91 @@ function citationFrom(value: unknown): Citation | undefined {
     return undefined;
   }
   return { marker, chunk_id, document_id };
+}
+
+interface ToolEventBase {
+  step: number;
+  call_id: string;
+  tool: string;
+}
+
+/** toolEventBase parses the fields every tool event carries, or undefined. */
+function toolEventBase(
+  value: unknown,
+): (ToolEventBase & Record<string, unknown>) | undefined {
+  if (!isRecord(value)) return undefined;
+  const { step, call_id, tool } = value;
+  if (
+    typeof step !== 'number' ||
+    typeof call_id !== 'string' ||
+    typeof tool !== 'string'
+  ) {
+    return undefined;
+  }
+  return value as ToolEventBase & Record<string, unknown>;
+}
+
+function toolCallFrom(value: unknown): ToolCallEvent | undefined {
+  const base = toolEventBase(value);
+  if (!base || !('arguments' in base)) return undefined;
+  return {
+    step: base.step,
+    call_id: base.call_id,
+    tool: base.tool,
+    arguments: base.arguments,
+  };
+}
+
+function toolApprovalFrom(value: unknown): ToolApprovalEvent | undefined {
+  const base = toolEventBase(value);
+  if (!base || !('arguments' in base)) return undefined;
+  const { approval_id, expires_at } = base;
+  if (
+    typeof approval_id !== 'string' ||
+    typeof expires_at !== 'string' ||
+    Number.isNaN(Date.parse(expires_at))
+  ) {
+    return undefined;
+  }
+  return {
+    approval_id,
+    step: base.step,
+    call_id: base.call_id,
+    tool: base.tool,
+    arguments: base.arguments,
+    expires_at,
+  };
+}
+
+function toolApprovalResolvedFrom(
+  value: unknown,
+): ToolApprovalResolvedEvent | undefined {
+  if (!isRecord(value)) return undefined;
+  const { approval_id, call_id, status } = value;
+  if (
+    typeof approval_id !== 'string' ||
+    typeof call_id !== 'string' ||
+    (status !== 'approved' && status !== 'rejected' && status !== 'expired')
+  ) {
+    return undefined;
+  }
+  return { approval_id, call_id, status };
+}
+
+function toolResultFrom(value: unknown): ToolResultEvent | undefined {
+  const base = toolEventBase(value);
+  if (!base) return undefined;
+  const { sources, error } = base;
+  if (!Array.isArray(sources)) return undefined;
+  return {
+    step: base.step,
+    call_id: base.call_id,
+    tool: base.tool,
+    sources: sources
+      .map(citationFrom)
+      .filter((citation): citation is Citation => citation !== undefined),
+    error: typeof error === 'string' ? error : undefined,
+  };
 }
 
 /**
@@ -378,6 +502,7 @@ export async function streamAnswer(
   const body: Record<string, unknown> = { query: question, debug: false };
   if (options?.conversationId) body.conversation_id = options.conversationId;
   if (options?.retrievalConfig) body.retrieval_config = options.retrievalConfig;
+  if (options?.mode === 'agent') body.mode = options.mode;
 
   const response = await fetch('/api/answer', {
     method: 'POST',
@@ -407,6 +532,26 @@ export async function streamAnswer(
     }
 
     switch (event.event) {
+      case 'tool_call': {
+        const call = toolCallFrom(payload);
+        if (call) handlers.onToolCall?.(call);
+        break;
+      }
+      case 'tool_approval': {
+        const approval = toolApprovalFrom(payload);
+        if (approval) handlers.onToolApproval?.(approval);
+        break;
+      }
+      case 'tool_approval_resolved': {
+        const resolved = toolApprovalResolvedFrom(payload);
+        if (resolved) handlers.onToolApprovalResolved?.(resolved);
+        break;
+      }
+      case 'tool_result': {
+        const result = toolResultFrom(payload);
+        if (result) handlers.onToolResult?.(result);
+        break;
+      }
       case 'token':
         if (isRecord(payload) && typeof payload.text === 'string') {
           handlers.onToken?.(payload.text);

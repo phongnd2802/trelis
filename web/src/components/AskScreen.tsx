@@ -6,22 +6,34 @@ import {
   describeError,
   getConversation,
   isAbortError,
+  isConflict,
   isNotFound,
   isUnauthorized,
+  resolveToolApproval,
   streamAnswer,
 } from '../api/client';
 import { CONVERSATION_GONE_NOTICE } from '../conversations';
 import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { useSources } from '../sources';
+import { readAnswerMode, saveAnswerMode } from '../storage';
 import type {
+  AgentStep,
+  AnswerMode,
   Citation,
   OpenSource,
   Principal,
   RetrievalConfig,
   SelectedSource,
+  ToolApprovalDecision,
+  ToolApprovalEvent,
+  ToolApprovalPrompt,
+  ToolApprovalResolvedEvent,
+  ToolCallEvent,
+  ToolResultEvent,
 } from '../types';
 import { useConversation } from '../useConversation';
+import { AgentSteps } from './AgentSteps';
 import { AppShell } from './AppShell';
 import { ChunkPanel } from './ChunkPanel';
 import { ConversationsSidebar } from './ConversationsSidebar';
@@ -32,6 +44,7 @@ import { Button } from './ui/button';
 import { Label } from './ui/label';
 import { LoadingSkeleton } from './ui/loading-skeleton';
 import { Textarea } from './ui/textarea';
+import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
 
 interface AskScreenProps {
   apiKey: string;
@@ -50,9 +63,66 @@ interface Turn {
   status: TurnStatus;
   error: string;
   conversationId?: string;
+  mode?: AnswerMode;
+  steps: AgentStep[];
+  stepsOpen: boolean;
   withheld?: boolean;
   rewrittenQuery?: string;
   rewriteOpen?: boolean;
+}
+
+interface RetryTarget {
+  question: string;
+  conversationId?: string;
+  mode?: AnswerMode;
+}
+
+const ANSWER_MODES: ReadonlyArray<{ value: AnswerMode; label: string }> = [
+  { value: 'pipeline', label: 'Pipeline' },
+  { value: 'agent', label: 'Agent' },
+];
+
+function isAnswerMode(value: string): value is AnswerMode {
+  return value === 'pipeline' || value === 'agent';
+}
+
+function newStep(
+  step: number,
+  callId: string,
+  tool: string,
+  args: unknown,
+): AgentStep {
+  return {
+    step,
+    callId,
+    tool,
+    arguments: args,
+    status: 'running',
+    sources: [],
+  };
+}
+
+/** latestRunningStep is the last step with callId that has no result yet. */
+function latestRunningStep(steps: AgentStep[], callId: string): number {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index];
+    if (step.callId === callId && step.status === 'running') return index;
+  }
+  return -1;
+}
+
+function turnScrollRevision(turns: Turn[]): string {
+  return turns
+    .map(
+      (turn) =>
+        `${turn.status}:${turn.answer.length}:${turn.citations.length}:${turn.steps
+          .map(
+            (step) =>
+              `${step.status}:${step.sources.length}:${step.approval?.kind ?? ''}`,
+          )
+          .join(',')}`,
+    )
+    .join('|');
 }
 
 // dense is the server's default, so a follow-up only adds query_rewrite.
@@ -68,7 +138,8 @@ const FAILURE_TOAST = 'answer-failure';
 
 /**
  * AskScreen renders the question form and each question's streamed Pipeline
- * Answer with citation buttons that open the cited Chunk in a source panel.
+ * or Agent Answer, with citation buttons that open the cited Chunk in a
+ * source panel and Tool Approval cards inside an Agent Answer's steps.
  */
 export function AskScreen({
   apiKey,
@@ -79,6 +150,7 @@ export function AskScreen({
   const [turns, setTurns] = useState<Turn[]>([]);
   const [question, setQuestion] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [mode, setMode] = useState<AnswerMode>(() => readAnswerMode());
   const [selectedSource, setSelectedSource] = useState<SelectedSource | null>(null);
   const [conversationNotice, setConversationNotice] = useState('');
   const [copiedTurn, setCopiedTurn] = useState<string | null>(null);
@@ -103,12 +175,10 @@ export function AskScreen({
     startNewConversation,
   } = useConversation(apiKey, principal.id);
 
-  const scrollRevision = turns
-    .map((turn) => `${turn.status}:${turn.answer.length}:${turn.citations.length}`)
-    .join('|');
+  const scrollRevision = turnScrollRevision(turns);
   const scrollReset = turns.map((turn) => turn.id).join(',');
-  // The revision changes on tokens, citations or status; the reset changes
-  // when a turn joins the conversation.
+  // The revision changes on tokens, citations, steps or status; the reset
+  // changes when a turn joins the conversation.
   useStickToBottom(answersRef, scrollRevision, scrollReset);
 
   useEffect(() => {
@@ -140,9 +210,80 @@ export function AskScreen({
     );
   }
 
+  function updateApproval(
+    turnId: string,
+    approvalId: string,
+    update: (approval: ToolApprovalPrompt) => ToolApprovalPrompt,
+  ) {
+    updateTurn(turnId, (turn) => ({
+      ...turn,
+      steps: turn.steps.map((step) =>
+        step.approval?.id === approvalId
+          ? { ...step, approval: update(step.approval) }
+          : step,
+      ),
+    }));
+  }
+
+  function toggleSteps(id: string) {
+    updateTurn(id, (turn) => ({ ...turn, stepsOpen: !turn.stepsOpen }));
+  }
+
+  async function resolveApproval(
+    turnId: string,
+    step: AgentStep,
+    decision: ToolApprovalDecision,
+    remember: boolean,
+  ) {
+    const approval = step.approval;
+    if (!approval) return;
+    updateApproval(turnId, approval.id, (current) =>
+      current.kind === 'ended'
+        ? current
+        : { kind: 'deciding', id: current.id, decision, remember },
+    );
+
+    try {
+      const resolved = await resolveToolApproval(
+        apiKey,
+        approval.id,
+        decision,
+        remember,
+      );
+      updateApproval(turnId, approval.id, (current) =>
+        current.kind === 'settled' || current.kind === 'ended'
+          ? current
+          : { kind: 'settled', id: current.id, status: resolved.status },
+      );
+    } catch (err) {
+      if (isUnauthorized(err)) {
+        onUnauthorized();
+        return;
+      }
+      updateApproval(turnId, approval.id, (current) => {
+        if (current.kind === 'settled' || current.kind === 'ended') {
+          return current;
+        }
+        if (isConflict(err)) return { kind: 'unavailable', id: current.id };
+        return {
+          kind: 'failed',
+          id: current.id,
+          decision,
+          remember,
+          message: describeError(err),
+        };
+      });
+    }
+  }
+
   function chooseExample(example: string) {
     setQuestion(example);
     questionRef.current?.focus();
+  }
+
+  function chooseMode(next: AnswerMode) {
+    setMode(next);
+    saveAnswerMode(next);
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -158,6 +299,8 @@ export function AskScreen({
   }
 
   function resetActiveAnswer() {
+    // A pending Tool Approval is abandoned here: the server's gate keeps
+    // waiting until it expires, which is acceptable.
     if (activeTurn.current) settledTurns.current.add(activeTurn.current);
     abortRef.current?.abort();
     abortRef.current = null;
@@ -187,8 +330,7 @@ export function AskScreen({
     id: string,
     status: Exclude<TurnStatus, 'streaming'>,
     message = '',
-    failedQuestion = '',
-    failedIn?: string,
+    retry?: RetryTarget,
   ): boolean {
     if (settledTurns.current.has(id)) return false;
     settledTurns.current.add(id);
@@ -196,6 +338,26 @@ export function AskScreen({
       ...turn,
       status,
       error: status === 'error' ? message : '',
+      stepsOpen: status === 'done' ? false : turn.stepsOpen,
+      steps: turn.steps.map((step) => {
+        const approval = step.approval;
+        if (
+          !approval ||
+          approval.kind === 'settled' ||
+          approval.kind === 'unavailable' ||
+          approval.kind === 'ended'
+        ) {
+          return step;
+        }
+        return {
+          ...step,
+          approval: {
+            kind: 'ended',
+            id: approval.id,
+            reason: status === 'stopped' ? 'stopped' : 'answer-ended',
+          },
+        };
+      }),
     }));
 
     if (status === 'done') {
@@ -208,20 +370,25 @@ export function AskScreen({
         id: FAILURE_TOAST,
         action: {
           label: 'Retry',
-          onClick: () => retryAnswer(failedQuestion, failedIn),
+          onClick: () => retryAnswer(retry),
         },
       });
     }
     return true;
   }
 
-  function retryAnswer(failedQuestion: string, failedIn?: string) {
+  function retryAnswer(target?: RetryTarget) {
+    if (!target) return;
     const open = openConversationId.current;
-    if (failedIn ? open !== failedIn : open !== null) {
+    if (
+      target.conversationId
+        ? open !== target.conversationId
+        : open !== null
+    ) {
       toast.dismiss(FAILURE_TOAST);
       return;
     }
-    void submitQuestion(failedQuestion);
+    void submitQuestion(target.question, target.mode);
   }
 
   async function loadRewrittenQuery(
@@ -259,7 +426,7 @@ export function AskScreen({
     }
   }
 
-  async function submitQuestion(text = question) {
+  async function submitQuestion(text = question, askedMode: AnswerMode = mode) {
     const trimmed = text.trim();
     if (!trimmed || abortRef.current) return;
 
@@ -274,6 +441,9 @@ export function AskScreen({
         citations: [],
         status: 'streaming',
         error: '',
+        mode: askedMode,
+        steps: [],
+        stepsOpen: true,
       },
     ]);
     setQuestion('');
@@ -300,6 +470,68 @@ export function AskScreen({
         trimmed,
         apiKey,
         {
+          onToolCall: (call: ToolCallEvent) => {
+            if (settledTurns.current.has(id)) return;
+            updateTurn(id, (turn) => ({
+              ...turn,
+              stepsOpen: true,
+              steps: [
+                ...turn.steps,
+                newStep(call.step, call.call_id, call.tool, call.arguments),
+              ],
+            }));
+            announce(`Calling ${call.tool}`);
+          },
+          onToolApproval: (approval: ToolApprovalEvent) => {
+            if (settledTurns.current.has(id)) return;
+            updateTurn(id, (turn) => {
+              const index = latestRunningStep(turn.steps, approval.call_id);
+              if (index === -1) return turn;
+              return {
+                ...turn,
+                stepsOpen: true,
+                steps: turn.steps.map((step, at) => {
+                  if (at !== index) return step;
+                  const pending: ToolApprovalPrompt = {
+                    kind: 'pending',
+                    id: approval.approval_id,
+                    expiresAt: approval.expires_at,
+                    timed: Date.parse(approval.expires_at) > Date.now(),
+                  };
+                  return { ...step, approval: pending };
+                }),
+              };
+            });
+            announce(`Tool approval needed: ${approval.tool}`);
+          },
+          onToolApprovalResolved: (resolved: ToolApprovalResolvedEvent) => {
+            if (settledTurns.current.has(id)) return;
+            updateApproval(id, resolved.approval_id, (approval) => ({
+              kind: 'settled',
+              id: approval.id,
+              status: resolved.status,
+            }));
+          },
+          onToolResult: (result: ToolResultEvent) => {
+            if (settledTurns.current.has(id)) return;
+            updateTurn(id, (turn) => {
+              const index = latestRunningStep(turn.steps, result.call_id);
+              if (index === -1) return turn;
+              return {
+                ...turn,
+                steps: turn.steps.map((step, at) =>
+                  at === index
+                    ? {
+                        ...step,
+                        status: result.error ? 'error' : 'done',
+                        sources: result.sources,
+                        error: result.error,
+                      }
+                    : step,
+                ),
+              };
+            });
+          },
           onToken: (delta) => {
             if (settledTurns.current.has(id)) return;
             updateTurn(id, (turn) => ({ ...turn, answer: turn.answer + delta }));
@@ -319,12 +551,18 @@ export function AskScreen({
             void loadRewrittenQuery(id, askedIn, trimmed);
           },
           onError: (message) => {
-            settleTurn(id, 'error', message, trimmed, askedIn);
+            settleTurn(id, 'error', message, {
+              question: trimmed,
+              conversationId: askedIn,
+              mode: askedMode,
+            });
           },
         },
         {
           conversationId: askedIn,
-          retrievalConfig: FOLLOW_UP_RETRIEVAL,
+          retrievalConfig:
+            askedMode === 'pipeline' ? FOLLOW_UP_RETRIEVAL : undefined,
+          mode: askedMode,
           signal: controller.signal,
         },
       );
@@ -338,22 +576,18 @@ export function AskScreen({
         settledTurns.current.add(id);
         dropConversation(conversationId, CONVERSATION_GONE_NOTICE);
       } else {
-        settleTurn(
-          id,
-          'error',
-          describeError(err),
-          trimmed,
-          conversationId ?? undefined,
-        );
+        settleTurn(id, 'error', describeError(err), {
+          question: trimmed,
+          conversationId: conversationId ?? undefined,
+          mode: askedMode,
+        });
       }
     } finally {
-      settleTurn(
-        id,
-        'error',
-        STREAM_ENDED,
-        trimmed,
-        conversationId ?? undefined,
-      );
+      settleTurn(id, 'error', STREAM_ENDED, {
+        question: trimmed,
+        conversationId: conversationId ?? undefined,
+        mode: askedMode,
+      });
       if (abortRef.current === controller) {
         abortRef.current = null;
         setStreaming(false);
@@ -378,6 +612,8 @@ export function AskScreen({
           citations: [],
           status: 'done',
           error: '',
+          steps: [],
+          stepsOpen: false,
           withheld: turn.withheld,
           rewrittenQuery: turn.rewritten_query,
           rewriteOpen: false,
@@ -519,6 +755,18 @@ export function AskScreen({
                 T
               </span>
               <div className="min-w-0 flex-1 space-y-3">
+                {turn.steps.length > 0 && (
+                  <AgentSteps
+                    steps={turn.steps}
+                    open={turn.stepsOpen}
+                    active={turn.status === 'streaming'}
+                    onToggle={() => toggleSteps(turn.id)}
+                    onOpenSource={openSource}
+                    onResolveApproval={(step, decision, remember) =>
+                      void resolveApproval(turn.id, step, decision, remember)
+                    }
+                  />
+                )}
                 {turn.withheld ? (
                   <p className="text-sm text-muted-foreground">{WITHHELD_NOTICE}</p>
                 ) : (
@@ -588,12 +836,23 @@ export function AskScreen({
                     )}
                   </div>
                 )}
-                {turn.status === 'streaming' && !turn.answer && (
-                  <LoadingSkeleton
-                    label="Searching…"
-                    lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
-                  />
-                )}
+                {turn.status === 'streaming' &&
+                  !turn.answer &&
+                  turn.steps.length === 0 && (
+                    <LoadingSkeleton
+                      label="Searching…"
+                      lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
+                    />
+                  )}
+                {turn.status === 'streaming' &&
+                  !turn.answer &&
+                  turn.steps.length > 0 &&
+                  turn.steps.every((step) => step.status !== 'running') && (
+                    <LoadingSkeleton
+                      label="Writing the answer…"
+                      lines={['h-3 w-2/3', 'h-3 w-full']}
+                    />
+                  )}
                 {turn.status === 'error' && (
                   <div className="space-y-2">
                     <p className="text-sm break-words text-destructive" role="alert">
@@ -604,7 +863,11 @@ export function AskScreen({
                       variant="outline"
                       size="xs"
                       onClick={() =>
-                        retryAnswer(turn.question, turn.conversationId)
+                        retryAnswer({
+                          question: turn.question,
+                          conversationId: turn.conversationId,
+                          mode: turn.mode,
+                        })
                       }
                     >
                       Retry
@@ -626,6 +889,23 @@ export function AskScreen({
             Question
           </Label>
           <div className="relative">
+            <ToggleGroup
+              type="single"
+              value={mode}
+              onValueChange={(value) => {
+                if (isAnswerMode(value)) chooseMode(value);
+              }}
+              aria-label="Kind of answer"
+              variant="outline"
+              size="sm"
+              className="absolute bottom-2 left-2 z-10 bg-background/95"
+            >
+              {ANSWER_MODES.map((option) => (
+                <ToggleGroupItem key={option.value} value={option.value}>
+                  {option.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
             <Textarea
               id="question"
               ref={questionRef}

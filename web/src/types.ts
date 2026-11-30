@@ -90,6 +90,104 @@ export interface RetrievalConfig {
   techniques: RetrievalTechnique[];
 }
 
+/** AnswerMode selects a Pipeline Answer or an Agent Answer. */
+export type AnswerMode = 'pipeline' | 'agent';
+
+/** ToolApprovalStatus is where one Tool Approval stands. */
+export type ToolApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+/** ToolApprovalDecision is how a Principal answers a Tool Approval. */
+export type ToolApprovalDecision = 'approve' | 'reject';
+
+/** ToolApproval is one stored Tool Approval, as the API returns it. */
+export interface ToolApproval {
+  id: string;
+  answer_id: string;
+  conversation_id: string | null;
+  call_id: string;
+  tool: string;
+  arguments: unknown;
+  status: ToolApprovalStatus;
+  remember: boolean;
+  created_at: string;
+  expires_at: string;
+  resolved_at: string | null;
+}
+
+/** ResolvedToolApproval is a Tool Approval POST /tool-approvals/{id} settles. */
+export type ResolvedToolApproval = ToolApproval & {
+  status: Exclude<ToolApprovalStatus, 'pending'>;
+};
+
+/** ToolCallEvent is one tool call of an Agent Answer as it starts. */
+export interface ToolCallEvent {
+  step: number;
+  call_id: string;
+  tool: string;
+  arguments: unknown;
+}
+
+/** ToolApprovalEvent is one External Tool call waiting for a Tool Approval. */
+export interface ToolApprovalEvent {
+  approval_id: string;
+  step: number;
+  call_id: string;
+  tool: string;
+  arguments: unknown;
+  expires_at: string;
+}
+
+/** ToolApprovalResolvedEvent is one Tool Approval the turn has settled. */
+export interface ToolApprovalResolvedEvent {
+  approval_id: string;
+  call_id: string;
+  status: Exclude<ToolApprovalStatus, 'pending'>;
+}
+
+/** ToolResultEvent is one tool call of an Agent Answer as it ends. */
+export interface ToolResultEvent {
+  step: number;
+  call_id: string;
+  tool: string;
+  sources: Citation[];
+  error?: string;
+}
+
+/** AgentStepStatus is where one tool call of an Agent Answer stands. */
+export type AgentStepStatus = 'running' | 'done' | 'error';
+
+/** ToolApprovalPrompt is the state of one Tool Approval card. */
+export type ToolApprovalPrompt =
+  | { kind: 'pending'; id: string; expiresAt: string; timed: boolean }
+  | {
+      kind: 'deciding';
+      id: string;
+      decision: ToolApprovalDecision;
+      remember: boolean;
+    }
+  | {
+      kind: 'failed';
+      id: string;
+      decision: ToolApprovalDecision;
+      remember: boolean;
+      message: string;
+    }
+  | { kind: 'settled'; id: string; status: Exclude<ToolApprovalStatus, 'pending'> }
+  | { kind: 'unavailable'; id: string }
+  | { kind: 'ended'; id: string; reason: 'stopped' | 'answer-ended' };
+
+/** AgentStep is one tool call of an Agent Answer and what came of it. */
+export interface AgentStep {
+  step: number;
+  callId: string;
+  tool: string;
+  arguments: unknown;
+  status: AgentStepStatus;
+  sources: Citation[];
+  error?: string;
+  approval?: ToolApprovalPrompt;
+}
+
 /** ConversationTurn is one question asked in a Conversation and its answer. */
 export interface ConversationTurn {
   seq: number;
