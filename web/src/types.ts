@@ -75,6 +75,44 @@ export interface IngestEvent {
   created_at: string;
 }
 
+/** RetrievalTechnique is one way of finding evidence the server can switch on. */
+export type RetrievalTechnique =
+  | 'dense'
+  | 'bm25'
+  | 'rerank'
+  | 'parent_child'
+  | 'query_rewrite'
+  | 'query_decomposition'
+  | 'hyde';
+
+/** RetrievalConfig is a named combination of Retrieval Techniques switched on. */
+export interface RetrievalConfig {
+  techniques: RetrievalTechnique[];
+}
+
+/** ConversationTurn is one question asked in a Conversation and its answer. */
+export interface ConversationTurn {
+  seq: number;
+  question: string;
+  rewritten_query?: string;
+  answer: string;
+  withheld?: boolean;
+  created_at: string;
+}
+
+/** Conversation is one Principal's ordered question and answer turns. */
+export interface Conversation {
+  id: string;
+  created_at: string;
+  turns: ConversationTurn[];
+}
+
+/** ConversationCreated is the new Conversation POST /conversations returns. */
+export interface ConversationCreated {
+  id: string;
+  created_at: string;
+}
+
 /** SelectedSource is the citation the source panel is showing. */
 export interface SelectedSource {
   marker: number;

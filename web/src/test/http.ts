@@ -62,3 +62,12 @@ export function stubFetch() {
   vi.stubGlobal('fetch', mock);
   return mock;
 }
+
+/** Returns a promise and the resolve function a test settles it with. */
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}

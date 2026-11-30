@@ -1,12 +1,15 @@
 import type {
   Chunk,
   Citation,
+  Conversation,
+  ConversationCreated,
   DocumentAccessList,
   DocumentInfo,
   DocumentRow,
   IngestEvent,
   IngestEventType,
   Principal,
+  RetrievalConfig,
 } from '../types';
 import { SSEParser, type SSEEvent } from './sse';
 
@@ -142,6 +145,19 @@ async function getJSON<T>(path: string, key: string): Promise<T> {
   return dataFromBody<T>(await readBody(response));
 }
 
+async function postJSON<T>(path: string, key: string, body: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await errorFromResponse(response);
+  return dataFromBody<T>(await readBody(response));
+}
+
 /** Returns the Principal the API key belongs to, as GET /me answers it. */
 export function getMe(key: string): Promise<Principal> {
   return getJSON<Principal>('/api/me', key);
@@ -155,6 +171,19 @@ export function getChunk(key: string, chunkId: string): Promise<Chunk> {
 /** Returns one readable Document's metadata by id, or throws a 404 ApiError. */
 export function getDocument(key: string, documentId: string): Promise<DocumentInfo> {
   return getJSON<DocumentInfo>(`/api/documents/${encodeURIComponent(documentId)}`, key);
+}
+
+/** Creates a Conversation owned by the caller for a follow-up question series. */
+export function createConversation(key: string): Promise<ConversationCreated> {
+  return postJSON<ConversationCreated>('/api/conversations', key, {});
+}
+
+/** Returns the caller's Conversation with its turns, or throws a 404 ApiError. */
+export function getConversation(key: string, conversationId: string): Promise<Conversation> {
+  return getJSON<Conversation>(
+    `/api/conversations/${encodeURIComponent(conversationId)}`,
+    key,
+  );
 }
 
 /** DocumentPage is one page of the Documents the caller can read. */
@@ -261,6 +290,16 @@ export async function getFigure(
   return response.blob();
 }
 
+/** AnswerOptions asks an answer to continue a Conversation with a Retrieval Config. */
+export interface AnswerOptions {
+  /** conversationId carries the Conversation's history and records the turn. */
+  conversationId?: string;
+  /** retrievalConfig names the Retrieval Techniques the answer runs. */
+  retrievalConfig?: RetrievalConfig;
+  /** signal aborts the answer request. */
+  signal?: AbortSignal;
+}
+
 /** AnswerHandlers receives the Answer Events of one streamed Pipeline Answer. */
 export interface AnswerHandlers {
   /** onToken receives one raw model delta to append to the answer. */
@@ -334,8 +373,12 @@ export async function streamAnswer(
   question: string,
   key: string,
   handlers: AnswerHandlers,
-  signal?: AbortSignal,
+  options?: AnswerOptions,
 ): Promise<void> {
+  const body: Record<string, unknown> = { query: question, debug: false };
+  if (options?.conversationId) body.conversation_id = options.conversationId;
+  if (options?.retrievalConfig) body.retrieval_config = options.retrievalConfig;
+
   const response = await fetch('/api/answer', {
     method: 'POST',
     headers: {
@@ -343,8 +386,8 @@ export async function streamAnswer(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ query: question, debug: false }),
-    signal,
+    body: JSON.stringify(body),
+    signal: options?.signal,
   });
   if (!response.ok) throw await errorFromResponse(response);
 

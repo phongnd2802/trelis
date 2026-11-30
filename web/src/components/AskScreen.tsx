@@ -1,16 +1,27 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { ArrowUp, Square, User } from 'lucide-react';
+import { ArrowUp, Plus, Square, User } from 'lucide-react';
 
 import {
   describeError,
+  getConversation,
   isAbortError,
+  isNotFound,
   isUnauthorized,
   streamAnswer,
 } from '../api/client';
+import { CONVERSATION_GONE_NOTICE } from '../conversations';
 import { useSources } from '../sources';
-import type { Citation, OpenSource, Principal, SelectedSource } from '../types';
+import type {
+  Citation,
+  OpenSource,
+  Principal,
+  RetrievalConfig,
+  SelectedSource,
+} from '../types';
+import { useConversation } from '../useConversation';
 import { AppShell } from './AppShell';
 import { ChunkPanel } from './ChunkPanel';
+import { ConversationsSidebar } from './ConversationsSidebar';
 import { DocumentsSidebar } from './DocumentsSidebar';
 import { Markdown } from './Markdown';
 import { SourceCards } from './SourceCards';
@@ -34,7 +45,18 @@ interface Turn {
   citations: Citation[];
   status: TurnStatus;
   error: string;
+  withheld?: boolean;
+  rewrittenQuery?: string;
+  rewriteOpen?: boolean;
 }
+
+// dense is the server's default, so a follow-up only adds query_rewrite.
+const FOLLOW_UP_RETRIEVAL: RetrievalConfig = {
+  techniques: ['dense', 'query_rewrite'],
+};
+
+const WITHHELD_NOTICE =
+  'This answer is withheld because you can no longer read one of its sources.';
 
 /**
  * AskScreen renders the question form and each question's streamed Pipeline
@@ -50,10 +72,19 @@ export function AskScreen({
   const [question, setQuestion] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [selectedSource, setSelectedSource] = useState<SelectedSource | null>(null);
+  const [conversationNotice, setConversationNotice] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const sourceButtonRef = useRef<HTMLButtonElement | null>(null);
   const nextId = useRef(0);
   const sources = useSources(apiKey, onUnauthorized);
+  const {
+    conversationId,
+    conversations,
+    ensureConversation,
+    openConversation,
+    forgetConversation,
+    startNewConversation,
+  } = useConversation(apiKey, principal.id);
 
   useEffect(() => {
     if (selectedSource) return;
@@ -85,6 +116,48 @@ export function AskScreen({
     submitQuestion();
   }
 
+  function resetActiveAnswer() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setSelectedSource(null);
+  }
+
+  function dropConversation(id: string, notice: string) {
+    if (!forgetConversation(id)) return;
+    resetActiveAnswer();
+    setTurns([]);
+    setConversationNotice(notice);
+  }
+
+  function handleConversationGone(id: string) {
+    // The sidebar shows its own notice for a Conversation it could not reopen.
+    dropConversation(id, '');
+  }
+
+  async function loadRewrittenQuery(
+    turnId: string,
+    conversation: string,
+    question: string,
+  ) {
+    try {
+      const loaded = await getConversation(apiKey, conversation);
+      const recorded = [...loaded.turns]
+        .reverse()
+        .find((turn) => turn.question.trim() === question.trim());
+      const rewritten = recorded?.rewritten_query;
+      if (rewritten && rewritten.trim() !== question.trim()) {
+        updateTurn(turnId, (turn) => ({ ...turn, rewrittenQuery: rewritten }));
+      }
+    } catch (err) {
+      if (isUnauthorized(err)) {
+        onUnauthorized();
+      } else if (isNotFound(err)) {
+        dropConversation(conversation, CONVERSATION_GONE_NOTICE);
+      }
+    }
+  }
+
   async function submitQuestion() {
     const text = question.trim();
     if (!text || streaming) return;
@@ -107,7 +180,14 @@ export function AskScreen({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    let conversationId: string | null = null;
     try {
+      conversationId = await ensureConversation(text);
+      if (!conversationId || controller.signal.aborted) return;
+
+      const askedIn = conversationId;
+      setConversationNotice('');
+
       await streamAnswer(
         text,
         apiKey,
@@ -124,18 +204,25 @@ export function AskScreen({
           },
           onDone: (answer) => {
             updateTurn(id, (turn) => ({ ...turn, answer, status: 'done' }));
+            void loadRewrittenQuery(id, askedIn, text);
           },
           onError: (message) => {
             updateTurn(id, (turn) => ({ ...turn, status: 'error', error: message }));
           },
         },
-        controller.signal,
+        {
+          conversationId: askedIn,
+          retrievalConfig: FOLLOW_UP_RETRIEVAL,
+          signal: controller.signal,
+        },
       );
     } catch (err) {
       if (isAbortError(err)) {
         updateTurn(id, (turn) => ({ ...turn, status: 'stopped' }));
       } else if (isUnauthorized(err)) {
         onUnauthorized();
+      } else if (isNotFound(err) && conversationId) {
+        dropConversation(conversationId, CONVERSATION_GONE_NOTICE);
       } else {
         updateTurn(id, (turn) => ({
           ...turn,
@@ -156,6 +243,41 @@ export function AskScreen({
     }
   }
 
+  async function handleOpenConversation(id: string) {
+    const conversation = await openConversation(id);
+    if (!conversation) return false;
+
+    resetActiveAnswer();
+    setTurns(
+      conversation.turns.map(
+        (turn): Turn => ({
+          id: String(++nextId.current),
+          question: turn.question,
+          answer: turn.answer,
+          citations: [],
+          status: 'done',
+          error: '',
+          withheld: turn.withheld,
+          rewrittenQuery: turn.rewritten_query,
+          rewriteOpen: false,
+        }),
+      ),
+    );
+    setConversationNotice('');
+    return true;
+  }
+
+  function handleNewConversation() {
+    resetActiveAnswer();
+    setTurns([]);
+    startNewConversation();
+    setConversationNotice('');
+  }
+
+  function toggleRewrittenQuery(id: string) {
+    updateTurn(id, (turn) => ({ ...turn, rewriteOpen: !turn.rewriteOpen }));
+  }
+
   function handleStop() {
     abortRef.current?.abort();
   }
@@ -165,11 +287,32 @@ export function AskScreen({
       principalName={principal.name}
       onSignOut={onSignOut}
       sidebarContent={
-        <DocumentsSidebar
-          apiKey={apiKey}
-          principal={principal}
-          onUnauthorized={onUnauthorized}
-        />
+        <>
+          <ConversationsSidebar
+            conversations={conversations}
+            activeId={conversationId}
+            onOpen={handleOpenConversation}
+            onNew={handleNewConversation}
+            onGone={handleConversationGone}
+            onUnauthorized={onUnauthorized}
+          />
+          <DocumentsSidebar
+            apiKey={apiKey}
+            principal={principal}
+            onUnauthorized={onUnauthorized}
+          />
+        </>
+      }
+      headerAction={
+        <Button
+          variant="outline"
+          size="sm"
+          className="md:hidden"
+          onClick={handleNewConversation}
+        >
+          <Plus />
+          New conversation
+        </Button>
       }
       sourcePanel={
         selectedSource && (
@@ -184,6 +327,14 @@ export function AskScreen({
       }
     >
       <section className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 overflow-y-auto px-4 py-6">
+        {conversationNotice && (
+          <p
+            role="status"
+            className="rounded-md border border-dashed bg-muted/40 px-3 py-2 text-sm text-muted-foreground"
+          >
+            {conversationNotice}
+          </p>
+        )}
         {turns.length === 0 && (
           <p className="my-auto text-center text-muted-foreground">
             Ask a question about the Documents you can read.
@@ -210,14 +361,18 @@ export function AskScreen({
                 T
               </span>
               <div className="min-w-0 flex-1 space-y-3">
-                {turn.answer && (
-                  <Markdown
-                    citations={turn.citations}
-                    sources={sources}
-                    onOpenSource={openSource}
-                  >
-                    {turn.answer}
-                  </Markdown>
+                {turn.withheld ? (
+                  <p className="text-sm text-muted-foreground">{WITHHELD_NOTICE}</p>
+                ) : (
+                  turn.answer && (
+                    <Markdown
+                      citations={turn.citations}
+                      sources={sources}
+                      onOpenSource={openSource}
+                    >
+                      {turn.answer}
+                    </Markdown>
+                  )
                 )}
                 {turn.citations.length > 0 && (
                   <SourceCards
@@ -225,6 +380,26 @@ export function AskScreen({
                     sources={sources}
                     onOpenSource={openSource}
                   />
+                )}
+                {turn.rewrittenQuery && turn.rewrittenQuery !== turn.question && (
+                  <div className="space-y-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      aria-expanded={Boolean(turn.rewriteOpen)}
+                      onClick={() => toggleRewrittenQuery(turn.id)}
+                    >
+                      {turn.rewriteOpen
+                        ? 'Hide rewritten query'
+                        : 'Show rewritten query'}
+                    </Button>
+                    {turn.rewriteOpen && (
+                      <p className="text-sm break-words text-muted-foreground">
+                        Searched for: {turn.rewrittenQuery}
+                      </p>
+                    )}
+                  </div>
                 )}
                 {turn.status === 'streaming' && !turn.answer && (
                   <p className="text-sm text-muted-foreground">Searching…</p>

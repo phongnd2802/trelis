@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  deferred,
   jsonResponse,
   sseFrame,
   sseResponse,
@@ -37,14 +38,6 @@ function documentRow(id: string, overrides: Partial<DocumentRow> = {}): Document
     updated_at: '2026-01-01T00:00:00Z',
     ...overrides,
   };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
 }
 
 function noContent(): Response {

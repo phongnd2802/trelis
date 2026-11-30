@@ -3,8 +3,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
 import type { IngestEvent } from '../types';
 import {
+  createConversation,
   DuplicateDocumentError,
+  getConversation,
+  isNotFound,
   listDocuments,
+  streamAnswer,
   streamIngestEvents,
   uploadDocument,
 } from './client';
@@ -140,6 +144,127 @@ describe('uploadDocument', () => {
     ).rejects.toThrow('Invalid access list: principal ghost not found');
   });
 });
+
+describe('createConversation', () => {
+  it('posts an empty body and returns the new Conversation', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        {
+          success: true,
+          data: { id: 'conversation-1', created_at: '2026-01-01T00:00:00Z' },
+        },
+        201,
+      ),
+    );
+
+    const created = await createConversation('secret');
+
+    expect(created).toEqual({
+      id: 'conversation-1',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(fetchMock).toHaveBeenCalledWith('/api/conversations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer secret',
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+  });
+
+  it('shows the server message when creation fails', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1006, message: 'The store is unavailable.' } },
+        500,
+      ),
+    );
+
+    await expect(createConversation('secret')).rejects.toThrow(
+      'The store is unavailable.',
+    );
+  });
+});
+
+describe('getConversation', () => {
+  it('returns the Conversation with its turns', async () => {
+    const conversation = {
+      id: 'conversation-1',
+      created_at: '2026-01-01T00:00:00Z',
+      turns: [
+        {
+          seq: 1,
+          question: 'What is the rate?',
+          rewritten_query: 'What is the tax rate?',
+          answer: 'Ten percent.',
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+    };
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true, data: conversation }));
+
+    const read = await getConversation('secret', 'conversation-1');
+
+    expect(read).toEqual(conversation);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/conversations/conversation-1',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('reports an unknown Conversation as a 404', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1004, message: 'conversation not found' } },
+        404,
+      ),
+    );
+
+    const failure = await getConversation('secret', 'missing').catch(
+      (error: unknown) => error,
+    );
+
+    expect(isNotFound(failure)).toBe(true);
+    expect(failure).toMatchObject({ message: 'conversation not found' });
+  });
+});
+
+describe('streamAnswer', () => {
+  function closeAndWait(stream: ReturnType<typeof sseResponse>, done: Promise<void>) {
+    stream.close();
+    return done;
+  }
+
+  it('sends the Conversation and Retrieval Config when given', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+
+    await closeAndWait(
+      stream,
+      streamAnswer('And in 2024?', 'secret', {}, {
+        conversationId: 'conversation-1',
+        retrievalConfig: { techniques: ['dense', 'query_rewrite'] },
+      }),
+    );
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: 'And in 2024?',
+      debug: false,
+      conversation_id: 'conversation-1',
+      retrieval_config: { techniques: ['dense', 'query_rewrite'] },
+    });
+  });
+
+  });
 
 describe('streamIngestEvents', () => {
   it('dispatches every event type and stops at the terminal event', async () => {

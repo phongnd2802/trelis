@@ -26,6 +26,7 @@ interface AppShellProps {
   principalName: string;
   onSignOut: () => void;
   sidebarContent?: ReactNode;
+  headerAction?: ReactNode;
   sourcePanel?: ReactNode;
   children: ReactNode;
 }
@@ -78,6 +79,7 @@ export function AppShell({
   principalName,
   onSignOut,
   sidebarContent,
+  headerAction,
   sourcePanel,
   children,
 }: AppShellProps) {
@@ -117,6 +119,9 @@ export function AppShell({
         <header className="flex h-14 shrink-0 items-center gap-2 border-b px-3">
           <SidebarTrigger />
           <h1 className="text-sm font-medium md:hidden">Trelis</h1>
+          {headerAction && (
+            <div className="ml-auto flex items-center gap-2">{headerAction}</div>
+          )}
         </header>
         <div className="flex min-h-0 flex-1 flex-col">{children}</div>
       </SidebarInset>
