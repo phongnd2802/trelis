@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev stack-up dev-up dev-down clean
+.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev stack-up dev-up dev-down langfuse-up langfuse-down clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -28,6 +28,8 @@ help:
 	@echo "  dev-up       start only the dependencies (compose.dev.yaml) for \`make dev\`, and wait"
 	@echo "  dev-down     stop the local stack (dev or full), keeping its volumes"
 	@echo "  stack-up     full stack (compose.yaml, builds trelis) and wait; on failure print the broken services' logs"
+	@echo "  langfuse-up  self-hosted Langfuse on http://localhost:3300 (compose.langfuse.yaml); \`make dev\` then exports traces to it"
+	@echo "  langfuse-down  stop the self-hosted Langfuse, keeping its volumes"
 	@echo "  clean        remove bin/ and Rust build output"
 
 # The archive is a ~30 MB build artifact and is git-ignored, see
@@ -44,12 +46,15 @@ build-lite:
 # Runs the service from the repo root, so the default -config path
 # (config/trelis.yaml) resolves. Builds the anydoc archive first if missing.
 # Exports .local/models.env (gitignored) when it exists, so model roles and
-# their keys (TRELIS_MODELS_*) stay out of the tracked config file.
+# their keys (TRELIS_MODELS_*) stay out of the tracked config file, and
+# .local/tracing.env (written by `make langfuse-up`) when it exists, so traces
+# go to the self-hosted Langfuse.
 ANYDOC_ARCHIVE := third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a
 
 dev:
 	@test -f $(ANYDOC_ARCHIVE) || $(MAKE) anydoc-lib
 	@if [ -f .local/models.env ]; then set -a; . ./.local/models.env; set +a; fi; \
+	if [ -f .local/tracing.env ]; then set -a; . ./.local/tracing.env; set +a; fi; \
 	CGO_ENABLED=1 go run -tags anydoc ./cmd/server $(ARGS)
 
 # The Postgres-backed tests skip themselves when TRELIS_TEST_POSTGRES_DSN is
@@ -144,6 +149,16 @@ dev-up:
 # trelis container left by `make stack-up` instead of orphaning it.
 dev-down:
 	docker compose down
+
+# Its own compose project, so dev-down leaves it running. The script writes
+# .local/langfuse.env and .local/tracing.env on first run (ADR-0014).
+langfuse-up:
+	./scripts/langfuse-up.sh
+
+langfuse-down:
+	@if [ -f .local/langfuse.env ]; then \
+		docker compose -f compose.langfuse.yaml --env-file .local/langfuse.env down; \
+	else echo "langfuse-down: no .local/langfuse.env, nothing was started"; fi
 
 clean:
 	rm -rf $(BIN_DIR) third_party/anydoc-go/target third_party/anydoc-go/patched-anydoc
