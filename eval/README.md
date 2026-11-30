@@ -483,7 +483,10 @@ uv run --project eval trelis-eval report eval/baselines
 `report` accepts results files or a directory of `*.jsonl` (sorted by name),
 writes `eval/reports/ablation-matrix.md` and `ablation-matrix.html`, and prints
 both paths. `--seed` (default 1) and `--resamples` (default 10,000) control the
-bootstrap; `--out-dir` chooses another directory. `--prices PATH` names the
+bootstrap; `--out-dir` chooses another directory. A report already in the
+target directory that was built from another Golden Set is not replaced: give a
+subdirectory of `eval/baselines` its own `--out-dir`, or pass `--force` to
+replace it. `--prices PATH` names the
 price table (default `eval/prices.toml` when it exists; a missing file given
 explicitly is an error). `--labels FILE` (repeatable) adds the Judge
 calibration section described above. It needs no running Trelis. The report

@@ -1,0 +1,4 @@
+# Ripgrep and other tools that read .ignore skip these. Qwen keeps
+# throwaway worktrees and session state here, and their stale copies of
+# the repo would otherwise show up in every search.
+/.qwen/
