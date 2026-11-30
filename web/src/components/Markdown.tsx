@@ -15,6 +15,7 @@ interface MarkdownProps {
   sources: SourceCache;
   onOpenSource?: OpenSource;
   cursor?: boolean;
+  hoverPreview?: boolean;
   className?: string;
 }
 
@@ -94,6 +95,7 @@ export function Markdown({
   sources,
   onOpenSource,
   cursor = false,
+  hoverPreview = true,
   className,
 }: MarkdownProps) {
   const components = useMemo<Components>(
@@ -126,11 +128,12 @@ export function Markdown({
             label={typeof attributes.children === 'string' ? attributes.children : ''}
             sources={sources}
             onOpenSource={onOpenSource}
+            hoverPreview={hoverPreview}
           />
         );
       },
     }),
-    [onOpenSource, sources],
+    [hoverPreview, onOpenSource, sources],
   );
 
   const remarkPlugins = useMemo<NonNullable<Options['remarkPlugins']>>(() => {

@@ -51,6 +51,8 @@ globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
 
 beforeEach(() => {
   localStorage.clear();
+  // A test that navigates must not decide the path the next one opens on.
+  window.history.replaceState(null, '', '/');
   Object.defineProperty(window, 'innerWidth', {
     configurable: true,
     writable: true,

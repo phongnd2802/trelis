@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { describeError, getMe, isUnauthorized } from './api/client';
-import { AskScreen } from './components/AskScreen';
 import { KeyScreen } from './components/KeyScreen';
+import { Workspace } from './components/Workspace';
 import { clearApiKey, readApiKey } from './storage';
 import { useTheme } from './theme';
 import type { Principal } from './types';
@@ -80,7 +80,7 @@ export function App() {
   }
   if (apiKey && principal) {
     return (
-      <AskScreen
+      <Workspace
         apiKey={apiKey}
         principal={principal}
         onSignOut={handleSignOut}

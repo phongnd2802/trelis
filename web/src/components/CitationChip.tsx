@@ -18,6 +18,7 @@ interface CitationChipProps {
   label: string;
   sources: SourceCache;
   onOpenSource?: OpenSource;
+  hoverPreview?: boolean;
 }
 
 /** CitationPreview is the hover card's loading, preview or unavailable state. */
@@ -72,6 +73,7 @@ export function CitationChip({
   label,
   sources,
   onOpenSource,
+  hoverPreview = true,
 }: CitationChipProps) {
   const isMobile = useIsMobile();
   const chip = (
@@ -87,7 +89,7 @@ export function CitationChip({
     </Button>
   );
 
-  if (isMobile) return chip;
+  if (isMobile || !hoverPreview) return chip;
 
   return (
     <HoverCard openDelay={200} closeDelay={100}>
