@@ -3,18 +3,12 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
-
-	"github.com/phongnd2802/trelis/internal/logger"
-	"github.com/phongnd2802/trelis/internal/mcpclient"
 )
 
 // fakeReconcileService records each pass without blocking the loop.
@@ -79,35 +73,5 @@ func TestLogExit(t *testing.T) {
 	}
 	if got := entry.ContextMap()["error"]; got != failure.Error() {
 		t.Errorf("error field = %v, want %q", got, failure)
-	}
-}
-
-func TestLogMCPFailureLogsOnlyAFixedCause(t *testing.T) {
-	const marker = "server-controlled-marker"
-	core, observed := observer.New(zapcore.WarnLevel)
-	ctx := logger.WithContext(context.Background(), zap.New(core))
-
-	logMCPFailure(ctx, "mcp: server skipped", "docs",
-		&jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: marker})
-
-	entries := observed.All()
-	if len(entries) != 1 {
-		t.Fatalf("log entries = %d, want one warning", len(entries))
-	}
-	if entries[0].Message != "mcp: server skipped" {
-		t.Errorf("log message = %q, want the fixed skip message", entries[0].Message)
-	}
-	fields := entries[0].ContextMap()
-	if fields["server"] != "docs" || fields["cause"] != mcpclient.CauseServerError ||
-		fields["code"] != int64(jsonrpc.CodeInternalError) {
-		t.Errorf("log fields = %v, want the server, server_error and its numeric code", fields)
-	}
-	for key, value := range fields {
-		if strings.Contains(key, marker) || strings.Contains(fmt.Sprint(value), marker) {
-			t.Errorf("log field %q = %v carries the server's message", key, value)
-		}
-	}
-	if strings.Contains(entries[0].Message, marker) {
-		t.Errorf("log message %q carries the server's message", entries[0].Message)
 	}
 }

@@ -42,9 +42,15 @@ const (
 	restrictedDocumentBlockedMessage = "External Tools are blocked for the rest of this answer because it read a Restricted Document"
 )
 
-// Engine runs the ReAct loop of an Agent Answer over one tool registry.
+// Engine runs the ReAct loop of an Agent Answer over the built-in tools and
+// the External Tools the answer snapshots when it begins.
 type Engine struct {
-	registry *Registry
+	// builtins are the tools every answer offers, such as chunk_search and
+	// document_read.
+	builtins *Registry
+	// external supplies the External Tools connected when an answer begins.
+	// A nil source offers only the built-in tools.
+	external interfaces.ExternalToolSource
 	chat     interfaces.ToolCaller
 	// maxSteps is how many chat calls may offer tools before one forced call
 	// with none asks for an answer from what was found.
@@ -59,6 +65,12 @@ type Engine struct {
 
 // EngineOption configures an Engine.
 type EngineOption func(*Engine)
+
+// WithExternalTools wires the source of the External Tools an Agent Answer
+// may call. Without it an answer offers only the built-in tools.
+func WithExternalTools(source interfaces.ExternalToolSource) EngineOption {
+	return func(e *Engine) { e.external = source }
+}
 
 // WithRestrictedDocumentChecker wires the check that blocks External Tools
 // after an Agent Answer reads a Restricted Document (ADR-0004). Without it a
@@ -77,7 +89,7 @@ func NewEngine(registry *Registry, chat interfaces.ToolCaller, maxSteps int,
 	if maxSteps < 1 {
 		maxSteps = types.AgentMaxStepsDefault
 	}
-	e := &Engine{registry: registry, chat: chat, maxSteps: maxSteps}
+	e := &Engine{builtins: registry, chat: chat, maxSteps: maxSteps}
 	for _, opt := range opts {
 		opt(e)
 	}
@@ -101,9 +113,12 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 	if e.chat == nil {
 		return nil, errors.New("agent answer: no chat model")
 	}
+	registry, release := e.toolRegistry()
 	t := &turn{
 		engine:                e,
 		req:                   req,
+		registry:              registry,
+		release:               release,
 		offerApprovalRequired: offerApprovalRequired,
 		markers:               make(map[uuid.UUID]int),
 		messages: []types.ChatMessage{
@@ -115,12 +130,29 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 	}
 	t.messages = append(t.messages, types.ChatMessage{Role: types.ChatRoleUser, Content: req.Query})
 	if err := t.blockOnRestrictedDocuments(ctx, historySourceDocumentIDs(t.req.History)); err != nil {
+		t.releaseTools()
 		return nil, err
 	}
 	if err := t.call(ctx, true); err != nil {
+		t.releaseTools()
 		return nil, err
 	}
 	return t, nil
+}
+
+// toolRegistry builds the registry one answer uses: the built-in tools plus
+// the External Tools its snapshot took. The release function is nil when
+// there is no External Tool source, or it frees the snapshot once the turn is
+// done.
+func (e *Engine) toolRegistry() (*Registry, func()) {
+	if e.external == nil {
+		return e.builtins, nil
+	}
+	tools, release := e.external.Snapshot()
+	all := make([]interfaces.AgentTool, 0, len(e.builtins.tools)+len(tools))
+	all = append(all, e.builtins.tools...)
+	all = append(all, tools...)
+	return NewRegistry(all...), release
 }
 
 // addHistory puts the prepared Conversation History into the chat messages:
@@ -213,6 +245,13 @@ func historyAnswer(turn types.ConversationTurn) string {
 type turn struct {
 	engine *Engine
 	req    *types.AnswerRequest
+	// registry is this turn's own tools: the built-ins plus the External Tools
+	// its Begin snapshot took. A later save or delete applies to the next
+	// answer, not this one.
+	registry *Registry
+	// release frees the External Tool snapshot; nil when there is no source.
+	// Run calls it once, and Begin calls it on any error before Run starts.
+	release func()
 	// offerApprovalRequired is fixed by Begin: a JSON answer never offers a
 	// tool that needs a Tool Approval, and its later calls must match.
 	offerApprovalRequired bool
@@ -237,11 +276,13 @@ type turn struct {
 // Run executes every remaining step, reporting each tool call, its Tool
 // Approval when one is needed, and its result through observe, and returns the
 // answer once the model replies without a tool call or the step limit forces a
-// tool-free call. gate may be nil only when no offered tool needs an approval;
-// a call that does is refused without running.
+// tool-free call. It must be called exactly once, because it releases the
+// External Tool snapshot Begin took. gate may be nil only when no offered tool
+// needs an approval; a call that does is refused without running.
 func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
 	observe func(types.AgentEvent),
 ) (*types.AgentResult, error) {
+	defer t.releaseTools()
 	for {
 		if t.response == nil {
 			return nil, errors.New("agent answer: no chat reply to continue from")
@@ -279,14 +320,23 @@ func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
 	}
 }
 
-// call makes one chat call, offering the registry's tools when offerTools is
-// set, and appends its agent_step trace entry and usage.
+// releaseTools frees the External Tool snapshot, when the turn took one. The
+// snapshot's release is idempotent, so Begin's error path and Run cannot
+// double-free a session.
+func (t *turn) releaseTools() {
+	if t.release != nil {
+		t.release()
+	}
+}
+
+// call makes one chat call, offering the turn's tools when offerTools is set,
+// and appends its agent_step trace entry and usage.
 func (t *turn) call(ctx context.Context, offerTools bool) error {
 	var tools []types.ToolDefinition
 	if offerTools {
 		// A blocked turn no longer offers a tool that needs a Tool Approval,
 		// so the model is not invited to try one.
-		tools = t.engine.registry.Definitions(t.offerApprovalRequired && !t.blocked)
+		tools = t.registry.Definitions(t.offerApprovalRequired && !t.blocked)
 	}
 	start := time.Now()
 	reply, err := t.engine.chat.GenerateWithTools(ctx, t.messages, tools)
@@ -324,7 +374,7 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	}})
 
 	start := time.Now()
-	tool, ok := t.engine.registry.Lookup(call.Function.Name)
+	tool, ok := t.registry.Lookup(call.Function.Name)
 	var (
 		result        *types.AgentToolResult
 		callErr       error

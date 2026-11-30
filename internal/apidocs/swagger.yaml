@@ -16,6 +16,7 @@ definitions:
     - 1011
     - 1012
     - 1013
+    - 1014
     type: integer
     x-enum-varnames:
     - ErrBadRequest
@@ -32,6 +33,7 @@ definitions:
     - ErrRequestEntityTooLarge
     - ErrModelProvider
     - ErrPreconditionFailed
+    - ErrBadGateway
   handler.ConversationCreated:
     properties:
       created_at:
@@ -350,6 +352,99 @@ definitions:
   types.Group:
     properties:
       id:
+        type: string
+      name:
+        type: string
+    type: object
+  types.MCPFailure:
+    properties:
+      cause:
+        type: string
+      code:
+        type: integer
+    type: object
+  types.MCPServer:
+    properties:
+      last_error:
+        allOf:
+        - $ref: '#/definitions/types.MCPFailure'
+        description: |-
+          LastError is the classified failure of the last dial, or nil when it
+          connected.
+      missing_tools:
+        description: MissingTools are the allow-listed tools the server did not offer.
+        items:
+          type: string
+        type: array
+      name:
+        type: string
+      source:
+        type: string
+      status:
+        description: Status is connected, failed or conflict.
+        type: string
+      timeout:
+        description: Timeout is the effective timeout as a Go duration string, e.g.
+          "30s".
+        type: string
+      tools:
+        items:
+          type: string
+        type: array
+      transport:
+        type: string
+      url:
+        type: string
+    type: object
+  types.MCPServerCreate:
+    properties:
+      name:
+        type: string
+      timeout:
+        description: Timeout is a Go duration string such as "5s"; nil takes the 30s
+          default.
+        type: string
+      tools:
+        description: Tools is the allow-list of server-side tool names.
+        items:
+          type: string
+        type: array
+      url:
+        type: string
+    type: object
+  types.MCPServerTestRequest:
+    properties:
+      timeout:
+        description: Timeout is a Go duration string such as "5s"; nil takes the 30s
+          default.
+        type: string
+      url:
+        type: string
+    type: object
+  types.MCPServerTestResult:
+    properties:
+      tools:
+        items:
+          $ref: '#/definitions/types.MCPToolInfo'
+        type: array
+    type: object
+  types.MCPServerUpdate:
+    properties:
+      timeout:
+        description: |-
+          Timeout is a Go duration string such as "5s"; nil resets it to the 30s
+          default.
+        type: string
+      tools:
+        items:
+          type: string
+        type: array
+      url:
+        type: string
+    type: object
+  types.MCPToolInfo:
+    properties:
+      description:
         type: string
       name:
         type: string
@@ -1629,6 +1724,288 @@ paths:
       summary: Liveness probe
       tags:
       - system
+  /mcp-servers:
+    get:
+      description: 'Returns every MCP server whose External Tools an Agent Answer
+        may call: the YAML entries from mcp.servers first, in config order, then the
+        stored ones by name. Each item carries its name, source (config or api), transport,
+        url (http only), timeout as a Go duration string, allow-listed tools, connection
+        status (connected, failed or conflict), the allow-listed tools the server
+        did not offer, and the classified last connection error (null when it connected).
+        A stored server whose name a YAML entry also uses is skipped and listed as
+        a conflict. Only an operator may call it; any other caller gets the same 404
+        as an unknown route.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handler.DataResponse'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/types.MCPServer'
+                  type: array
+              type: object
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: Not found; a non-operator gets the same answer as an unknown
+            route
+          schema:
+            type: string
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: List MCP servers
+      tags:
+      - mcp
+    post:
+      consumes:
+      - application/json
+      description: 'Stores one HTTP MCP server and applies it to the next Agent Answer
+        without a restart. name is the server name used in every External Tool name
+        (<server>__<tool>); url is a streamable HTTP endpoint; tools is the allow-list
+        of server-side tool names; timeout is an optional Go duration string such
+        as "5s" (the 30s default when omitted). There is no transport, command or
+        args field: every stored server is http, because a command typed into a web
+        form would run on the Trelis host. A failed connection does not reject the
+        save: the server is stored, returned with status failed and last_error, and
+        retried on the next save or restart. Only an operator may call it; any other
+        caller gets the same 404 as an unknown route.'
+      parameters:
+      - description: The HTTP MCP server and its allow-list
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/types.MCPServerCreate'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            allOf:
+            - $ref: '#/definitions/handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/types.MCPServer'
+              type: object
+        "400":
+          description: A body that is not one JSON object, an unknown field (transport,
+            command or args included), a missing or invalid name, url or tools, or
+            a timeout that is not a positive Go duration
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: Not found; a non-operator gets the same answer as an unknown
+            route
+          schema:
+            type: string
+        "409":
+          description: The name is already used by mcp.servers or another stored server
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "413":
+          description: Request body larger than 64 KiB
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Create an MCP server
+      tags:
+      - mcp
+  /mcp-servers/{name}:
+    delete:
+      description: Removes one stored MCP server and drops its session, so the next
+        Agent Answer no longer offers its External Tools; an answer already running
+        keeps the tools it started with. A name defined in mcp.servers is read-only
+        and answers 409; an unknown stored name answers 404. Only an operator may
+        call it; any other caller gets the same 404 as an unknown route.
+      parameters:
+      - description: MCP server name
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "204":
+          description: No Content
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: A non-operator gets the same answer as an unknown route (text/plain);
+            an unknown stored name gets the handler's JSON error envelope (code 1003)
+          schema:
+            type: string
+        "409":
+          description: The name is defined in mcp.servers and no stored row exists
+            to delete
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Delete an MCP server
+      tags:
+      - mcp
+    put:
+      consumes:
+      - application/json
+      description: 'Replaces the endpoint, timeout and allow-list of one stored MCP
+        server, then applies it to the next Agent Answer without a restart. The name
+        comes from the path and cannot change. An omitted timeout resets it to the
+        30s default. A failed connection does not reject the save: the server keeps
+        the stored definition, returned with status failed and last_error, and is
+        retried on the next save or restart. A name defined in mcp.servers is read-only
+        and answers 409; an unknown stored name answers 404. Only an operator may
+        call it; any other caller gets the same 404 as an unknown route.'
+      parameters:
+      - description: MCP server name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: The new endpoint, timeout and allow-list
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/types.MCPServerUpdate'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/types.MCPServer'
+              type: object
+        "400":
+          description: A body that is not one JSON object, an unknown field (transport,
+            command, args or name included), or an invalid url, tools or timeout
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: A non-operator gets the same answer as an unknown route (text/plain);
+            an unknown stored name gets the handler's JSON error envelope (code 1003)
+          schema:
+            type: string
+        "409":
+          description: The name is defined in mcp.servers and cannot be changed through
+            the API
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "413":
+          description: Request body larger than 64 KiB
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Update an MCP server
+      tags:
+      - mcp
+  /mcp-servers/test:
+    post:
+      consumes:
+      - application/json
+      description: Dials one streamable HTTP MCP endpoint, returns every tool the
+        server offers (name and description) in name order, and closes the session
+        without storing anything. It is how an operator picks the allow-list before
+        saving. An unreachable server answers 502 with a fixed message naming the
+        classified cause (timeout, canceled, transport, or server_error with its numeric
+        code), never the server's own error text. Only an operator may call it; any
+        other caller gets the same 404 as an unknown route.
+      parameters:
+      - description: The endpoint to dial and its optional timeout
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/types.MCPServerTestRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/types.MCPServerTestResult'
+              type: object
+        "400":
+          description: A body that is not one JSON object, an unknown field, a missing
+            or non-http(s) url, or a timeout that is not a positive Go duration
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: Not found; a non-operator gets the same answer as an unknown
+            route
+          schema:
+            type: string
+        "413":
+          description: Request body larger than 64 KiB
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "502":
+          description: The endpoint could not be reached; the message names the classified
+            cause only
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Test an MCP connection
+      tags:
+      - mcp
   /me:
     get:
       description: Returns the Principal the API key belongs to, with its Groups and

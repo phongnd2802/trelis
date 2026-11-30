@@ -166,53 +166,6 @@ func startReconciler(ctx context.Context, svc interfaces.ReconcileService, inter
 	}
 }
 
-// dialExternalTools connects to each allow-listed MCP server and returns the
-// External Tools to register after the built-in tools, plus a function that
-// closes the sessions. A server that cannot be reached, and a configured tool
-// the server does not offer, are skipped with a warning.
-func dialExternalTools(ctx context.Context, servers []config.MCPServer) ([]interfaces.AgentTool, func()) {
-	var (
-		tools    []interfaces.AgentTool
-		sessions []*mcpclient.Session
-	)
-	for _, server := range servers {
-		session, err := mcpclient.Dial(ctx, server)
-		if err != nil {
-			logMCPFailure(ctx, "mcp: server skipped", server.Name, err)
-			continue
-		}
-		sessions = append(sessions, session)
-		for _, toolName := range session.MissingTools() {
-			logger.Ctx(ctx).Warn("mcp: configured tool not offered",
-				zap.String("server", server.Name), zap.String("tool", toolName))
-		}
-		tools = append(tools, session.Tools()...)
-		logger.Ctx(ctx).Info("mcp: server connected",
-			zap.String("server", server.Name), zap.Int("tools", len(session.Tools())))
-	}
-	return tools, func() {
-		for _, session := range sessions {
-			if err := session.Close(); err != nil {
-				logMCPFailure(ctx, "mcp: closing server session failed", session.Name(), err)
-			}
-		}
-	}
-}
-
-// logMCPFailure logs a fixed cause for an MCP connection failure. The server's
-// error message can carry content, so it is never logged.
-func logMCPFailure(ctx context.Context, message, server string, err error) {
-	failure := mcpclient.Classify(err)
-	fields := []zap.Field{
-		zap.String("server", server),
-		zap.String("cause", failure.Cause),
-	}
-	if failure.Cause == mcpclient.CauseServerError {
-		fields = append(fields, zap.Int64("code", failure.Code))
-	}
-	logger.Ctx(ctx).Warn(message, fields...)
-}
-
 // readyTimeout bounds each dependency probe behind /readyz.
 const readyTimeout = 2 * time.Second
 
@@ -399,20 +352,29 @@ func run(configPath string, args []string) (err error) {
 	retrievalService := service.NewRetrievalService(docRepo, repository.NewChunkSearcher(dbStore), embedder, reranker, answerGenerator,
 		service.WithHistoryBudget(cfg.Conversation.HistoryBudget))
 	chunkReader := repository.NewChunkReader(dbStore)
+	// The MCP manager owns every server's session, YAML and stored, so a saved
+	// change applies to the next answer without a restart (ADR-0012).
+	mcpServerRepo := repository.NewMCPServerRepository(dbStore)
+	mcpManager := mcpclient.NewManager()
+	defer mcpManager.Close()
+	mcpServerService := service.NewMCPServerService(mcpServerRepo, mcpManager, cfg.MCP.Servers)
+	for _, server := range cfg.MCP.Servers {
+		mcpManager.Apply(ctx, server)
+	}
+	if err := mcpServerService.LoadStoredMCPServers(ctx); err != nil {
+		return err
+	}
 	// The Agent Answer registry is built from the same retrieval service and
-	// Chunk reader the routes use, plus the External Tools of every reachable
-	// MCP server the config allow-lists.
+	// Chunk reader the routes use, plus the External Tools of every connected
+	// MCP server. Each answer snapshots them when it begins.
 	var agentEngine interfaces.AgentEngine
 	if chatRole != nil {
-		tools := []interfaces.AgentTool{
+		registry := agent.NewRegistry(
 			agent.NewChunkSearchTool(retrievalService),
 			agent.NewDocumentReadTool(chunkReader),
-		}
-		externalTools, closeExternalTools := dialExternalTools(ctx, cfg.MCP.Servers)
-		defer closeExternalTools()
-		tools = append(tools, externalTools...)
-		registry := agent.NewRegistry(tools...)
+		)
 		agentEngine = agent.NewEngine(registry, chatRole, cfg.Agent.MaxSteps,
+			agent.WithExternalTools(mcpManager),
 			agent.WithRestrictedDocumentChecker(docRepo))
 	}
 	retrieval := handler.NewRetrievalHandler(retrievalService)
@@ -425,6 +387,7 @@ func run(configPath string, args []string) (err error) {
 	conversations := handler.NewConversationHandler(service.NewConversationService(conversationRepo, docRepo))
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
 	toolApprovals := handler.NewToolApprovalHandler(toolApprovalService)
+	mcpServers := handler.NewMCPServerHandler(mcpServerService)
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},
@@ -446,7 +409,7 @@ func run(configPath string, args []string) (err error) {
 
 	serveErr := router.Serve(ctx, ln, router.New(ready, service.NewAuthService(principalRepo, keyRepo),
 		handler.NewPrincipalHandler(principals), docs, retrieval, answers, conversations, chunks,
-		toolApprovals, cfg.Server.Swagger), cfg.Server.ShutdownTimeout)
+		toolApprovals, mcpServers, cfg.Server.Swagger), cfg.Server.ShutdownTimeout)
 	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
 	defer cancelClose()
 	if err := answerService.Close(closeCtx); err != nil {

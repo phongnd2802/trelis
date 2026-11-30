@@ -1224,3 +1224,90 @@ func TestLoadRejectsInvalidMCPConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMCPServerUsesTheConfigRules(t *testing.T) {
+	timeout := 5 * time.Second
+	valid := MCPServer{
+		Name: "docs", Transport: MCPTransportHTTP,
+		URL: "http://docs-mcp:8000/mcp", Tools: []string{"search"}, Timeout: &timeout,
+	}
+	if errs := ValidateMCPServer(valid, "server"); len(errs) != 0 {
+		t.Fatalf("ValidateMCPServer(valid) = %v, want no errors", errs)
+	}
+
+	cases := []struct {
+		name   string
+		server MCPServer
+		key    string
+		want   string
+	}{
+		{"missing name", MCPServer{Transport: MCPTransportHTTP, URL: "http://mcp", Tools: []string{"a"}},
+			"server", "server.name is required"},
+		{"invalid name", MCPServer{Name: "bad name", Transport: MCPTransportHTTP, URL: "http://mcp", Tools: []string{"a"}},
+			"server", "server.name"},
+		{"double underscore in name", MCPServer{Name: "a__b", Transport: MCPTransportHTTP, URL: "http://mcp", Tools: []string{"a"}},
+			"server", "server.name"},
+		{"missing url", MCPServer{Name: "docs", Transport: MCPTransportHTTP, Tools: []string{"a"}},
+			"server", "server.url is required"},
+		{"relative url", MCPServer{Name: "docs", Transport: MCPTransportHTTP, URL: "/mcp", Tools: []string{"a"}},
+			"server", "server.url"},
+		{"no tools", MCPServer{Name: "docs", Transport: MCPTransportHTTP, URL: "http://mcp"},
+			"server", "server.tools must list at least one tool"},
+		{"duplicate tool", MCPServer{Name: "docs", Transport: MCPTransportHTTP, URL: "http://mcp", Tools: []string{"a", "a"}},
+			"server", "server.tools[1]"},
+		{"invalid tool", MCPServer{Name: "docs", Transport: MCPTransportHTTP, URL: "http://mcp", Tools: []string{"bad tool"}},
+			"server", "server.tools[0]"},
+		{"agent-facing name too long", MCPServer{Name: "server", Transport: MCPTransportHTTP, URL: "http://mcp",
+			Tools: []string{"a-very-long-tool-name-that-pushes-the-joined-name-over-the-limit"}},
+			"server", "server.tools[0]"},
+		{"zero timeout", MCPServer{Name: "docs", Transport: MCPTransportHTTP, URL: "http://mcp",
+			Tools: []string{"a"}, Timeout: new(time.Duration)},
+			"server", "server.timeout must be greater than 0"},
+		{"a key other than the config position", MCPServer{Name: "docs", Transport: MCPTransportHTTP, Tools: []string{"a"}},
+			"mcp server \"docs\"", `mcp server "docs".url is required`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateMCPServer(tc.server, tc.key)
+			if len(errs) == 0 {
+				t.Fatal("ValidateMCPServer = no errors, want one")
+			}
+			if !strings.Contains(errs[0].Error(), tc.want) {
+				t.Errorf("error %q does not mention %q", errs[0], tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateMCPHTTPConnectChecksOnlyTheEndpoint(t *testing.T) {
+	valid := 5 * time.Second
+	if errs := ValidateMCPHTTPConnect("http://docs-mcp:8000/mcp", &valid); len(errs) != 0 {
+		t.Fatalf("ValidateMCPHTTPConnect(valid) = %v, want no errors", errs)
+	}
+	if errs := ValidateMCPHTTPConnect("https://docs-mcp/mcp", nil); len(errs) != 0 {
+		t.Fatalf("ValidateMCPHTTPConnect(no timeout) = %v, want the default", errs)
+	}
+
+	cases := []struct {
+		name    string
+		url     string
+		timeout *time.Duration
+		want    string
+	}{
+		{"missing url", "", nil, "url is required"},
+		{"bad scheme", "ftp://docs-mcp/mcp", nil, "must be an absolute http(s) URL"},
+		{"relative url", "/mcp", nil, "must be an absolute http(s) URL"},
+		{"zero timeout", "http://docs-mcp/mcp", new(time.Duration), "timeout must be greater than 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := ValidateMCPHTTPConnect(tc.url, tc.timeout)
+			if len(errs) == 0 {
+				t.Fatal("ValidateMCPHTTPConnect = no errors, want one")
+			}
+			if !strings.Contains(errs[0].Error(), tc.want) {
+				t.Errorf("error %q does not mention %q", errs[0], tc.want)
+			}
+		})
+	}
+}

@@ -131,11 +131,7 @@ func (s MCPServer) validate(key string) []error {
 			errs = append(errs, fmt.Errorf("%s.url must not be set for a stdio server", key))
 		}
 	case MCPTransportHTTP:
-		if strings.TrimSpace(s.URL) == "" {
-			errs = append(errs, fmt.Errorf("%s.url is required for an http server", key))
-		} else if u, err := url.Parse(s.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, fmt.Errorf("%s.url %q must be an absolute http(s) URL", key, s.URL))
-		}
+		errs = append(errs, validateMCPURL(key+".url", s.URL)...)
 		if s.Command != "" {
 			errs = append(errs, fmt.Errorf("%s.command must not be set for an http server", key))
 		}
@@ -170,8 +166,43 @@ func (s MCPServer) validate(key string) []error {
 		}
 	}
 
-	if s.Timeout != nil && *s.Timeout <= 0 {
-		errs = append(errs, fmt.Errorf("%s.timeout must be greater than 0, got %v", key, *s.Timeout))
-	}
+	errs = append(errs, validateMCPTimeout(key+".timeout", s.Timeout)...)
 	return errs
+}
+
+// ValidateMCPServer reports why one server entry cannot run, naming key in
+// every message. The API reuses it for a created or updated server, so one set
+// of rules decides both the YAML block and the stored servers.
+func ValidateMCPServer(server MCPServer, key string) []error {
+	return server.validate(key)
+}
+
+// ValidateMCPHTTPConnect reports why a test-connection request cannot dial:
+// url must be an absolute http(s) URL and timeout, when set, greater than
+// zero. It checks only what a test connection sends, because that request
+// carries no server name or allow-list.
+func ValidateMCPHTTPConnect(url string, timeout *time.Duration) []error {
+	errs := validateMCPURL("url", url)
+	return append(errs, validateMCPTimeout("timeout", timeout)...)
+}
+
+// validateMCPURL reports why rawURL cannot be an MCP endpoint. key names the
+// field in the message.
+func validateMCPURL(key, rawURL string) []error {
+	if strings.TrimSpace(rawURL) == "" {
+		return []error{fmt.Errorf("%s is required", key)}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return []error{fmt.Errorf("%s %q must be an absolute http(s) URL", key, rawURL)}
+	}
+	return nil
+}
+
+// validateMCPTimeout reports a set timeout that is not greater than zero.
+func validateMCPTimeout(key string, timeout *time.Duration) []error {
+	if timeout != nil && *timeout <= 0 {
+		return []error{fmt.Errorf("%s must be greater than 0, got %v", key, *timeout)}
+	}
+	return nil
 }

@@ -28,6 +28,10 @@ type Querier interface {
 	CreateConversation(ctx context.Context, principalID uuid.UUID) (Conversation, error)
 	CreateDocument(ctx context.Context, arg CreateDocumentParams) (Document, error)
 	CreateGroup(ctx context.Context, name string) (CreateGroupRow, error)
+	// Stores one MCP server and returns it with the ID and timestamps Postgres
+	// assigned. A taken name is a unique violation the repository maps to its
+	// already-exists error.
+	CreateMCPServer(ctx context.Context, arg CreateMCPServerParams) (McpServer, error)
 	CreatePrincipal(ctx context.Context, arg CreatePrincipalParams) (CreatePrincipalRow, error)
 	DeleteChunksByDocument(ctx context.Context, documentID uuid.UUID) error
 	// Deleting a Document removes its Chunks, Parent Chunks and Access List by
@@ -40,6 +44,8 @@ type Querier interface {
 	// grants; the caller names the owner too, so it stays on the list.
 	DeleteDocumentPrincipalGrants(ctx context.Context, documentID uuid.UUID) error
 	DeleteFiguresByDocument(ctx context.Context, documentID uuid.UUID) error
+	// Deletes one stored server. Zero rows is the repository's not-found error.
+	DeleteMCPServer(ctx context.Context, name string) (string, error)
 	DeleteParentChunksByDocument(ctx context.Context, documentID uuid.UUID) error
 	// Expires one pending Tool Approval. Zero rows means a decision won the race,
 	// and the caller reads the settled row instead.
@@ -132,6 +138,8 @@ type Querier interface {
 	// The primary-key index on (document_id, seq) serves both the filter and the
 	// order.
 	ListIngestEventsAfter(ctx context.Context, arg ListIngestEventsAfterParams) ([]IngestEvent, error)
+	// Every stored MCP server, by name.
+	ListMCPServers(ctx context.Context) ([]McpServer, error)
 	// Parent Chunks of the readable Documents (#36): retrieval matches Chunks,
 	// then replaces them with the Parent Chunks they link to. The readable-ID
 	// filter is part of the query, so a Parent Chunk of a Document the caller
@@ -244,6 +252,9 @@ type Querier interface {
 	// Document that did not fail. execrows lets the caller notice a missing row.
 	SetDocumentParseStatus(ctx context.Context, arg SetDocumentParseStatusParams) (int64, error)
 	SetPrincipalOperator(ctx context.Context, arg SetPrincipalOperatorParams) (int64, error)
+	// Replaces the endpoint, timeout and allow-list of one stored server. The name
+	// cannot change, and zero rows is the repository's not-found error.
+	UpdateMCPServer(ctx context.Context, arg UpdateMCPServerParams) (McpServer, error)
 }
 
 var _ Querier = (*Queries)(nil)

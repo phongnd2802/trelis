@@ -47,13 +47,16 @@ type ToolCaller interface {
 	GetModelName() string
 }
 
-// AgentTurn is one Agent Answer in progress after its first chat call.
+// AgentTurn is one Agent Answer in progress after its first chat call. A turn
+// keeps the tools its Begin snapshot took, so a server saved or deleted while
+// it runs changes only the next answer.
 type AgentTurn interface {
 	// Run executes the remaining steps, reporting each tool call and result
 	// through observe before the answer, and returns the final answer. gate
 	// decides whether a tool whose AgentTool implements ApprovalRequired may
 	// run; nil refuses every such call without running it. observe may be nil
-	// when no events are wanted.
+	// when no events are wanted. Run must be called exactly once, because it
+	// releases the External Tool snapshot Begin took.
 	Run(ctx context.Context, gate ToolApprovalGate, observe func(types.AgentEvent)) (*types.AgentResult, error)
 }
 

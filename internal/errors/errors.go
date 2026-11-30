@@ -3,10 +3,11 @@
 // License, by way of Omnisc. Modified for Trelis: the common code table is
 // kept whole so codes stay stable, the domain codes (tenants, agents, ...)
 // and the constructors Trelis does not call are dropped,
-// ErrRequestEntityTooLarge, ErrModelProvider and ErrPreconditionFailed are
-// added, along with NewForbiddenError, NewConflictError,
-// NewPreconditionFailedError, NewModelProviderError, NewFigureNotFoundError
-// and the AppError cause/Unwrap, and IsAppError unwraps. See NOTICE.
+// ErrRequestEntityTooLarge, ErrModelProvider, ErrPreconditionFailed and
+// ErrBadGateway are added, along with NewForbiddenError, NewConflictError,
+// NewPreconditionFailedError, NewModelProviderError, NewBadGatewayError,
+// NewFigureNotFoundError and the AppError cause/Unwrap, and IsAppError
+// unwraps. See NOTICE.
 
 // Package errors is the application error a handler answers with: a stable
 // numeric code, a message fit for the client, and the HTTP status.
@@ -47,6 +48,10 @@ const (
 	// before the request could be applied, so retrying with the new state can
 	// succeed.
 	ErrPreconditionFailed ErrorCode = 1013
+	// ErrBadGateway is Trelis's: an upstream service Trelis contacted while
+	// serving the request could not be reached, such as an MCP server a test
+	// connection dialled.
+	ErrBadGateway ErrorCode = 1014
 )
 
 // AppError defines the application error structure
@@ -176,6 +181,17 @@ func NewServiceUnavailableError(message string) *AppError {
 		Code:     ErrServiceUnavailable,
 		Message:  message,
 		HTTPCode: http.StatusServiceUnavailable,
+	}
+}
+
+// NewBadGatewayError creates a bad gateway error: an upstream service Trelis
+// contacted could not be reached. The message names the failure in fixed text;
+// the upstream's own error text never reaches the client.
+func NewBadGatewayError(message string) *AppError {
+	return &AppError{
+		Code:     ErrBadGateway,
+		Message:  message,
+		HTTPCode: http.StatusBadGateway,
 	}
 }
 

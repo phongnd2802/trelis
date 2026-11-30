@@ -143,6 +143,19 @@ type IngestEvent struct {
 	UploadID uuid.UUID
 }
 
+// HTTP MCP servers an operator manages through the API
+type McpServer struct {
+	ID   uuid.UUID
+	Name string
+	Url  string
+	// Timeout of connecting and each External Tool call in milliseconds; NULL takes the 30s default
+	TimeoutMs pgtype.Int8
+	// Allow-listed server-side tool names; a tool the server offers but this list leaves out is never offered
+	Tools     []string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 type ParentChunk struct {
 	ID         uuid.UUID
 	DocumentID uuid.UUID

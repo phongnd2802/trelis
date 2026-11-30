@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"os/exec"
 	"slices"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/phongnd2802/trelis/internal/config"
+	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
@@ -23,6 +25,7 @@ type Session struct {
 	client  *mcp.ClientSession
 	tools   []interfaces.AgentTool
 	missing []string
+	offered []types.MCPToolInfo
 }
 
 // Name is the server's configured name.
@@ -35,6 +38,11 @@ func (s *Session) Tools() []interfaces.AgentTool { return slices.Clone(s.tools) 
 // MissingTools are the configured tool names the server did not offer. They
 // were skipped, not registered.
 func (s *Session) MissingTools() []string { return slices.Clone(s.missing) }
+
+// OfferedTools are every tool the server offers, by name, whatever the
+// allow-list kept. A test connection reports them so an operator can pick the
+// allow-list.
+func (s *Session) OfferedTools() []types.MCPToolInfo { return slices.Clone(s.offered) }
 
 // Close ends the session. For a stdio server this stops the subprocess.
 func (s *Session) Close() error { return s.client.Close() }
@@ -83,6 +91,7 @@ func connect(ctx context.Context, server config.MCPServer, transport mcp.Transpo
 	}
 
 	offered := make(map[string]*mcp.Tool)
+	allOffered := make([]types.MCPToolInfo, 0)
 	for tool, err := range session.Tools(connectCtx, nil) {
 		if err != nil {
 			_ = session.Close()
@@ -90,8 +99,15 @@ func connect(ctx context.Context, server config.MCPServer, transport mcp.Transpo
 		}
 		if tool != nil {
 			offered[tool.Name] = tool
+			allOffered = append(allOffered, types.MCPToolInfo{
+				Name:        tool.Name,
+				Description: tool.Description,
+			})
 		}
 	}
+	slices.SortFunc(allOffered, func(a, b types.MCPToolInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	tools := make([]interfaces.AgentTool, 0, len(server.Tools))
 	missing := make([]string, 0)
@@ -108,5 +124,5 @@ func connect(ctx context.Context, server config.MCPServer, transport mcp.Transpo
 			timeout: timeout,
 		})
 	}
-	return &Session{name: server.Name, client: session, tools: tools, missing: missing}, nil
+	return &Session{name: server.Name, client: session, tools: tools, missing: missing, offered: allOffered}, nil
 }
