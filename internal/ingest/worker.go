@@ -15,6 +15,13 @@ import (
 // explicit names in ingest.go, never the Go identifiers, so a rename cannot
 // orphan tasks that are already queued. The caller starts and stops the
 // worker.
+//
+// The tracing interceptor is set on the Temporal client only. The SDK applies
+// a client interceptor that also implements WorkerInterceptor to every worker
+// built from that client, so setting it on worker options too records every
+// workflow and activity span twice. It adds headers only, so no workflow
+// command changes and no workflow.GetVersion is needed (CODING_STANDARDS
+// "Versioned changes").
 func NewWorker(c client.Client, taskQueue, modelTaskQueue string, embedBatchSize int, activities *Activities) worker.Worker {
 	w := worker.New(c, taskQueue, worker.Options{})
 	ingestWorkflow := &IngestWorkflow{ModelTaskQueue: modelTaskQueue, EmbedBatchSize: embedBatchSize}
@@ -33,8 +40,14 @@ func NewWorker(c client.Client, taskQueue, modelTaskQueue string, embedBatchSize
 // queue. Temporal enforces the limit, so it holds for a whole deployment and
 // not just this process. Only activities that call a model are registered
 // here. The caller starts and stops the worker.
+//
+// As in NewWorker, the tracing interceptor comes from the Temporal client
+// that builds this worker; adding it to worker options would duplicate every
+// span.
 func NewModelWorker(c client.Client, taskQueue string, activitiesPerSecond float64, activities *Activities) worker.Worker {
-	w := worker.New(c, taskQueue, worker.Options{TaskQueueActivitiesPerSecond: activitiesPerSecond})
+	w := worker.New(c, taskQueue, worker.Options{
+		TaskQueueActivitiesPerSecond: activitiesPerSecond,
+	})
 	w.RegisterActivityWithOptions(activities.EmbedBatch, activity.RegisterOptions{Name: EmbedBatchActivity})
 	return w
 }

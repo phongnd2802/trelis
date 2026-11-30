@@ -22,11 +22,14 @@ const unmatchedRoute = "unmatched"
 // requestID gives every request a new UUID, returns it in X-Request-Id and
 // puts a child logger carrying it into the context. An incoming header is
 // ignored: the ID identifies this request on this server, not the caller's.
+// The logger is built from the scoped logger, without trace fields: Ctx adds
+// those once at each log site, and storing them here would duplicate them on
+// every line.
 func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := uuid.NewString()
 		w.Header().Set("X-Request-Id", id)
-		l := logger.Ctx(r.Context()).With(zap.String("request_id", id))
+		l := logger.Scoped(r.Context()).With(zap.String("request_id", id))
 		next.ServeHTTP(w, r.WithContext(logger.WithContext(r.Context(), l)))
 	})
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/shutdown"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -22,6 +23,11 @@ const (
 	// streamed answer. The cause goes to the log, never into the event.
 	answerStreamErrorMessage = "The answer could not be completed. Please try again."
 )
+
+// errAnswerStreamEnded marks a generation whose stream ended before it could
+// deliver its terminal event. It is the span's fixed failure cause; it never
+// reaches the client, which gets answerStreamErrorMessage.
+var errAnswerStreamEnded = errors.New("answer stream ended before the answer finished")
 
 // StartAnswerStream validates req and, for the default pipeline mode,
 // retrieves exactly as Answer does and opens the chat stream before any event
@@ -48,12 +54,17 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 	}
 
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
+	// A child of the request span, not a link: the generation outlives the
+	// request, and OpenTelemetry allows a child to end after its parent has
+	// ended; Langfuse then renders the detached generation inside its request.
+	genCtx, span := startAnswerSpan(genCtx, types.AnswerModePipeline, req.ConversationID)
 	stopWatching := watchShutdown(genCtx, cancel)
 	start := time.Now()
 	stream, err := s.generator.GenerateStream(genCtx, answerTurns(retrieved.Query, retrieved.Results))
 	if err != nil {
 		stopWatching()
 		cancel()
+		tracing.End(span, err)
 		return uuid.Nil, err
 	}
 
@@ -63,7 +74,9 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 		defer s.generations.Done()
 		defer cancel()
 		defer stopWatching()
-		s.generate(genCtx, id, principal.ID, retrieved, stream, start, req)
+		var spanErr error
+		defer func() { tracing.End(span, spanErr) }()
+		spanErr = s.generate(genCtx, id, principal.ID, retrieved, stream, start, req)
 	}()
 	return id, nil
 }
@@ -80,11 +93,16 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 		return uuid.Nil, err
 	}
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
+	// A child of the request span, as in StartAnswerStream: the agent loop
+	// outlives the request, and the trace keeps the detached generation under
+	// the request that started it.
+	genCtx, span := startAnswerSpan(genCtx, types.AnswerModeAgent, req.ConversationID)
 	stopWatching := watchShutdown(genCtx, cancel)
 	turn, err := s.agent.Begin(genCtx, req, history, true)
 	if err != nil {
 		stopWatching()
 		cancel()
+		tracing.End(span, err)
 		return uuid.Nil, err
 	}
 
@@ -98,7 +116,9 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 		defer s.generations.Done()
 		defer cancel()
 		defer stopWatching()
-		s.generateAgent(genCtx, id, principal.ID, turn, gate, req)
+		var spanErr error
+		defer func() { tracing.End(span, spanErr) }()
+		spanErr = s.generateAgent(genCtx, id, principal.ID, turn, gate, req)
 	}()
 	return id, nil
 }
@@ -114,7 +134,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 // ended, the turn's context is cancelled so no more chat or tool calls run.
 func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.UUID,
 	turn interfaces.AgentTurn, gate interfaces.ToolApprovalGate, req *types.AnswerRequest,
-) {
+) error {
 	defer s.streams.finish(id)
 
 	runCtx, stopRun := context.WithCancel(ctx)
@@ -128,31 +148,35 @@ func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.
 		stopRun()
 	})
 	if stopped.Load() {
-		return
+		return errAnswerStreamEnded
 	}
 	if err != nil {
-		s.failOrStop(ctx, id, fmt.Errorf("run streamed agent answer: %w", err))
-		return
+		cause := fmt.Errorf("run streamed agent answer: %w", err)
+		s.failOrStop(ctx, id, cause)
+		return cause
 	}
 	answer, markers := parseCitations(result.Answer, len(result.Sources))
 	if err := s.recordTurn(ctx, principalID, req,
 		agentTurnSourceDocumentIDs(result.Sources, req.History), nil, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
-		return
+		return err
 	}
 	if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: result.Answer}) {
-		return
+		return errAnswerStreamEnded
 	}
 	for _, citation := range citationList(markers, result.Sources) {
 		if !s.streams.append(id, types.AnswerEventCitation, types.AnswerCitationEvent(citation)) {
-			return
+			return errAnswerStreamEnded
 		}
 	}
-	s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
+	if !s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
 		Answer:       answer,
 		FinishReason: result.FinishReason,
 		Debug:        agentAnswerDebug(result, req.Debug),
-	})
+	}) {
+		return errAnswerStreamEnded
+	}
+	return nil
 }
 
 // startNoSourcesStream buffers the fixed no-source answer without calling the
@@ -218,7 +242,7 @@ type answerReply struct {
 func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID uuid.UUID,
 	retrieved *types.RetrievalResult, stream <-chan types.StreamResponse, start time.Time,
 	req *types.AnswerRequest,
-) {
+) error {
 	defer s.streams.finish(id)
 
 	var (
@@ -230,24 +254,26 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 		select {
 		case <-ctx.Done():
 			s.failOrStop(ctx, id, fmt.Errorf("generate streamed pipeline answer: %w", ctx.Err()))
-			return
+			return ctx.Err()
 		case chunk, ok := <-stream:
 			if !ok {
-				s.failOrStop(ctx, id, errors.New("generate streamed pipeline answer: the chat model closed the stream without a closing chunk"))
-				return
+				cause := errors.New("generate streamed pipeline answer: the chat model closed the stream without a closing chunk")
+				s.failOrStop(ctx, id, cause)
+				return cause
 			}
 			switch chunk.ResponseType {
 			case types.ResponseTypeThinking, types.ResponseTypeToolCall:
 				// Thinking chunks are not answer text, and the answer prompt
 				// offers no tools, so neither becomes a token event.
 			case types.ResponseTypeError:
-				s.failOrStop(ctx, id, errors.New("generate streamed pipeline answer: the chat stream ended with an error"))
-				return
+				cause := errors.New("generate streamed pipeline answer: the chat stream ended with an error")
+				s.failOrStop(ctx, id, cause)
+				return cause
 			case types.ResponseTypeAnswer:
 				if chunk.Content != "" {
 					text.WriteString(chunk.Content)
 					if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: chunk.Content}) {
-						return
+						return errAnswerStreamEnded
 					}
 				}
 				if !chunk.Done {
@@ -257,13 +283,12 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 					usage = *chunk.Usage
 				}
 				finishReason = chunk.FinishReason
-				s.finishAnswer(ctx, id, principalID, retrieved, answerReply{
+				return s.finishAnswer(ctx, id, principalID, retrieved, answerReply{
 					text:         text.String(),
 					finishReason: finishReason,
 					usage:        usage,
 					duration:     time.Since(start),
 				}, req)
-				return
 			}
 		}
 	}
@@ -275,18 +300,18 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 // error event, and no done follows.
 func (s *answerService) finishAnswer(ctx context.Context, id, principalID uuid.UUID,
 	retrieved *types.RetrievalResult, reply answerReply, req *types.AnswerRequest,
-) {
+) error {
 	answer, markers := parseCitations(reply.text, len(retrieved.Results))
 	if err := s.recordPipelineTurn(ctx, principalID, req, retrieved, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
-		return
+		return err
 	}
 	for _, citation := range citationList(markers, retrieved.Results) {
 		if !s.streams.append(id, types.AnswerEventCitation, types.AnswerCitationEvent(citation)) {
-			return
+			return errAnswerStreamEnded
 		}
 	}
-	s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
+	if !s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
 		Answer:       answer,
 		FinishReason: reply.finishReason,
 		Debug: answerDebug(retrieved, types.TraceStep{
@@ -294,7 +319,10 @@ func (s *answerService) finishAnswer(ctx context.Context, id, principalID uuid.U
 			DurationMS: reply.duration.Milliseconds(),
 			Model:      s.generator.GetModelName(),
 		}, reply.usage, req.Debug),
-	})
+	}) {
+		return errAnswerStreamEnded
+	}
+	return nil
 }
 
 // failRecordTurn logs a failed Conversation turn record and ends the stream

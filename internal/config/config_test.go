@@ -20,6 +20,8 @@ func writeConfig(t *testing.T, body string) string {
 	// A key in the developer's shell must not reach a test that did not set
 	// one; a test that needs a key sets it after this call.
 	t.Setenv(secretKeyEnv, "")
+	t.Setenv(tracingPublicKeyEnv, "")
+	t.Setenv(tracingSecretKeyEnv, "")
 	path := filepath.Join(t.TempDir(), "trelis.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

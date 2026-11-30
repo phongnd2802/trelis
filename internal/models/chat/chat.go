@@ -21,6 +21,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/models/api/openaicompletions"
 	"github.com/phongnd2802/trelis/internal/models/api/openairesponses"
 	"github.com/phongnd2802/trelis/internal/models/providererror"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -78,17 +79,19 @@ func NewChat(roleKey string, role config.ChatRole) (Chat, error) {
 		return nil, fmt.Errorf("unsupported chat api %q for model %s", role.Protocol, role.Model)
 	}
 	return &loggingChat{role: strings.TrimPrefix(roleKey, "models."),
-		protocol: role.Protocol, inner: inner}, nil
+		protocol: role.Protocol, price: role.Price, inner: inner}, nil
 }
 
-// loggingChat is a role's client with the one model-call line around each
-// logical call. A chat send is not retried by the clients, so attempts is 1.
+// loggingChat is a role's client with the one model-call line and span around
+// each logical call. A chat send is not retried by the clients, so attempts is
+// 1.
 type loggingChat struct {
 	// role names the role in the model-call line and a client-facing error:
 	// the config key without its "models." prefix, so "models.chat" reads
 	// as "chat".
 	role     string
 	protocol api.API
+	price    config.Price
 	inner    Chat
 }
 
@@ -109,6 +112,7 @@ func (c *loggingChat) call(start time.Time, failed bool, httpStatus int) logger.
 
 func (c *loggingChat) Chat(ctx context.Context, messages []Message, opts *ChatOptions) (*types.ChatResponse, error) {
 	start := time.Now()
+	ctx, span := tracing.StartModelCall(ctx, c.modelCall())
 	resp, err := c.inner.Chat(ctx, messages, opts)
 	call := c.call(start, err != nil, api.HTTPStatusCode(err))
 	if err == nil && resp != nil {
@@ -117,18 +121,33 @@ func (c *loggingChat) Chat(ctx context.Context, messages []Message, opts *ChatOp
 		call.InputTokens = resp.Usage.PromptTokens
 		call.OutputTokens = resp.Usage.CompletionTokens
 	}
-	logger.LogModelCall(ctx, call)
+	span.Finish(ctx, call, err)
 	if err != nil {
 		return nil, providererror.Wrap(c.role, err)
 	}
 	return resp, nil
 }
 
+// modelCall is the span metadata every chat call shares. A chat call is one
+// conversation turn, so Langfuse renders it as a generation.
+func (c *loggingChat) modelCall() tracing.ModelCall {
+	return tracing.ModelCall{
+		Role:        c.role,
+		Model:       c.GetModelName(),
+		Protocol:    string(c.protocol),
+		Operation:   "chat",
+		Observation: tracing.ObservationGeneration,
+		Price:       c.price,
+	}
+}
+
 func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *ChatOptions) (<-chan types.StreamResponse, error) {
 	start := time.Now()
+	ctx, span := tracing.StartModelCall(ctx, c.modelCall())
 	inner, err := c.inner.ChatStream(ctx, messages, opts)
 	if err != nil {
-		logger.LogModelCall(ctx, c.call(start, true, api.HTTPStatusCode(err)))
+		call := c.call(start, true, api.HTTPStatusCode(err))
+		span.Finish(ctx, call, err)
 		return nil, providererror.Wrap(c.role, err)
 	}
 
@@ -136,21 +155,30 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 	go func() {
 		defer close(out)
 		var (
-			usage  *types.TokenUsage
-			failed bool
+			usage     *types.TokenUsage
+			failed    bool
+			completed bool
+			cause     string
 		)
 	stream:
 		for resp := range inner {
 			if resp.ResponseType == types.ResponseTypeError {
 				failed = true
+				cause = "stream_error"
 			}
 			if resp.Done && resp.Usage != nil {
 				usage = resp.Usage
 			}
 			select {
 			case out <- resp:
+				// Only the closing answer chunk finishes the stream; the
+				// thinking-done marker also has Done set but is not a close.
+				if resp.Done && resp.ResponseType == types.ResponseTypeAnswer {
+					completed = true
+				}
 			case <-ctx.Done():
 				failed = true
+				cause = tracing.Cause(ctx.Err())
 				// Drain so the protocol reader sees its own ctx and closes
 				// instead of staying parked on a channel nobody reads.
 				for range inner {
@@ -160,13 +188,21 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 		}
 
 		call := c.call(start, failed, 0)
-		if usage != nil {
+		// A stream whose reader closed because ctx was cancelled never reaches
+		// the select above; the cancellation is the failure. Once a Done chunk
+		// was forwarded the call finished, even if ctx is cancelled while the
+		// inner channel closes.
+		if cause == "" && !completed && ctx.Err() != nil {
+			cause = tracing.Cause(ctx.Err())
+			call.Failed = true
+		}
+		if usage != nil && (usage.PromptTokens != 0 || usage.CompletionTokens != 0) {
 			call.HasUsage = true
 			call.HasOutputTokens = true
 			call.InputTokens = usage.PromptTokens
 			call.OutputTokens = usage.CompletionTokens
 		}
-		logger.LogModelCall(ctx, call)
+		span.FinishCause(ctx, call, cause)
 	}()
 	return out, nil
 }

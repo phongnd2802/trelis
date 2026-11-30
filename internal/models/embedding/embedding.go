@@ -23,6 +23,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/models/api"
 	"github.com/phongnd2802/trelis/internal/models/providererror"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
@@ -66,6 +67,9 @@ func WithMaxRetryAfter(d time.Duration) Option {
 type client struct {
 	endpoint  api.Endpoint
 	batchSize int
+	// price is the role's optional cost table, reported on the model-call
+	// span when the provider gives usage.
+	price config.Price
 	// retry is how one batch is sent again after a failure worth waiting out.
 	retry api.Retry
 	// timeout is the fallback deadline of ONE request, applied only when the
@@ -87,6 +91,7 @@ func New(role config.EmbeddingRole, opts ...Option) (Embedder, error) {
 	c := &client{
 		endpoint:  endpoint,
 		batchSize: role.BatchSize,
+		price:     role.Price,
 		retry:     api.DefaultRetry(),
 		// Embeddings are non-streaming calls, so the chat timeout is the right
 		// fallback for one of them.
@@ -145,11 +150,19 @@ func (c *client) Embed(ctx context.Context, texts []string) ([][]float32, error)
 // Embed call established, or 0 when this is the first.
 func (c *client) embedBatch(ctx context.Context, batch []string, dims int) ([][]float32, error) {
 	start := time.Now()
+	ctx, span := tracing.StartModelCall(ctx, tracing.ModelCall{
+		Role:        "embedding",
+		Model:       c.endpoint.Model,
+		Protocol:    "embeddings",
+		Operation:   "embeddings",
+		Observation: tracing.ObservationEmbedding,
+		Price:       c.price,
+	})
 	var (
 		vectors [][]float32
 		used    *usage
 	)
-	attempts, err := c.retry.DoWithAttempts(ctx, func(ctx context.Context) error {
+	attempts, err := c.retry.DoCall(ctx, span.Retry, func(ctx context.Context) error {
 		got, gotUsage, err := c.send(ctx, batch, dims)
 		if err != nil {
 			return err
@@ -169,13 +182,16 @@ func (c *client) embedBatch(ctx context.Context, batch []string, dims int) ([][]
 		HTTPStatus: api.HTTPStatusCode(err),
 	}
 	if used != nil {
-		call.HasUsage = true
-		call.InputTokens = used.PromptTokens
-		if call.InputTokens == 0 {
-			call.InputTokens = used.TotalTokens
+		tokens := used.PromptTokens
+		if tokens == 0 {
+			tokens = used.TotalTokens
+		}
+		if tokens != 0 {
+			call.HasUsage = true
+			call.InputTokens = tokens
 		}
 	}
-	logger.LogModelCall(ctx, call)
+	span.Finish(ctx, call, err)
 	if err != nil {
 		return nil, err
 	}

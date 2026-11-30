@@ -49,6 +49,7 @@ type Config struct {
 	MCP          MCP          `mapstructure:"mcp"`
 	Reconciler   Reconciler   `mapstructure:"reconciler"`
 	Log          Log          `mapstructure:"log"`
+	Tracing      Tracing      `mapstructure:"tracing"`
 	// SecretKey is the AES-256-GCM key decoded from TRELIS_SECRET_KEY, or nil
 	// when secret storage is not configured. It is never read from YAML and
 	// never logged.
@@ -122,6 +123,11 @@ var defaults = map[string]any{
 	"log.file.max_size_mb":  100,
 	"log.file.max_backups":  7,
 	"log.file.max_age_days": 28,
+
+	"tracing.enabled":      false,
+	"tracing.endpoint":     "",
+	"tracing.service_name": "trelis",
+	"tracing.sample_ratio": 1.0,
 }
 
 var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
@@ -156,6 +162,9 @@ func Load(path string) (*Config, error) {
 	err := v.UnmarshalExact(&cfg)
 	if err == nil {
 		cfg.SecretKey, err = readSecretKey()
+	}
+	if err == nil {
+		cfg.Tracing.readKeysFromEnv()
 	}
 	if err == nil {
 		cfg.Log = resolveLog(v, cfg.Env)
@@ -278,6 +287,7 @@ func (c *Config) validate() error {
 	errs = append(errs, c.MCP.validate()...)
 	errs = append(errs, c.Reconciler.validate()...)
 	errs = append(errs, c.Log.validate()...)
+	errs = append(errs, c.Tracing.validate()...)
 
 	return errors.Join(errs...)
 }

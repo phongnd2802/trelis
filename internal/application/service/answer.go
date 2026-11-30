@@ -10,9 +10,12 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/phongnd2802/trelis/internal/application/repository"
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -376,6 +379,29 @@ func appendHistorySourceDocumentIDs(ids []uuid.UUID, history []types.Conversatio
 	return ids
 }
 
+// answerSpanName is the span name for one answer mode. A Pipeline Answer and
+// an Agent Answer are different work, so they get different names.
+func answerSpanName(mode types.AnswerMode) string {
+	if mode == types.AnswerModeAgent {
+		return "agent answer"
+	}
+	return "answer"
+}
+
+// startAnswerSpan opens the one span every answer path shares: the JSON
+// Pipeline and Agent Answer and both streamed generations. The mode attribute
+// says which work it is, and a Conversation becomes Langfuse's session.
+func startAnswerSpan(ctx context.Context, mode types.AnswerMode,
+	conversationID *uuid.UUID,
+) (context.Context, trace.Span) {
+	ctx, span := tracing.Start(ctx, answerSpanName(mode),
+		attribute.String("trelis.answer.mode", string(mode)))
+	if conversationID != nil {
+		tracing.Session(span, conversationID.String())
+	}
+	return ctx, span
+}
+
 // Answer validates req and, for the default pipeline mode, retrieves through
 // the retrieval service (whose errors pass through unchanged) and calls the
 // chat role once with the numbered sources and the question. It keeps only
@@ -388,10 +414,12 @@ func appendHistorySourceDocumentIDs(ids []uuid.UUID, history []types.Conversatio
 // usage of every model call the answer made, including a history compaction,
 // query rewrite or decomposition. A request in a Conversation records this
 // question and the cleaned answer as its next turn.
-func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
+func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (result *types.AnswerResult, err error) {
 	if req.Mode == types.AnswerModeAgent {
 		return s.answerAgent(ctx, req)
 	}
+	ctx, span := startAnswerSpan(ctx, types.AnswerModePipeline, req.ConversationID)
+	defer func() { tracing.End(span, err) }()
 	principal, retrieved, err := s.prepare(ctx, req)
 	if err != nil {
 		return nil, err
@@ -429,7 +457,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*
 		return nil, err
 	}
 
-	result := &types.AnswerResult{
+	result = &types.AnswerResult{
 		Answer:       answer,
 		Citations:    citations,
 		FinishReason: finishReason,
@@ -450,7 +478,9 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (*
 // up-front retrieval, and a request in a Conversation records this question
 // and answer as its next turn, with the Documents the tools and the history
 // depend on.
-func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerRequest) (*types.AnswerResult, error) {
+func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerRequest) (result *types.AnswerResult, err error) {
+	ctx, span := startAnswerSpan(ctx, types.AnswerModeAgent, req.ConversationID)
+	defer func() { tracing.End(span, err) }()
 	principal, history, err := s.prepareAgent(ctx, req)
 	if err != nil {
 		return nil, err
@@ -461,16 +491,16 @@ func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerReques
 	if err != nil {
 		return nil, fmt.Errorf("start agent answer: %w", err)
 	}
-	result, err := turn.Run(ctx, nil, nil)
+	agentResult, err := turn.Run(ctx, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("run agent answer: %w", err)
 	}
-	answer := agentAnswerResult(result, req.Debug)
+	result = agentAnswerResult(agentResult, req.Debug)
 	if err := s.recordTurn(ctx, principal.ID, req,
-		agentTurnSourceDocumentIDs(result.Sources, req.History), nil, answer.Answer); err != nil {
+		agentTurnSourceDocumentIDs(agentResult.Sources, req.History), nil, result.Answer); err != nil {
 		return nil, err
 	}
-	return answer, nil
+	return result, nil
 }
 
 // agentAnswerResult cleans an Agent Answer's final text with its numbered

@@ -179,6 +179,19 @@ mcp:
 reconciler:
   interval: 1m
 
+# Tracing. Requests, Temporal workflows, activities and model calls are traced
+# with OpenTelemetry and exported over OTLP/HTTP; Langfuse is one backend, any
+# OTLP/HTTP collector works (ADR-0014). The standalone "tracing:" block below
+# is the disabled default: Trelis builds a no-op provider, starts no exporter
+# and opens no connection. The endpoint is the OTLP/HTTP base; /v1/traces is
+# appended. Langfuse keys come from TRELIS_TRACING_PUBLIC_KEY and
+# TRELIS_TRACING_SECRET_KEY in the environment only, never this file.
+tracing:
+  enabled: false
+  # endpoint: https://cloud.langfuse.com/api/public/otel
+  # service_name: trelis
+  # sample_ratio: 1
+
 # Model roles. Each role points at its own OpenAI-compatible provider
 # (base_url, model, api_key); a role left empty is unconfigured. Keep keys
 # out of this file: set TRELIS_MODELS_<ROLE>_API_KEY instead. For your own
@@ -190,6 +203,12 @@ reconciler:
 #     # protocol: openai-responses   # POST {base_url}/responses instead
 #     base_url: http://localhost:4000/v1
 #     model: gpt-4o-mini
+#     # Optional USD per 1M tokens. When set and the provider reports usage,
+#     # the model-call span carries the computed cost; leave it out to let the
+#     # tracing backend infer one from the model name.
+#     price:
+#       input_per_million: 0.15
+#       output_per_million: 0.60
 #   extraction:
 #     base_url: https://openrouter.ai/api/v1
 #     model: qwen/qwen3-32b

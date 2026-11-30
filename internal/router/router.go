@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/phongnd2802/trelis/internal/apidocs"
 	"github.com/phongnd2802/trelis/internal/handler"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -45,11 +46,17 @@ func New(ready Readiness, authn interfaces.AuthService,
 	swagger bool,
 ) http.Handler {
 	r := chi.NewRouter()
-	// Outermost first: every response gets an ID and a log line, and a panic
-	// still reaches the access log as a 500.
+	// First: every request is one server span, filtered to the routes that
+	// say something about the service's work.
+	r.Use(tracing.HTTPMiddleware)
+	// Then: every response gets an ID and a log line, and a panic still
+	// reaches the access log as a 500.
 	r.Use(requestID)
 	r.Use(accessLog)
 	r.Use(recoverer)
+	// Innermost: chi has matched the route by now, so the request span can be
+	// named by the route pattern rather than the path a caller typed.
+	r.Use(traceRoute)
 	if swagger {
 		r.Get("/swagger/*", httpSwagger.Handler(httpSwagger.PersistAuthorization(true)))
 	}
@@ -101,6 +108,16 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Delete("/mcp-servers/{name}", mcpServers.Delete)
 	})
 	return r
+}
+
+// traceRoute names the request's span by the route chi matched. A deferred
+// call runs after the handler, when the pattern is certainly populated, and
+// still runs while a panic unwinds through it.
+func traceRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { tracing.Route(r.Context(), r.Method, routePattern(r)) }()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // operatorOnly hides a route from every caller but an operator: the answer is

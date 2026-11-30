@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 
 	"github.com/phongnd2802/trelis/internal/application/service/file"
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -77,7 +79,15 @@ func (s *reconcileService) restartPending(ctx context.Context) error {
 	submitted, failed := 0, 0
 	var firstErr error
 	for _, doc := range pending {
-		if err := s.ingest.StartIngest(ctx, doc.DocumentID, doc.UploadID); err != nil {
+		// A reconciler start has no request behind it, so it is the root of
+		// its own trace: the workflow and its activities then hang off this
+		// span, and the Document ID says which Document it was.
+		startCtx, span := tracing.Start(ctx, "reconcile",
+			attribute.String("trelis.document.id", doc.DocumentID.String()),
+			attribute.String("trelis.upload.id", doc.UploadID.String()))
+		err := s.ingest.StartIngest(startCtx, doc.DocumentID, doc.UploadID)
+		tracing.End(span, err)
+		if err != nil {
 			logger.Ctx(ctx).Debug("reconciler: start ingest failed",
 				zap.Stringer("document", doc.DocumentID), zap.Stringer("upload", doc.UploadID), zap.Error(err))
 			failed++

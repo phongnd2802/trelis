@@ -21,6 +21,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/models/api"
 	"github.com/phongnd2802/trelis/internal/models/providererror"
+	"github.com/phongnd2802/trelis/internal/tracing"
 )
 
 // defaultPath is where a Jina/Cohere-compatible provider takes rerank
@@ -49,6 +50,9 @@ func WithRetry(r api.Retry) Option {
 // client is the rerank role's client.
 type client struct {
 	endpoint api.Endpoint
+	// price is the role's optional cost table, reported on the model-call
+	// span when the provider gives usage.
+	price config.Price
 	// retry is how one request is sent again after a failure worth waiting
 	// out.
 	retry api.Retry
@@ -65,6 +69,7 @@ func New(role config.RerankRole, opts ...Option) (Reranker, error) {
 	}
 	c := &client{
 		endpoint: endpoint,
+		price:    role.Price,
 		retry:    api.DefaultRetry(),
 		// Reranking is a non-streaming call, so the chat timeout is the right
 		// fallback for one of them.
@@ -87,11 +92,19 @@ func (c *client) Rerank(ctx context.Context, query string, documents []string) (
 		return nil, nil
 	}
 	start := time.Now()
+	ctx, span := tracing.StartModelCall(ctx, tracing.ModelCall{
+		Role:        "rerank",
+		Model:       c.endpoint.Model,
+		Protocol:    "rerank",
+		Operation:   "rerank",
+		Observation: tracing.ObservationSpan,
+		Price:       c.price,
+	})
 	var (
 		scores []float64
 		used   *usage
 	)
-	attempts, err := c.retry.DoWithAttempts(ctx, func(ctx context.Context) error {
+	attempts, err := c.retry.DoCall(ctx, span.Retry, func(ctx context.Context) error {
 		got, gotUsage, err := c.send(ctx, query, documents)
 		if err != nil {
 			return err
@@ -110,11 +123,11 @@ func (c *client) Rerank(ctx context.Context, query string, documents []string) (
 		Failed:     err != nil,
 		HTTPStatus: api.HTTPStatusCode(err),
 	}
-	if used != nil {
+	if used != nil && used.TotalTokens != 0 {
 		call.HasUsage = true
 		call.InputTokens = used.TotalTokens
 	}
-	logger.LogModelCall(ctx, call)
+	span.Finish(ctx, call, err)
 	if err != nil {
 		return nil, providererror.Wrap("rerank", err)
 	}
