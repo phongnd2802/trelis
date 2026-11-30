@@ -12,10 +12,13 @@ import { CitationChip } from './CitationChip';
 interface MarkdownProps {
   children: string;
   citations?: Citation[];
-  sources: SourceCache;
+  /** sources loads cited Chunks and Documents; required with citations. */
+  sources?: SourceCache;
   onOpenSource?: OpenSource;
   cursor?: boolean;
   hoverPreview?: boolean;
+  /** images shows a Markdown image; when false its alt text is shown instead. */
+  images?: boolean;
   className?: string;
 }
 
@@ -96,10 +99,11 @@ export function Markdown({
   onOpenSource,
   cursor = false,
   hoverPreview = true,
+  images = true,
   className,
 }: MarkdownProps) {
-  const components = useMemo<Components>(
-    () => ({
+  const components = useMemo<Components>(() => {
+    const configured: Components = {
       a: ({ href, title, children: linkChildren }) => (
         <a
           href={href}
@@ -115,7 +119,17 @@ export function Markdown({
           <table className="min-w-[36rem]">{tableChildren}</table>
         </div>
       ),
-      cite: (props) => {
+    };
+
+    if (!images) {
+      configured.img = ({ alt }) => (
+        <span className="text-muted-foreground">[image: {alt ?? ''}]</span>
+      );
+    }
+
+    if (sources) {
+      const sourceCache = sources;
+      configured.cite = (props) => {
         const attributes = props as unknown as CitationElementProps;
         const source: SelectedSource = {
           marker: Number(attributes[CITATION_ATTRIBUTES.marker]),
@@ -126,15 +140,16 @@ export function Markdown({
           <CitationChip
             source={source}
             label={typeof attributes.children === 'string' ? attributes.children : ''}
-            sources={sources}
+            sources={sourceCache}
             onOpenSource={onOpenSource}
             hoverPreview={hoverPreview}
           />
         );
-      },
-    }),
-    [hoverPreview, onOpenSource, sources],
-  );
+      };
+    }
+
+    return configured;
+  }, [hoverPreview, images, onOpenSource, sources]);
 
   const remarkPlugins = useMemo<NonNullable<Options['remarkPlugins']>>(() => {
     const plugins: NonNullable<Options['remarkPlugins']> = [remarkGfm];

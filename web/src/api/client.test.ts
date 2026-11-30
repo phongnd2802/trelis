@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
+import {
+  blobResponse,
+  jsonResponse,
+  sseFrame,
+  sseResponse,
+  stubFetch,
+} from '../test/http';
 import type { IngestEvent } from '../types';
 import {
   ApiError,
@@ -11,6 +17,7 @@ import {
   describeInlineError,
   DuplicateDocumentError,
   getConversation,
+  getDocumentFile,
   isNotFound,
   listDocuments,
   listMcpServers,
@@ -76,6 +83,38 @@ describe('listDocuments', () => {
       expect.objectContaining({
         headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
       }),
+    );
+  });
+});
+
+describe('getDocumentFile', () => {
+  it('returns the Source File bytes fetched with the Bearer key', async () => {
+    const fetchMock = stubFetch();
+    const file = new Blob(['# Tax Guide'], { type: 'text/markdown' });
+    fetchMock.mockResolvedValue(blobResponse(file));
+
+    const returned = await getDocumentFile('secret', 'doc-1');
+
+    expect(returned).toBe(file);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/documents/doc-1/file',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('throws the API error when the Source File cannot be read', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1003, message: 'Document not found' } },
+        404,
+      ),
+    );
+
+    await expect(getDocumentFile('secret', 'doc-1')).rejects.toThrow(
+      'Document not found',
     );
   });
 });

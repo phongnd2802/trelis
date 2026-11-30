@@ -9,6 +9,7 @@ import {
   listDocuments,
   streamIngestEvents,
 } from '../api/client';
+import { formatFileSize } from '../fileSize';
 import type { PageChange } from '../hooks/useRoute';
 import { cn } from '../lib/utils';
 import { pageCount } from '../pagination';
@@ -18,7 +19,9 @@ import type {
   ParseStatus,
   Principal,
 } from '../types';
+import { DocumentPreview } from './DocumentPreview';
 import { DocumentsPager } from './DocumentsPager';
+import { FileTypeIcon } from './FileTypeIcon';
 import { UploadDialog } from './UploadDialog';
 import {
   AlertDialog,
@@ -78,19 +81,6 @@ function applyIngestEvent(
   }
 }
 
-/** formatFileSize renders a Source File's size in bytes, KB, MB or GB. */
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
-}
-
 /** formatUploaded renders a Document's creation date in the local short form. */
 function formatUploaded(createdAt: string): string {
   return new Date(createdAt).toLocaleDateString();
@@ -142,6 +132,7 @@ export function DocumentsPage({
   const [error, setError] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
   const [deleting, setDeleting] = useState<DocumentRow | null>(null);
+  const [previewing, setPreviewing] = useState<DocumentRow | null>(null);
   const [highlighted, setHighlighted] = useState<string | null>(null);
   const [eventsByDocument, setEventsByDocument] = useState<
     Record<string, IngestEvent[]>
@@ -188,6 +179,7 @@ export function DocumentsPage({
     if (active) return;
     setUploadOpen(false);
     setDeleting(null);
+    setPreviewing(null);
   }, [active]);
 
   useEffect(() => {
@@ -419,9 +411,18 @@ export function DocumentsPage({
                         )}
                       >
                         <TableCell className="font-medium">
-                          <p className="truncate" title={document.title}>
-                            {document.title}
-                          </p>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <FileTypeIcon fileType={document.file_type} />
+                            <button
+                              type="button"
+                              className="block min-w-0 truncate rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                              title={document.title}
+                              aria-label={`Open ${document.title}`}
+                              onClick={() => setPreviewing(document)}
+                            >
+                              {document.title}
+                            </button>
+                          </div>
                           {document.parse_status === 'failed' &&
                             document.parse_error && (
                               <p className="mt-1 text-xs break-words text-destructive">
@@ -489,6 +490,16 @@ export function DocumentsPage({
           )}
         </div>
       </div>
+
+      {previewing && (
+        <DocumentPreview
+          key={previewing.id}
+          apiKey={apiKey}
+          document={previewing}
+          onClose={() => setPreviewing(null)}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
 
       <UploadDialog
         apiKey={apiKey}

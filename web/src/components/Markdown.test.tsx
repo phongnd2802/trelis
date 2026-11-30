@@ -225,3 +225,29 @@ describe('Markdown streaming cursor', () => {
     ).toHaveLength(0);
   });
 });
+
+describe('Markdown images', () => {
+  it('shows an image by default', () => {
+    render(
+      <Markdown sources={sources}>
+        {'![Chart](https://example.com/chart.png)'}
+      </Markdown>,
+    );
+
+    expect(screen.getByRole('img', { name: 'Chart' })).toHaveAttribute(
+      'src',
+      'https://example.com/chart.png',
+    );
+  });
+
+  it('shows an image as its alt text when images are off', () => {
+    render(
+      <Markdown images={false}>
+        {'![Tracking pixel](https://example.com/pixel.png)'}
+      </Markdown>,
+    );
+
+    expect(screen.getByText('[image: Tracking pixel]')).toBeInTheDocument();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  });
+});
