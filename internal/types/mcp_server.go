@@ -83,11 +83,15 @@ type MCPFailure struct {
 }
 
 // MCPConnectionStatus is one MCP server's last connection outcome: whether it
-// connected, the allow-listed tools it did not offer, and the classified
-// failure when it did not connect.
+// connected, the allow-listed tools it did not offer, every tool it offered,
+// and the classified failure when it did not connect.
 type MCPConnectionStatus struct {
 	Connected    bool
 	MissingTools []string
+	// OfferedTools are every tool a connected server offers, sorted by name,
+	// whatever the allow-list kept. It is empty when the server did not
+	// connect.
+	OfferedTools []MCPToolInfo
 	Failure      *MCPFailure
 }
 
@@ -103,6 +107,10 @@ type MCPServer struct {
 	// Timeout is the effective timeout as a Go duration string, e.g. "30s".
 	Timeout string   `json:"timeout"`
 	Tools   []string `json:"tools"`
+	// OfferedTools are every tool the server offers, by name, when it is
+	// connected; empty for any other status. A listed tool need not be on the
+	// allow-list.
+	OfferedTools []MCPToolInfo `json:"offered_tools"`
 	// Status is connected, failed, conflict, needs_reconnect or not_connected.
 	Status string `json:"status"`
 	// MissingTools are the allow-listed tools the server did not offer.

@@ -10,7 +10,7 @@ import {
   stubFetch,
 } from '../test/http';
 import { CONVERSATION_GONE_NOTICE } from '../conversations';
-import type { Conversation, DocumentRow, Principal } from '../types';
+import type { Conversation, DocumentRow, MCPServer, Principal } from '../types';
 import { Workspace } from './Workspace';
 
 const principal: Principal = {
@@ -18,6 +18,13 @@ const principal: Principal = {
   name: 'alice',
   operator: false,
   groups: [],
+};
+
+const operator: Principal = {
+  ...principal,
+  id: 'operator-1',
+  name: 'olga',
+  operator: true,
 };
 
 function documentRow(id: string, overrides: Partial<DocumentRow> = {}): DocumentRow {
@@ -31,6 +38,28 @@ function documentRow(id: string, overrides: Partial<DocumentRow> = {}): Document
     owned: true,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function mcpServerRow(overrides: Partial<MCPServer> = {}): MCPServer {
+  return {
+    name: 'docs',
+    source: 'api',
+    transport: 'http',
+    url: 'https://mcp.example.com/mcp',
+    timeout: '30s',
+    tools: ['search'],
+    offered_tools: [],
+    status: 'connected',
+    missing_tools: [],
+    last_error: null,
+    auth: {
+      kind: 'none',
+      header_value_set: false,
+      client_secret_set: false,
+      oauth_connected: false,
+    },
     ...overrides,
   };
 }
@@ -65,6 +94,7 @@ interface WorkspaceFetchOptions {
   conversation?: Conversation;
   conversationRead?: () => Promise<Response> | Response | undefined;
   upload?: DocumentRow;
+  mcpServers?: MCPServer[];
 }
 
 function stubWorkspaceFetch(options: WorkspaceFetchOptions = {}) {
@@ -87,6 +117,11 @@ function stubWorkspaceFetch(options: WorkspaceFetchOptions = {}) {
     }
     if (method === 'POST' && url === '/api/documents') {
       return Promise.resolve(jsonResponse({ success: true, data: options.upload }));
+    }
+    if (method === 'GET' && url === '/api/mcp-servers') {
+      return Promise.resolve(
+        jsonResponse({ success: true, data: options.mcpServers ?? [] }),
+      );
     }
     if (method === 'GET' && url.endsWith('/events')) {
       return Promise.resolve(ingest.response);
@@ -127,11 +162,14 @@ function stubWorkspaceFetch(options: WorkspaceFetchOptions = {}) {
   return { fetchMock, answer, ingest };
 }
 
-function renderWorkspace(onUnauthorized = vi.fn()) {
+function renderWorkspace(
+  onUnauthorized = vi.fn(),
+  who: Principal = principal,
+) {
   return render(
     <Workspace
       apiKey="secret"
-      principal={principal}
+      principal={who}
       onSignOut={vi.fn()}
       onUnauthorized={onUnauthorized}
     />,
@@ -182,6 +220,45 @@ describe('Workspace', () => {
     expect(documentsNav()).toHaveAttribute('data-active', 'false');
     expect(screen.getByText('Recent')).toBeInTheDocument();
     expect(screen.getByText('No conversations yet')).toBeInTheDocument();
+  });
+
+  it('shows MCP Servers to an operator and opens its page', async () => {
+    stubWorkspaceFetch({ mcpServers: [mcpServerRow()] });
+    const user = userEvent.setup();
+    renderWorkspace(vi.fn(), operator);
+
+    const item = screen.getByRole('button', { name: 'MCP Servers' });
+    expect(item).toHaveAttribute('data-active', 'false');
+    await user.click(item);
+
+    expect(window.location.pathname).toBe('/mcp-servers');
+    expect(item).toHaveAttribute('data-active', 'true');
+    expect(
+      await screen.findByRole('heading', { name: 'MCP Servers', level: 2 }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('docs')).toBeInTheDocument();
+  });
+
+  it('hides MCP Servers from a non-operator and replaces its address', async () => {
+    window.history.replaceState(null, '', '/mcp-servers');
+    const push = vi.spyOn(window.history, 'pushState');
+    const { fetchMock } = stubWorkspaceFetch();
+    renderWorkspace();
+
+    expect(
+      screen.queryByRole('button', { name: 'MCP Servers' }),
+    ).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Ask your Documents' }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/');
+    expect(push).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('heading', { name: 'MCP Servers', level: 2 }),
+    ).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url) === '/api/mcp-servers'),
+    ).toBe(false);
   });
 
   it('opens Documents at /documents, marks it active and survives a reload', async () => {

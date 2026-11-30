@@ -2,10 +2,10 @@ import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
-import { ASK_PATH, DOCUMENTS_PATH, useRoute } from './useRoute';
+import { ASK_PATH, DOCUMENTS_PATH, MCP_SERVERS_PATH, useRoute } from './useRoute';
 
 function RouteProbe() {
-  const { path, navigate } = useRoute();
+  const { path, navigate, replace } = useRoute();
   return (
     <div>
       <span data-testid="path">{path}</span>
@@ -14,6 +14,12 @@ function RouteProbe() {
       </button>
       <button type="button" onClick={() => navigate(DOCUMENTS_PATH)}>
         Documents
+      </button>
+      <button type="button" onClick={() => navigate(MCP_SERVERS_PATH)}>
+        MCP Servers
+      </button>
+      <button type="button" onClick={() => replace(ASK_PATH)}>
+        Replace with Ask
       </button>
     </div>
   );
@@ -85,5 +91,33 @@ describe('useRoute', () => {
 
     expect(path()).toBe('/');
     expect(window.location.pathname).toBe('/');
+  });
+
+  it('reads and navigates to the MCP Servers page', async () => {
+    window.history.replaceState(null, '', '/mcp-servers');
+    const user = userEvent.setup();
+    render(<RouteProbe />);
+
+    expect(path()).toBe(MCP_SERVERS_PATH);
+
+    await user.click(screen.getByRole('button', { name: 'MCP Servers' }));
+
+    expect(window.location.pathname).toBe(MCP_SERVERS_PATH);
+    expect(path()).toBe(MCP_SERVERS_PATH);
+  });
+
+  it('replaces the address without pushing a history entry', async () => {
+    window.history.replaceState(null, '', '/mcp-servers');
+    const push = vi.spyOn(window.history, 'pushState');
+    const replace = vi.spyOn(window.history, 'replaceState');
+    const user = userEvent.setup();
+    render(<RouteProbe />);
+
+    await user.click(screen.getByRole('button', { name: 'Replace with Ask' }));
+
+    expect(window.location.pathname).toBe(ASK_PATH);
+    expect(path()).toBe(ASK_PATH);
+    expect(push).not.toHaveBeenCalled();
+    expect(replace).toHaveBeenCalledWith(null, '', ASK_PATH);
   });
 });

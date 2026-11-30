@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -285,6 +286,40 @@ func TestMCPServerServiceFailsClosedForANonOperator(t *testing.T) {
 				t.Errorf("%s as a non-operator = %v, want a 403 AppError", name, err)
 			}
 		})
+	}
+}
+
+// TestMCPServerServiceListsOfferedToolsOnlyForAConnectedServer checks the API
+// item's offered_tools: the live session's sorted tools when connected, empty
+// for any other status.
+func TestMCPServerServiceListsOfferedToolsOnlyForAConnectedServer(t *testing.T) {
+	repo := &serviceMCPRepo{stored: []types.MCPServerRecord{
+		{Name: "docs", URL: "http://docs/mcp", Tools: []string{"search"}},
+		{Name: "down", URL: "http://down/mcp", Tools: []string{"search"}},
+	}}
+	offered := []types.MCPToolInfo{
+		{Name: "fetch", Description: "Fetch a page"},
+		{Name: "search", Description: "Search the corpus"},
+	}
+	manager := &serviceMCPManager{statuses: map[string]types.MCPConnectionStatus{
+		"docs": {Connected: true, MissingTools: []string{}, OfferedTools: offered},
+		"down": {MissingTools: []string{}, Failure: &types.MCPFailure{Cause: types.MCPFailureTimeout}},
+	}}
+	svc := NewMCPServerService(repo, manager, nil)
+
+	servers, err := svc.ListMCPServers(mcpOperatorContext())
+	if err != nil {
+		t.Fatalf("ListMCPServers: %v", err)
+	}
+	if len(servers) != 2 || servers[0].Name != "docs" || servers[1].Name != "down" {
+		t.Fatalf("servers = %+v, want docs then down", servers)
+	}
+	if servers[0].Status != types.MCPStateConnected ||
+		!slices.Equal(servers[0].OfferedTools, offered) {
+		t.Errorf("docs = %+v, want connected with its offered tools", servers[0])
+	}
+	if len(servers[1].OfferedTools) != 0 {
+		t.Errorf("down offered tools = %+v, want none for a failed server", servers[1].OfferedTools)
 	}
 }
 

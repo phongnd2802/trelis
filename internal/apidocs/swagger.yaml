@@ -384,6 +384,14 @@ definitions:
         type: array
       name:
         type: string
+      offered_tools:
+        description: |-
+          OfferedTools are every tool the server offers, by name, when it is
+          connected; empty for any other status. A listed tool need not be on the
+          allow-list.
+        items:
+          $ref: '#/definitions/types.MCPToolInfo'
+        type: array
       source:
         type: string
       status:
@@ -1795,14 +1803,16 @@ paths:
       description: 'Returns every MCP server whose External Tools an Agent Answer
         may call: the YAML entries from mcp.servers first, in config order, then the
         stored ones by name. Each item carries its name, source (config or api), transport,
-        url (http only), timeout as a Go duration string, allow-listed tools, connection
-        status (connected, failed, conflict, needs_reconnect or not_connected), the
-        allow-listed tools the server did not offer, the classified last connection
-        error (null when it connected), and auth (kind none, header or oauth, header_name,
-        header_value_set, client_id, client_secret_set and oauth_connected; a secret
-        value is never returned, not even masked). A stored server whose name a YAML
-        entry also uses is skipped and listed as a conflict. Only an operator may
-        call it; any other caller gets the same 404 as an unknown route.'
+        url (http only), timeout as a Go duration string, allow-listed tools, offered_tools
+        (every tool the server offers with its name and description, sorted by name,
+        when connected; an empty list otherwise), connection status (connected, failed,
+        conflict, needs_reconnect or not_connected), the allow-listed tools the server
+        did not offer, the classified last connection error (null when it connected),
+        and auth (kind none, header or oauth, header_name, header_value_set, client_id,
+        client_secret_set and oauth_connected; a secret value is never returned, not
+        even masked). A stored server whose name a YAML entry also uses is skipped
+        and listed as a conflict. Only an operator may call it; any other caller gets
+        the same 404 as an unknown route.'
       produces:
       - application/json
       responses:
@@ -1851,8 +1861,9 @@ paths:
         into a web form would run on the Trelis host. A failed connection does not
         reject the save: the server is stored, returned with status failed and last_error,
         and retried on the next save or restart; an oauth server never connected is
-        listed as not_connected. Only an operator may call it; any other caller gets
-        the same 404 as an unknown route.'
+        listed as not_connected. offered_tools lists every tool the save''s connection
+        offered, sorted by name, and is empty when it did not connect. Only an operator
+        may call it; any other caller gets the same 404 as an unknown route.'
       parameters:
       - description: The HTTP MCP server and its allow-list
         in: body
@@ -1964,10 +1975,11 @@ paths:
         and a token exchange started before the change writes nothing; changing the
         kind away from header drops the header value. A failed connection does not
         reject the save: the server keeps the stored definition, returned with status
-        failed and last_error, and is retried on the next save or restart. A name
-        defined in mcp.servers is read-only and answers 409; an unknown stored name
-        answers 404. Only an operator may call it; any other caller gets the same
-        404 as an unknown route.'
+        failed and last_error, and is retried on the next save or restart. offered_tools
+        lists every tool the save''s connection offered, sorted by name, and is empty
+        when it did not connect. A name defined in mcp.servers is read-only and answers
+        409; an unknown stored name answers 404. Only an operator may call it; any
+        other caller gets the same 404 as an unknown route.'
       parameters:
       - description: MCP server name
         in: path

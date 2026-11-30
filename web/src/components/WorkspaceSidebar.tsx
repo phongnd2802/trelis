@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Files, Plus } from 'lucide-react';
+import { Files, Plus, Server } from 'lucide-react';
 
 import { describeError, isNotFound, isUnauthorized } from '../api/client';
 import {
@@ -9,6 +9,7 @@ import {
 import {
   ASK_PATH,
   DOCUMENTS_PATH,
+  MCP_SERVERS_PATH,
   type RoutePath,
 } from '../hooks/useRoute';
 import {
@@ -23,25 +24,30 @@ import {
 
 interface WorkspaceSidebarProps {
   view: RoutePath;
+  operator: boolean;
   conversations: StoredConversation[];
   activeId: string | null;
   onNewConversation: () => void;
   onDocuments: () => void;
+  onMcpServers: () => void;
   onOpen: (id: string) => Promise<boolean>;
   onGone: (id: string) => void;
   onUnauthorized: () => void;
 }
 
 /**
- * WorkspaceSidebar offers New conversation and the Documents page, then lists
- * the Principal's recent Conversations. A pick on a phone closes the sheet.
+ * WorkspaceSidebar offers New conversation and the Documents page, MCP Servers
+ * to an operator, then lists the Principal's recent Conversations. A pick on a
+ * phone closes the sheet.
  */
 export function WorkspaceSidebar({
   view,
+  operator,
   conversations,
   activeId,
   onNewConversation,
   onDocuments,
+  onMcpServers,
   onOpen,
   onGone,
   onUnauthorized,
@@ -105,6 +111,17 @@ export function WorkspaceSidebar({
                 <span>Documents</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
+            {operator && (
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  isActive={view === MCP_SERVERS_PATH}
+                  onClick={() => pick(onMcpServers)}
+                >
+                  <Server />
+                  <span>MCP Servers</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            )}
           </SidebarMenu>
         </SidebarGroupContent>
       </SidebarGroup>

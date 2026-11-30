@@ -83,6 +83,7 @@ func (m *Manager) Apply(ctx context.Context, server config.MCPServer) types.MCPC
 	} else {
 		status.Connected = true
 		status.MissingTools = session.MissingTools()
+		status.OfferedTools = session.OfferedTools()
 		for _, tool := range status.MissingTools {
 			logger.Ctx(ctx).Warn("mcp: configured tool not offered",
 				zap.String("server", server.Name), zap.String("tool", tool))
@@ -280,6 +281,7 @@ func (m *Manager) closeSession(ctx context.Context, session *Session) {
 // slices.
 func cloneStatus(status types.MCPConnectionStatus) types.MCPConnectionStatus {
 	status.MissingTools = slices.Clone(status.MissingTools)
+	status.OfferedTools = slices.Clone(status.OfferedTools)
 	return status
 }
 
