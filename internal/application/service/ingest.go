@@ -75,9 +75,12 @@ func NewIngestService(store db.Store, documents interfaces.DocumentRepository,
 
 // ParseAndChunk parses one upload of a Document's Source File, splits the
 // Markdown into Chunks and, in one transaction, replaces the Document's
-// Chunks and Parent Chunks. It leaves the Document processing for the embed
-// batches; Complete marks it completed once every Chunk has a vector. It
-// reports what it stored and how the tier chain chose it, and records
+// Chunks and Parent Chunks. It stores the parsed Markdown at
+// file.MarkdownKey, so a reader can map a Chunk's offsets back onto the exact
+// text they index; the bytes are written only once the split has Chunks, and
+// a retry overwrites the same key. It leaves the Document processing for the
+// embed batches; Complete marks it completed once every Chunk has a vector.
+// It reports what it stored and how the tier chain chose it, and records
 // parse_started for attempt before it starts and parse_finished in the
 // transaction that commits the Chunks; each event is committed only while
 // uploadID is still the Document's current upload. With parent-child mode off
@@ -147,10 +150,16 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 		return types.ChunkingResult{}, types.NewUnparseableError("the Source File has no extractable text", nil)
 	}
 	// Write the objects only once the split has Chunks: a parse that stores
-	// nothing must not leave Figure objects under the upload, where no
-	// reconcile pass would find them.
+	// nothing must not leave objects under the upload, where no reconcile
+	// pass would find them. The Markdown is the text the splitter saw, with
+	// the Figure links already rewritten, so the Chunk offsets index into
+	// exactly these bytes.
 	if err := s.storeFigures(ctx, figures); err != nil {
 		return types.ChunkingResult{}, err
+	}
+	if err := s.files.PutObject(ctx, file.MarkdownKey(documentID, uploadID),
+		[]byte(result.MarkdownContent), file.MarkdownContentType); err != nil {
+		return types.ChunkingResult{}, fmt.Errorf("store parsed Markdown of document %s: %w", documentID, err)
 	}
 	withParents := s.splitter.ParentChunkSize > 0
 	set := chunkSet(documentID, split, withParents)

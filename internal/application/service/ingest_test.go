@@ -90,6 +90,8 @@ type fakeSourceFile struct {
 	written map[string][]byte
 	// writtenTypes records the content type each object was written with.
 	writtenTypes map[string]string
+	// putErr, when set, fails every PutObject instead of storing anything.
+	putErr error
 }
 
 func (f *fakeSourceFile) GetFile(context.Context, string) (io.ReadCloser, error) {
@@ -97,6 +99,9 @@ func (f *fakeSourceFile) GetFile(context.Context, string) (io.ReadCloser, error)
 }
 
 func (f *fakeSourceFile) PutObject(_ context.Context, key string, data []byte, contentType string) error {
+	if f.putErr != nil {
+		return f.putErr
+	}
 	if f.written == nil {
 		f.written = map[string][]byte{}
 		f.writtenTypes = map[string]string{}
@@ -878,8 +883,101 @@ func TestParseAndChunkStoresNoFiguresWhenTheyAreOff(t *testing.T) {
 	if len(figures.replaced) != 0 {
 		t.Errorf("ReplaceFigures ran %d times with figures off, want never", len(figures.replaced))
 	}
-	if len(files.written) != 0 {
-		t.Errorf("wrote objects %v with figures off, want none", files.written)
+	if _, ok := files.written[file.MarkdownKey(documentID, uploadID)]; !ok {
+		t.Error("the parsed Markdown was not stored with figures off")
+	}
+	for key := range files.written {
+		if strings.Contains(key, "/figures/") {
+			t.Errorf("wrote Figure object %s with figures off, want none", key)
+		}
+	}
+}
+
+func TestParseAndChunkStoresTheRewrittenMarkdownItsChunksIndexInto(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		UploadID:  uploadID,
+		Title:     "report.docx",
+		FileName:  "report.docx",
+		FileType:  "docx",
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	const markdown = "Quarterly report\n\n![Shipping chart](images/image-1.png)\n\nClosing words.\n"
+	chunks := &fakeIngestChunks{}
+	files := &fakeSourceFile{content: []byte("the file's bytes")}
+	svc := NewIngestService(fakeIngestStore{}, &fakeIngestDocuments{doc: doc}, chunks,
+		&fakeIngestEvents{}, files,
+		&fakeDocumentParser{
+			markdown: markdown,
+			imageRefs: []types.ImageRef{
+				figureRef("image-1.png", "image/png", pngBytes(t, 70, 70)),
+			},
+		}, nil, chunker.DefaultConfig(),
+		WithFigures(&fakeIngestFigures{}, FigureSettings{Enabled: true, MaxPerDocument: 100}))
+
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+		t.Fatalf("ParseAndChunk: %v", err)
+	}
+
+	key := file.MarkdownKey(documentID, uploadID)
+	stored, ok := files.written[key]
+	if !ok {
+		t.Fatalf("stored objects %v, want the parsed Markdown at %s", files.written, key)
+	}
+	figureID := uuid.NewSHA1(uploadID, []byte("1"))
+	want := strings.Replace(markdown, "images/image-1.png", "figure:"+figureID.String(), 1)
+	if string(stored) != want {
+		t.Errorf("stored Markdown = %q, want the Figure link rewritten to %q", stored, want)
+	}
+	if got := files.writtenTypes[key]; got != file.MarkdownContentType {
+		t.Errorf("stored content type = %q, want %s", got, file.MarkdownContentType)
+	}
+	if len(chunks.sets) != 1 {
+		t.Fatalf("ReplaceChunks ran %d times, want once", len(chunks.sets))
+	}
+	runes := []rune(string(stored))
+	for _, chunk := range chunks.sets[0].Chunks {
+		if got := string(runes[chunk.StartOffset:chunk.EndOffset]); got != chunk.Content {
+			t.Errorf("stored Markdown[%d:%d] = %q, want the Chunk's content %q",
+				chunk.StartOffset, chunk.EndOffset, got, chunk.Content)
+		}
+	}
+}
+
+func TestParseAndChunkReturnsAStorageFailureForTheMarkdown(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+	doc := &types.Document{
+		ID:        documentID,
+		UploadID:  uploadID,
+		Title:     "notes.md",
+		FileName:  "notes.md",
+		FileType:  "md",
+		ObjectKey: file.SourceKey(documentID, uploadID),
+	}
+	putErr := errors.New("bucket unreachable")
+	files := &fakeSourceFile{content: []byte("the file's bytes"), putErr: putErr}
+	chunks := &fakeIngestChunks{}
+	events := &fakeIngestEvents{}
+	svc := NewIngestService(fakeIngestStore{}, &fakeIngestDocuments{doc: doc}, chunks,
+		events, files, &fakeDocumentParser{markdown: "# Notes\n\nThe launch was in 2024.\n"},
+		nil, chunker.DefaultConfig())
+
+	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1)
+	if !errors.Is(err, putErr) {
+		t.Fatalf("ParseAndChunk = %v, want the storage failure %v", err, putErr)
+	}
+	var unparseable *types.UnparseableError
+	if errors.As(err, &unparseable) {
+		t.Errorf("ParseAndChunk = %v, want a retryable storage failure, not an unparseable one", err)
+	}
+	if len(chunks.sets) != 0 {
+		t.Errorf("ReplaceChunks ran %d times, want none after the Markdown could not be stored", len(chunks.sets))
+	}
+	for _, event := range events.inserted {
+		if event.Type == types.IngestEventParseFinished {
+			t.Errorf("events = %v, want no parse_finished after the Markdown could not be stored", event.Type)
+		}
 	}
 }
 

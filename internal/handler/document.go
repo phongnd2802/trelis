@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/phongnd2802/trelis/internal/application/service/file"
 	"github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/types"
@@ -424,6 +425,49 @@ func (h *DocumentHandler) DownloadDocumentFile(w http.ResponseWriter, r *http.Re
 	if _, err := io.Copy(w, body); err != nil {
 		// The status is already sent; the client sees a short body.
 		logger.Ctx(r.Context()).Error("stream source file", zap.Stringer("document", doc.ID), zap.Error(err))
+	}
+}
+
+// GetDocumentMarkdown streams the parsed Markdown of a Document the caller
+// can read: the exact text the Chunks' offsets index into, so a client can
+// show the Document and highlight a Chunk. It is served inline, never as an
+// attachment. A Document with no stored Markdown, because it was ingested
+// before Markdown was kept or its ingest has not parsed it yet, answers 404
+// with "markdown not stored".
+//
+//	@Summary		Get a Document's parsed Markdown
+//	@Description	Streams the exact Markdown the Document's Chunks index into, served inline as text/markdown with nosniff, a sandbox CSP and no caching. A caller who cannot read the Document gets 404, the same as for one that does not exist. A Document with no stored Markdown gets 404 with "markdown not stored".
+//	@Tags			documents
+//	@Produce		text/markdown
+//	@Security		bearerAuth
+//	@Param			id	path	string	true	"Document ID"	format(uuid)
+//	@Success		200	{string}	string	"The parsed Markdown"
+//	@Failure		401	{object}	router.ErrorResponse	"Missing or invalid API key"
+//	@Failure		404	{object}	handler.ErrorResponse	"No readable Document with that ID, or no parsed Markdown is stored for it"
+//	@Failure		500	{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
+//	@Router			/documents/{id}/markdown [get]
+func (h *DocumentHandler) GetDocumentMarkdown(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, r, errors.NewNotFoundError("Document not found"))
+		return
+	}
+	body, err := h.service.GetDocumentMarkdown(r.Context(), id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	defer func() { _ = body.Close() }()
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", file.MarkdownContentType)
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Security-Policy", "sandbox")
+	hdr.Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, body); err != nil {
+		// The status is already sent; the client sees a short body.
+		logger.Ctx(r.Context()).Error("stream parsed Markdown", zap.Stringer("document", id), zap.Error(err))
 	}
 }
 

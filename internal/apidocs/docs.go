@@ -1049,6 +1049,59 @@ const docTemplate = `{
                 }
             }
         },
+        "/documents/{id}/markdown": {
+            "get": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Streams the exact Markdown the Document's Chunks index into, served inline as text/markdown with nosniff, a sandbox CSP and no caching. A caller who cannot read the Document gets 404, the same as for one that does not exist. A Document with no stored Markdown gets 404 with \"markdown not stored\".",
+                "produces": [
+                    "text/markdown"
+                ],
+                "tags": [
+                    "documents"
+                ],
+                "summary": "Get a Document's parsed Markdown",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Document ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "The parsed Markdown",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No readable Document with that ID, or no parsed Markdown is stored for it",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/groups/{name}/members": {
             "post": {
                 "security": [

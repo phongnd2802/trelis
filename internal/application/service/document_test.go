@@ -1156,3 +1156,115 @@ func TestGetFigureAnswersNotFoundForASupersededUpload(t *testing.T) {
 	_, _, err := svc.GetFigure(ctx, doc.ID, stale.ID)
 	assertFigureNotFound(t, err)
 }
+
+// assertMarkdownNotStored checks err is the not-found error a Document with
+// no stored parsed Markdown answers, distinct from a missing Document's.
+func assertMarkdownNotStored(t *testing.T, err error) {
+	t.Helper()
+	want := werrors.NewMarkdownNotStoredError()
+	appErr, ok := werrors.IsAppError(err)
+	if !ok {
+		t.Fatalf("error = %v, want an *errors.AppError", err)
+	}
+	if appErr.Code != want.Code || appErr.HTTPCode != want.HTTPCode || appErr.Message != want.Message {
+		t.Errorf("error = %d %q, want %d %q", appErr.Code, appErr.Message, want.Code, want.Message)
+	}
+}
+
+func TestGetDocumentMarkdownServesAReadableDocumentsParsedMarkdown(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	const markdown = "# Notes\n\nThe launch was in 2024.\n"
+	files := filetest.NewMemory()
+	files.SeedObject(file.MarkdownKey(doc.ID, doc.UploadID), []byte(markdown), time.Now())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	body, err := svc.GetDocumentMarkdown(ctx, doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocumentMarkdown: %v", err)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != markdown {
+		t.Errorf("body = %q, want the stored parsed Markdown %q", data, markdown)
+	}
+}
+
+func TestGetDocumentMarkdownAnswersNotFoundForAnUnreadableDocument(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	_, owner := principalContext(t, store, "alice")
+	outsiderCtx, _ := principalContext(t, store, "bob")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(file.MarkdownKey(doc.ID, doc.UploadID), []byte("# Notes\n"), time.Now())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, err := svc.GetDocumentMarkdown(outsiderCtx, doc.ID)
+	appErr, ok := werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrNotFound || appErr.Message != "Document not found" {
+		t.Errorf("error = %v, want the missing-Document 404", err)
+	}
+}
+
+func TestGetDocumentMarkdownAnswersNotFoundWhenNoMarkdownIsStored(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	_, err := svc.GetDocumentMarkdown(ctx, doc.ID)
+	assertMarkdownNotStored(t, err)
+}
+
+func TestGetDocumentMarkdownAnswersNotFoundForASupersededUpload(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(file.MarkdownKey(doc.ID, doc.UploadID), []byte("# Old\n"), time.Now())
+	moveDocumentToUpload(t, store, doc, uuid.New())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, err := svc.GetDocumentMarkdown(ctx, doc.ID)
+	assertMarkdownNotStored(t, err)
+}
+
+func TestGetDocumentMarkdownLogsAMissingObjectAtDebug(t *testing.T) {
+	ctx, logs := observedContext()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerRow, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := ingestDocument(t, store, ownerRow.ID)
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+	ownerCtx := types.WithPrincipal(ctx, types.Principal{ID: ownerRow.ID, Name: ownerRow.Name})
+
+	_, err = svc.GetDocumentMarkdown(ownerCtx, doc.ID)
+	assertMarkdownNotStored(t, err)
+
+	entries := logs.FilterMessage("parsed Markdown not stored").All()
+	if len(entries) != 1 {
+		t.Fatalf("logger saw %d missing-Markdown lines, want 1: %v", len(entries), logs.All())
+	}
+	entry := entries[0]
+	if entry.Level != zapcore.DebugLevel {
+		t.Errorf("level = %v, want debug because the request log already records the 404", entry.Level)
+	}
+	fields := entry.ContextMap()
+	if len(fields) != 2 {
+		t.Errorf("fields = %v, want only the document ID and key", fields)
+	}
+	if fields["document"] != doc.ID.String() {
+		t.Errorf("document = %v, want %s", fields["document"], doc.ID)
+	}
+	if fields["key"] != file.MarkdownKey(doc.ID, doc.UploadID) {
+		t.Errorf("key = %v, want %s", fields["key"], file.MarkdownKey(doc.ID, doc.UploadID))
+	}
+}

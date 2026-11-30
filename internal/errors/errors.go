@@ -6,8 +6,8 @@
 // ErrRequestEntityTooLarge, ErrModelProvider, ErrPreconditionFailed and
 // ErrBadGateway are added, along with NewForbiddenError, NewConflictError,
 // NewPreconditionFailedError, NewModelProviderError, NewBadGatewayError,
-// NewFigureNotFoundError and the AppError cause/Unwrap, and IsAppError
-// unwraps. See NOTICE.
+// NewFigureNotFoundError, NewMarkdownNotStoredError and the AppError
+// cause/Unwrap, and IsAppError unwraps. See NOTICE.
 
 // Package errors is the application error a handler answers with: a stable
 // numeric code, a message fit for the client, and the HTTP status.
@@ -107,6 +107,14 @@ func NewNotFoundError(message string) *AppError {
 // the service share it so those bodies cannot drift apart.
 func NewFigureNotFoundError() *AppError {
 	return NewNotFoundError("Figure not found")
+}
+
+// NewMarkdownNotStoredError is the not-found answer for a readable Document
+// with no stored parsed Markdown: it was ingested before Markdown was kept,
+// or its ingest is still pending or has failed. The service and the tests
+// share it so the message lives in one place.
+func NewMarkdownNotStoredError() *AppError {
+	return NewNotFoundError("markdown not stored")
 }
 
 // NewForbiddenError creates a forbidden error: the caller may read the

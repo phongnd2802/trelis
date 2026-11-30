@@ -38,6 +38,22 @@ func TestFigureKeyNamesTheSeqAndExtUnderTheUpload(t *testing.T) {
 	}
 }
 
+func TestMarkdownKeyNamesTheParsedFileUnderTheUpload(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+
+	key := MarkdownKey(documentID, uploadID)
+	if want := DocumentPrefix(documentID) + uploadID.String() + "/parsed.md"; key != want {
+		t.Errorf("MarkdownKey = %q, want %q", key, want)
+	}
+	gotDocument, gotUpload, err := ParseKey(key)
+	if err != nil {
+		t.Fatalf("ParseKey(%q): %v", key, err)
+	}
+	if gotDocument != documentID || gotUpload != uploadID {
+		t.Errorf("ParseKey = %s/%s, want %s/%s", gotDocument, gotUpload, documentID, uploadID)
+	}
+}
+
 func TestParseKeyRejectsKeysOutsideTheLayout(t *testing.T) {
 	for _, key := range []string{
 		"figures/1.png",

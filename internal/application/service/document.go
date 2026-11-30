@@ -412,6 +412,30 @@ func (s *documentService) GetDocumentFile(ctx context.Context, id uuid.UUID) (*t
 	return doc, body, nil
 }
 
+// GetDocumentMarkdown opens the parsed Markdown of a Document the caller can
+// read: the exact text the Chunks' offsets index into. A Document they cannot
+// read is the same not-found error as a missing one. A Document with no
+// stored Markdown, because it was ingested before Markdown was kept or its
+// ingest has not parsed it yet, answers NewMarkdownNotStoredError's 404; that
+// is expected, so it is logged at DEBUG. The caller closes the reader.
+func (s *documentService) GetDocumentMarkdown(ctx context.Context, id uuid.UUID) (io.ReadCloser, error) {
+	_, doc, err := s.readableDocument(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	key := file.MarkdownKey(doc.ID, doc.UploadID)
+	body, err := s.fileSvc.GetFile(ctx, key)
+	if errors.Is(err, interfaces.ErrFileNotFound) {
+		logger.Ctx(ctx).Debug("parsed Markdown not stored",
+			zap.Stringer("document", id), zap.String("key", key))
+		return nil, werrors.NewMarkdownNotStoredError()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open parsed Markdown of document %s: %w", id, err)
+	}
+	return body, nil
+}
+
 // GetFigure opens the bytes of one Figure of a Document the caller can read.
 // Every miss answers the same "Figure not found" error: a Document they
 // cannot read, a Figure of another Document or of an upload the Document no

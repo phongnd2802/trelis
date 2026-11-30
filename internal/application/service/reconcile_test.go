@@ -215,6 +215,29 @@ func TestReconcileDeletesAStaleUploadAndKeepsTheCurrentOne(t *testing.T) {
 	}
 }
 
+func TestReconcileDeletesAReplacedUploadsParsedMarkdown(t *testing.T) {
+	documentID, currentUpload, staleUpload := uuid.New(), uuid.New(), uuid.New()
+	files := filetest.NewMemory()
+	currentKey := file.SourceKey(documentID, currentUpload)
+	staleMarkdown := file.MarkdownKey(documentID, staleUpload)
+	// The current upload is old too: only a replaced upload is ever deleted.
+	files.SeedObject(currentKey, []byte("current"), reconcileNow.Add(-3*time.Hour))
+	files.SeedObject(staleMarkdown, []byte("# old"), reconcileNow.Add(-2*time.Hour))
+	documents := &fakeReconcileDocuments{uploads: map[uuid.UUID]types.DocumentUpload{documentID: {
+		DocumentID:  documentID,
+		UploadID:    currentUpload,
+		ParseStatus: types.ParseStatusCompleted,
+	}}}
+	svc := testReconciler(documents, files, &fakeReconcileStarter{})
+
+	if err := svc.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if keys := files.Keys(); !slices.Equal(keys, []string{currentKey}) {
+		t.Errorf("store holds %v, want only the current upload %q", keys, currentKey)
+	}
+}
+
 func TestReconcileKeepsAStaleUploadUntilTheNewVersionFinishes(t *testing.T) {
 	for _, status := range []string{types.ParseStatusPending, types.ParseStatusProcessing} {
 		t.Run(status, func(t *testing.T) {

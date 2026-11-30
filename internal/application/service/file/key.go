@@ -26,6 +26,17 @@ func FigureKey(documentID, uploadID uuid.UUID, seq int, ext string) string {
 	return fmt.Sprintf("%sfigures/%d.%s", UploadPrefix(documentID, uploadID), seq, ext)
 }
 
+// MarkdownContentType is the media type the parsed Markdown is stored and
+// served with.
+const MarkdownContentType = "text/markdown; charset=utf-8"
+
+// MarkdownKey is the object key of the parsed Markdown of one upload of a
+// Document: the exact text the Chunks' offsets index into. It shares the
+// upload's lifecycle and is removed with its prefix.
+func MarkdownKey(documentID, uploadID uuid.UUID) string {
+	return UploadPrefix(documentID, uploadID) + "parsed.md"
+}
+
 // DocumentPrefix is the object key prefix of every upload of a Document.
 func DocumentPrefix(documentID uuid.UUID) string {
 	return fmt.Sprintf("%s%s/", DocumentsPrefix, documentID)
