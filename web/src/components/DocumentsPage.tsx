@@ -30,12 +30,13 @@ import {
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import {
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarMenu,
-  SidebarMenuItem,
-} from './ui/sidebar';
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from './ui/table';
 
 const PAGE_SIZE = 20;
 
@@ -74,22 +75,59 @@ function applyIngestEvent(
   }
 }
 
-interface DocumentsSidebarProps {
+/** formatFileSize renders a Source File's size in bytes, KB, MB or GB. */
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** formatUploaded renders a Document's creation date in the local short form. */
+function formatUploaded(createdAt: string): string {
+  return new Date(createdAt).toLocaleDateString();
+}
+
+interface DocumentFacts {
+  type: string;
+  size: string;
+  uploaded: string;
+  owner: string;
+}
+
+/** documentFacts is the table text for a Document's type, size, date and owner. */
+function documentFacts(document: DocumentRow): DocumentFacts {
+  return {
+    type: document.file_type,
+    size: formatFileSize(document.file_size),
+    uploaded: formatUploaded(document.created_at),
+    owner: document.owned ? 'You' : 'Shared with you',
+  };
+}
+
+interface DocumentsPageProps {
   apiKey: string;
   principal: Principal;
+  active: boolean;
   onUnauthorized: () => void;
 }
 
 /**
- * DocumentsSidebar lists the Documents the caller can read, uploads a Source
- * File with an Access List, follows its ingest, and deletes owned Documents
- * after confirming.
+ * DocumentsPage lists the Documents the caller can read, uploads a Source File
+ * with an Access List, follows its ingest, and deletes owned Documents after
+ * confirming.
  */
-export function DocumentsSidebar({
+export function DocumentsPage({
   apiKey,
   principal,
+  active,
   onUnauthorized,
-}: DocumentsSidebarProps) {
+}: DocumentsPageProps) {
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
   const [total, setTotal] = useState(0);
   const [pagesLoaded, setPagesLoaded] = useState(0);
@@ -103,15 +141,15 @@ export function DocumentsSidebar({
     Record<string, IngestEvent[]>
   >({});
   const followers = useRef(new Map<string, AbortController>());
-  const rowRefs = useRef(new Map<string, HTMLElement>());
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
 
   const reportFailure = useCallback(
-    (err: unknown) => {
+    (err: unknown, message?: string) => {
       if (isUnauthorized(err)) {
         onUnauthorized();
         return;
       }
-      setError(describeError(err));
+      setError(message ?? describeError(err));
     },
     [onUnauthorized],
   );
@@ -123,6 +161,12 @@ export function DocumentsSidebar({
         : [document, ...current],
     );
   }
+
+  useEffect(() => {
+    if (active) return;
+    setUploadOpen(false);
+    setDeleting(null);
+  }, [active]);
 
   useEffect(() => {
     let cancelled = false;
@@ -267,11 +311,7 @@ export function DocumentsSidebar({
     try {
       await refreshLoadedPages();
     } catch (err) {
-      if (isUnauthorized(err)) {
-        onUnauthorized();
-        return;
-      }
-      setError('Could not refresh the list.');
+      reportFailure(err, 'Could not refresh the list.');
     }
   }
 
@@ -289,88 +329,136 @@ export function DocumentsSidebar({
 
   return (
     <>
-      <SidebarGroup className="min-h-0">
-        <div className="flex items-center justify-between gap-2 px-2">
-          <SidebarGroupLabel className="h-auto px-0">Documents</SidebarGroupLabel>
-          <Button variant="outline" size="xs" onClick={() => setUploadOpen(true)}>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 md:px-6">
+          <div className="min-w-0 space-y-0.5">
+            <h2 className="text-xl font-semibold">Documents</h2>
+            <p className="text-sm text-muted-foreground">
+              {total} {total === 1 ? 'Document' : 'Documents'}
+            </p>
+          </div>
+          <Button onClick={() => setUploadOpen(true)}>
             <Upload />
             Upload
           </Button>
-        </div>
-        <SidebarGroupContent>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
           {loading && documents.length === 0 ? (
-            <p className="px-2 py-1 text-sm text-muted-foreground">
-              Loading Documents…
-            </p>
+            <p className="text-sm text-muted-foreground">Loading Documents…</p>
           ) : documents.length === 0 && !error ? (
-            <p className="px-2 py-1 text-sm text-muted-foreground">
-              No Documents yet
+            <p className="text-sm text-muted-foreground">
+              No Documents yet. Upload one to start.
             </p>
           ) : documents.length === 0 ? null : (
-            <SidebarMenu>
-              {documents.map((document) => (
-                <SidebarMenuItem
-                  key={document.id}
-                  ref={(node) => {
-                    if (node) rowRefs.current.set(document.id, node);
-                    else rowRefs.current.delete(document.id);
-                  }}
-                  data-document-id={document.id}
-                  data-highlighted={highlighted === document.id ? 'true' : undefined}
-                  className={cn(
-                    'rounded-md',
-                    highlighted === document.id && 'bg-sidebar-accent ring-2 ring-ring',
-                  )}
-                >
-                  <div className="flex items-start gap-1 rounded-md p-2 hover:bg-sidebar-accent">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <p className="truncate text-sm font-medium" title={document.title}>
-                        {document.title}
-                      </p>
-                      <Badge variant={STATUS[document.parse_status].variant}>
-                        {STATUS[document.parse_status].label}
-                      </Badge>
-                      {document.parse_status === 'failed' && document.parse_error && (
-                        <p className="text-xs break-words text-destructive">
-                          {document.parse_error}
-                        </p>
-                      )}
-                    </div>
-                    {document.owned && (
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Delete ${document.title}`}
-                        onClick={() => setDeleting(document)}
+            <>
+              <Table className="table-fixed">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-[52%] md:w-[38%]">Title</TableHead>
+                    <TableHead className="w-28">Status</TableHead>
+                    <TableHead className="hidden w-20 md:table-cell">Type</TableHead>
+                    <TableHead className="hidden w-24 md:table-cell">Size</TableHead>
+                    <TableHead className="hidden w-28 md:table-cell">
+                      Uploaded
+                    </TableHead>
+                    <TableHead className="hidden w-36 md:table-cell">Owner</TableHead>
+                    <TableHead className="w-12">
+                      <span className="sr-only">Actions</span>
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {documents.map((document) => {
+                    const facts = documentFacts(document);
+                    return (
+                      <TableRow
+                        key={document.id}
+                        ref={(node) => {
+                          if (node) rowRefs.current.set(document.id, node);
+                          else rowRefs.current.delete(document.id);
+                        }}
+                        data-document-id={document.id}
+                        data-highlighted={
+                          highlighted === document.id ? 'true' : undefined
+                        }
+                        className={cn(
+                          highlighted === document.id && 'bg-muted ring-2 ring-ring',
+                        )}
                       >
-                        <Trash2 />
-                      </Button>
-                    )}
-                  </div>
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
-          )}
+                        <TableCell className="font-medium">
+                          <p className="truncate" title={document.title}>
+                            {document.title}
+                          </p>
+                          {document.parse_status === 'failed' &&
+                            document.parse_error && (
+                              <p className="mt-1 text-xs break-words text-destructive">
+                                {document.parse_error}
+                              </p>
+                            )}
+                          <p className="mt-1 text-xs break-words whitespace-normal text-muted-foreground md:hidden">
+                            {facts.type} · {facts.size}
+                          </p>
+                          <p className="mt-0.5 text-xs break-words whitespace-normal text-muted-foreground md:hidden">
+                            {facts.uploaded} · {facts.owner}
+                          </p>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={STATUS[document.parse_status].variant}>
+                            {STATUS[document.parse_status].label}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell">
+                          {facts.type}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell">
+                          {facts.size}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell">
+                          {facts.uploaded}
+                        </TableCell>
+                        <TableCell className="hidden md:table-cell">
+                          {facts.owner}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {document.owned && (
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`Delete ${document.title}`}
+                              onClick={() => setDeleting(document)}
+                            >
+                              <Trash2 />
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
 
-          {!loading && documents.length < total && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="w-full"
-              disabled={loadingMore}
-              onClick={loadMore}
-            >
-              {loadingMore ? 'Loading…' : 'Load more'}
-            </Button>
+              {documents.length < total && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="mt-4 w-full"
+                  disabled={loadingMore}
+                  onClick={loadMore}
+                >
+                  {loadingMore ? 'Loading…' : 'Load more'}
+                </Button>
+              )}
+            </>
           )}
 
           {error && (
-            <p role="alert" className="px-2 py-1 text-sm text-destructive">
+            <p role="alert" className="py-2 text-sm text-destructive">
               {error}
             </p>
           )}
-        </SidebarGroupContent>
-      </SidebarGroup>
+        </div>
+      </div>
 
       <UploadDialog
         apiKey={apiKey}

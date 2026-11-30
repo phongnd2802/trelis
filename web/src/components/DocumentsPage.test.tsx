@@ -15,8 +15,7 @@ import type {
   IngestEvent,
   Principal,
 } from '../types';
-import { DocumentsSidebar } from './DocumentsSidebar';
-import { SidebarProvider } from './ui/sidebar';
+import { DocumentsPage } from './DocumentsPage';
 
 const principal: Principal = {
   id: 'principal-1',
@@ -131,15 +130,14 @@ function stubDocuments(options: FetchOptions) {
   return { fetchMock, stream, eventCalls: () => eventCalls };
 }
 
-function renderSidebar(onUnauthorized = vi.fn()) {
+function renderPage(onUnauthorized = vi.fn()) {
   return render(
-    <SidebarProvider>
-      <DocumentsSidebar
-        apiKey="secret"
-        principal={principal}
-        onUnauthorized={onUnauthorized}
-      />
-    </SidebarProvider>,
+    <DocumentsPage
+      apiKey="secret"
+      principal={principal}
+      active
+      onUnauthorized={onUnauthorized}
+    />,
   );
 }
 
@@ -165,7 +163,7 @@ function ingestFrame(
   );
 }
 
-async function uploadFromSidebar(
+async function uploadFromPage(
   user: ReturnType<typeof userEvent.setup>,
   stream: ControlledStream,
   fetchMock: ReturnType<typeof stubFetch>,
@@ -186,7 +184,7 @@ async function uploadFromSidebar(
   return stream;
 }
 
-describe('DocumentsSidebar', () => {
+describe('DocumentsPage', () => {
   it('lists each readable Document with its status and a failed parse reason', async () => {
     stubDocuments({
       page: [
@@ -202,7 +200,7 @@ describe('DocumentsSidebar', () => {
       ],
       total: 4,
     });
-    renderSidebar();
+    renderPage();
 
     expect(await screen.findByText('Tax Guide')).toBeInTheDocument();
     expect(within(row('doc-1')).getByText('Completed')).toBeInTheDocument();
@@ -210,6 +208,58 @@ describe('DocumentsSidebar', () => {
     expect(within(row('doc-2')).getByText('The file is not readable.')).toBeInTheDocument();
     expect(within(row('doc-3')).getByText('Pending')).toBeInTheDocument();
     expect(within(row('doc-4')).getByText('Processing')).toBeInTheDocument();
+  });
+
+  it('shows the table columns with the total and who owns each Document', async () => {
+    const createdAt = '2026-01-01T00:00:00Z';
+    stubDocuments({
+      page: [
+        documentRow('doc-1', {
+          title: 'Tax Guide',
+          owned: true,
+          file_type: 'md',
+          file_size: 2048,
+          created_at: createdAt,
+        }),
+        documentRow('doc-2', {
+          title: 'Audit Notes',
+          owned: false,
+          file_type: 'pdf',
+          file_size: 10,
+          created_at: createdAt,
+        }),
+      ],
+      total: 2,
+    });
+    renderPage();
+
+    expect(await screen.findByText('Tax Guide')).toBeInTheDocument();
+    expect(screen.getByText('2 Documents')).toBeInTheDocument();
+    for (const column of ['Title', 'Status', 'Type', 'Size', 'Uploaded', 'Owner']) {
+      expect(
+        screen.getByRole('columnheader', { name: column }),
+      ).toBeInTheDocument();
+    }
+
+    expect(within(row('doc-1')).getByText('Tax Guide')).toHaveAttribute(
+      'title',
+      'Tax Guide',
+    );
+    expect(within(row('doc-1')).getAllByText('You').length).toBeGreaterThan(0);
+    expect(
+      within(row('doc-1')).queryByText('Shared with you'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(row('doc-2')).getAllByText('Shared with you').length,
+    ).toBeGreaterThan(0);
+    expect(within(row('doc-2')).queryByText('You')).not.toBeInTheDocument();
+    expect(
+      within(row('doc-1')).getAllByText('2.0 KB').length,
+    ).toBeGreaterThan(0);
+    expect(
+      within(row('doc-1')).getAllByText(new Date(createdAt).toLocaleDateString())
+        .length,
+    ).toBeGreaterThan(0);
   });
 
   it('loads the next page from Load more and does not repeat a row', async () => {
@@ -222,7 +272,7 @@ describe('DocumentsSidebar', () => {
       nextPage: [documentRow('doc-21', { title: 'Document 21' })],
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await screen.findByText('Document 1');
     await user.click(screen.getByRole('button', { name: 'Load more' }));
@@ -251,11 +301,11 @@ describe('DocumentsSidebar', () => {
       upload: documentRow('doc-new', { title: 'New Note', parse_status: 'pending' }),
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await screen.findByText('Document 1');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromSidebar(user, stream, fetchMock);
+    await uploadFromPage(user, stream, fetchMock);
     await user.click(screen.getByRole('button', { name: 'Done' }));
     await user.click(screen.getByRole('button', { name: 'Load more' }));
 
@@ -277,7 +327,7 @@ describe('DocumentsSidebar', () => {
         documentRow('doc-2', { title: 'Audit Notes', owned: false }),
       ],
     });
-    renderSidebar();
+    renderPage();
 
     expect(await screen.findByRole('button', { name: 'Delete Tax Guide' })).toBeInTheDocument();
     expect(
@@ -290,7 +340,7 @@ describe('DocumentsSidebar', () => {
       page: [documentRow('doc-1', { title: 'Tax Guide' })],
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await user.click(await screen.findByRole('button', { name: 'Delete Tax Guide' }));
     expect(screen.getByRole('alertdialog')).toHaveTextContent('Delete Tax Guide?');
@@ -326,7 +376,7 @@ describe('DocumentsSidebar', () => {
       },
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await user.click(await screen.findByRole('button', { name: 'Delete Tax Guide' }));
     await user.click(screen.getByRole('button', { name: 'Delete' }));
@@ -349,7 +399,7 @@ describe('DocumentsSidebar', () => {
       },
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await user.click(await screen.findByRole('button', { name: 'Delete Tax Guide' }));
     await user.click(screen.getByRole('button', { name: 'Delete' }));
@@ -371,11 +421,11 @@ describe('DocumentsSidebar', () => {
       upload: uploadedDoc,
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
-    await screen.findByText('No Documents yet');
+    await screen.findByText('No Documents yet. Upload one to start.');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromSidebar(user, stream, fetchMock);
+    await uploadFromPage(user, stream, fetchMock);
     await user.click(screen.getByRole('button', { name: 'Done' }));
 
     await user.click(screen.getByRole('button', { name: 'Delete New Note' }));
@@ -404,9 +454,9 @@ describe('DocumentsSidebar', () => {
       uploadResponse: response.promise,
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
-    await screen.findByText('No Documents yet');
+    await screen.findByText('No Documents yet. Upload one to start.');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
     await user.upload(
       screen.getByLabelText('Source File'),
@@ -442,11 +492,11 @@ describe('DocumentsSidebar', () => {
     const uploadedDoc = documentRow('doc-new', { title: 'New Note', parse_status: 'pending' });
     const { fetchMock, stream } = stubDocuments({ page: [], upload: uploadedDoc });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
-    await screen.findByText('No Documents yet');
+    await screen.findByText('No Documents yet. Upload one to start.');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromSidebar(user, stream, fetchMock);
+    await uploadFromPage(user, stream, fetchMock);
 
     await act(async () => {
       stream.send(ingestFrame('parse_started', { attempt: 1 }, 1));
@@ -471,11 +521,11 @@ describe('DocumentsSidebar', () => {
     const uploadedDoc = documentRow('doc-new', { title: 'New Note', parse_status: 'pending' });
     const { fetchMock, stream } = stubDocuments({ page: [], upload: uploadedDoc });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
-    await screen.findByText('No Documents yet');
+    await screen.findByText('No Documents yet. Upload one to start.');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromSidebar(user, stream, fetchMock);
+    await uploadFromPage(user, stream, fetchMock);
 
     await act(async () => {
       stream.send(ingestFrame('parse_started', { attempt: 1 }, 1));
@@ -491,11 +541,11 @@ describe('DocumentsSidebar', () => {
     const uploadedDoc = documentRow('doc-new', { title: 'New Note', parse_status: 'pending' });
     const { fetchMock, stream } = stubDocuments({ page: [], upload: uploadedDoc });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
-    await screen.findByText('No Documents yet');
+    await screen.findByText('No Documents yet. Upload one to start.');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromSidebar(user, stream, fetchMock);
+    await uploadFromPage(user, stream, fetchMock);
     await user.click(screen.getByRole('button', { name: 'Done' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
@@ -519,7 +569,7 @@ describe('DocumentsSidebar', () => {
       duplicateOf: earlier,
     });
     const user = userEvent.setup();
-    renderSidebar();
+    renderPage();
 
     await screen.findByText('Tax Guide');
     await user.click(screen.getByRole('button', { name: 'Upload' }));
@@ -544,17 +594,17 @@ describe('DocumentsSidebar', () => {
         500,
       ),
     );
-    renderSidebar();
+    renderPage();
 
     expect(await screen.findByRole('alert')).toHaveTextContent('The list failed.');
-    expect(screen.queryByText('No Documents yet')).not.toBeInTheDocument();
+    expect(screen.queryByText('No Documents yet. Upload one to start.')).not.toBeInTheDocument();
   });
 
   it('reports a 401 from the list to the app', async () => {
     const fetchMock = stubFetch();
     fetchMock.mockResolvedValue(jsonResponse({ error: 'invalid API key' }, 401));
     const onUnauthorized = vi.fn();
-    renderSidebar(onUnauthorized);
+    renderPage(onUnauthorized);
 
     await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
   });

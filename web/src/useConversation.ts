@@ -14,7 +14,11 @@ export interface UseConversationResult {
   conversationId: string | null;
   conversations: StoredConversation[];
   ensureConversation: (question: string) => Promise<string | null>;
-  openConversation: (id: string) => Promise<Conversation | null>;
+  /** openConversation reads a Conversation unless isCurrent says the pick was overtaken. */
+  openConversation: (
+    id: string,
+    isCurrent?: () => boolean,
+  ) => Promise<Conversation | null>;
   forgetConversation: (id: string) => boolean;
   startNewConversation: () => void;
 }
@@ -72,16 +76,18 @@ export function useConversation(
   );
 
   const openConversation = useCallback(
-    async (id: string) => {
+    async (id: string, isCurrent?: () => boolean) => {
       const token = ++request.current;
       try {
         const conversation = await getConversation(apiKey, id);
         if (request.current !== token) return null;
+        if (isCurrent && !isCurrent()) return null;
         conversationIdRef.current = id;
         setConversationId(id);
         return conversation;
       } catch (err) {
         if (request.current !== token) return null;
+        if (isCurrent && !isCurrent()) return null;
         throw err;
       }
     },

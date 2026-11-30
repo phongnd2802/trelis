@@ -13,7 +13,7 @@ import {
   stubFetch,
 } from '../test/http';
 import { stubMobileViewport } from '../test/ui';
-import { AskScreen } from './AskScreen';
+import { Workspace } from './Workspace';
 
 const chunk = {
   id: 'chunk-1',
@@ -152,9 +152,9 @@ function storedConversationList(principalId = 'principal-1') {
   );
 }
 
-function renderAsk(overrides: Partial<ComponentProps<typeof AskScreen>> = {}) {
+function renderAsk(overrides: Partial<ComponentProps<typeof Workspace>> = {}) {
   return render(
-    <AskScreen
+    <Workspace
       apiKey="secret"
       principal={principal}
       onSignOut={vi.fn()}
@@ -910,7 +910,7 @@ describe('AskScreen', () => {
     const onUnauthorized = vi.fn();
     const user = userEvent.setup();
     render(
-      <AskScreen
+      <Workspace
         apiKey="secret"
         principal={principal}
         onSignOut={vi.fn()}
@@ -929,7 +929,7 @@ describe('AskScreen', () => {
     const onSignOut = vi.fn();
     const user = userEvent.setup();
     render(
-      <AskScreen
+      <Workspace
         apiKey="secret"
         principal={principal}
         onSignOut={onSignOut}
@@ -982,6 +982,34 @@ describe('AskScreen', () => {
     expect(inset).not.toHaveClass('pr-(--source-panel-width)');
     expect(screen.getByRole('button', { name: 'Source 1' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Source 2' })).toBeInTheDocument();
+  });
+
+  it('closes the source panel when the Ask view is left and shown again', async () => {
+    const user = await renderAnsweredSources();
+    await user.click(await screen.findByRole('button', { name: 'Source 1' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Source 1' }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      window.history.pushState(null, '', '/documents');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(
+      screen.queryByRole('dialog', { name: 'Source 1' }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(
+      await screen.findByRole('heading', { name: 'What changed?' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: 'Source 1' }),
+    ).not.toBeInTheDocument();
   });
 
   it('shows one source card per cited source in marker order below the answer as citations stream in', async () => {
@@ -1108,6 +1136,22 @@ describe('AskScreen', () => {
     await user.click(chip);
 
     expect(await screen.findByRole('dialog', { name: 'Source 1' })).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-slot="hover-card-content"]'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('closes a hover preview when the Ask view is replaced', async () => {
+    const user = await renderAnsweredSources();
+
+    await user.hover(await screen.findByRole('button', { name: 'Source 1' }));
+    expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+
+    await act(async () => {
+      window.history.pushState(null, '', '/documents');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
     expect(
       document.querySelector('[data-slot="hover-card-content"]'),
     ).not.toBeInTheDocument();
@@ -1378,7 +1422,7 @@ describe('AskScreen', () => {
     });
     expect(await screen.findByText('First answer.')).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
 
     expect(screen.queryByText('First answer.')).not.toBeInTheDocument();
     expect(
@@ -1414,7 +1458,7 @@ describe('AskScreen', () => {
 
     await ask(user, 'Slow question?');
     await screen.findByRole('button', { name: 'Stop' });
-    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
 
     await waitFor(() =>
       expect(
@@ -1781,7 +1825,7 @@ describe('AskScreen', () => {
 
     await ask(user, 'Slow question?');
     await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
-    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
 
     await act(async () => {
       created.resolve(
@@ -1944,7 +1988,7 @@ describe('AskScreen', () => {
 
     const entry = await screen.findByRole('button', { name: 'A question?' });
     await user.click(entry);
-    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
 
     await act(async () => {
       aRead.resolve(
@@ -2040,7 +2084,7 @@ describe('AskScreen', () => {
 
     await ask(user, 'Slow question?');
     await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
-    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
 
     await act(async () => {
       created.resolve(jsonResponse({ error: 'invalid API key' }, 401));
@@ -2117,7 +2161,9 @@ describe('AskScreen', () => {
 
     await ask(user, 'What is the rate?');
 
-    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(
+      await screen.findByText(CONVERSATION_GONE_NOTICE, { selector: 'p' }),
+    ).toBeInTheDocument();
     expect(toastMessages()).toEqual([]);
     expect(
       screen.queryByRole('heading', { name: 'What is the rate?' }),
@@ -2169,7 +2215,9 @@ describe('AskScreen', () => {
       );
     });
 
-    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(
+      await screen.findByText(CONVERSATION_GONE_NOTICE, { selector: 'p' }),
+    ).toBeInTheDocument();
     expect(screen.queryByText('Ten percent.')).not.toBeInTheDocument();
     expect(
       screen.queryByRole('heading', { name: 'What is the rate?' }),
@@ -2458,7 +2506,7 @@ describe('AskScreen', () => {
     await waitFor(() => expect(toastMessages()).toHaveLength(1));
 
     await user.click(
-      screen.getAllByRole('button', { name: 'New conversation' })[0],
+      screen.getByRole('button', { name: 'New conversation' }),
     );
 
     await waitFor(() => expect(toastMessages()).toEqual([]));
@@ -2751,38 +2799,6 @@ describe('AskScreen', () => {
     expect(chip).toHaveFocus();
   });
 
-  it('keeps the source panel open when Escape closes the Upload dialog', async () => {
-    const user = await renderOneSourceAnswer();
-    await user.click(await screen.findByRole('button', { name: 'Source 1' }));
-    expect(
-      await screen.findByRole('dialog', { name: 'Source 1' }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Upload' }));
-    expect(
-      await screen.findByRole('dialog', { name: 'Upload a Document' }),
-    ).toBeInTheDocument();
-
-    await user.keyboard('{Escape}');
-
-    await waitFor(() =>
-      expect(
-        screen.queryByRole('dialog', { name: 'Upload a Document' }),
-      ).not.toBeInTheDocument(),
-    );
-    expect(
-      screen.getByRole('dialog', { name: 'Source 1' }),
-    ).toBeInTheDocument();
-
-    await user.keyboard('{Escape}');
-
-    await waitFor(() =>
-      expect(
-        screen.queryByRole('dialog', { name: 'Source 1' }),
-      ).not.toBeInTheDocument(),
-    );
-  });
-
   it('tabs from a chip to its source card and then the Copy button', async () => {
     const user = await renderOneSourceAnswer();
     const chip = await screen.findByRole('button', { name: 'Source 1' });
@@ -2871,7 +2887,6 @@ describe('AskScreen', () => {
 
       expect(screen.getByRole('radio', { name: 'Agent' })).toBeChecked();
       expect(screen.getByRole('radio', { name: 'Pipeline' })).not.toBeChecked();
-      await screen.findByText('No Documents yet');
     });
 
     it('asks for a Pipeline Answer when the stored choice is unknown', async () => {
@@ -2881,7 +2896,6 @@ describe('AskScreen', () => {
       renderAsk();
 
       expect(screen.getByRole('radio', { name: 'Pipeline' })).toBeChecked();
-      await screen.findByText('No Documents yet');
     });
 
     it('keeps the current answer when the active choice is clicked again', async () => {

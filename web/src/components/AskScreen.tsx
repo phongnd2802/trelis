@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { ArrowUp, Check, Copy as CopyIcon, Plus, Square, User } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type Ref,
+} from 'react';
+import { ArrowUp, Check, Copy as CopyIcon, Square, User } from 'lucide-react';
 import { toast } from 'sonner';
 
 import {
@@ -15,14 +24,14 @@ import {
 import { CONVERSATION_GONE_NOTICE } from '../conversations';
 import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
 import { useStickToBottom } from '../hooks/useStickToBottom';
-import { useSources } from '../sources';
+import type { SourceCache } from '../sources';
 import { readAnswerMode, saveAnswerMode } from '../storage';
 import type {
   AgentStep,
   AnswerMode,
   Citation,
+  Conversation,
   OpenSource,
-  Principal,
   RetrievalConfig,
   SelectedSource,
   ToolApprovalDecision,
@@ -32,12 +41,7 @@ import type {
   ToolCallEvent,
   ToolResultEvent,
 } from '../types';
-import { useConversation } from '../useConversation';
 import { AgentSteps } from './AgentSteps';
-import { AppShell } from './AppShell';
-import { ChunkPanel } from './ChunkPanel';
-import { ConversationsSidebar } from './ConversationsSidebar';
-import { DocumentsSidebar } from './DocumentsSidebar';
 import { Markdown } from './Markdown';
 import { SourceCards } from './SourceCards';
 import { Button } from './ui/button';
@@ -46,11 +50,30 @@ import { LoadingSkeleton } from './ui/loading-skeleton';
 import { Textarea } from './ui/textarea';
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
 
+/**
+ * AskScreenHandle lets Workspace reset or replace the turns that live in
+ * AskScreen when New conversation or a Recent pick changes the open
+ * Conversation.
+ */
+export interface AskScreenHandle {
+  /** resetConversation aborts the answer and clears the turns. */
+  resetConversation: () => void;
+  /** showConversation replaces the turns with a stored Conversation's. */
+  showConversation: (conversation: Conversation) => void;
+}
+
 interface AskScreenProps {
   apiKey: string;
-  principal: Principal;
-  onSignOut: () => void;
+  active: boolean;
   onUnauthorized: () => void;
+  onAnnounce: (message: string) => void;
+  sources: SourceCache;
+  selectedSource: SelectedSource | null;
+  onOpenSource: (source: SelectedSource, trigger: HTMLButtonElement) => void;
+  onCloseSource: () => void;
+  ensureConversation: (question: string) => Promise<string | null>;
+  forgetConversation: (id: string) => boolean;
+  ref?: Ref<AskScreenHandle>;
 }
 
 type TurnStatus = 'streaming' | 'done' | 'error' | 'stopped';
@@ -143,19 +166,24 @@ const FAILURE_TOAST = 'answer-failure';
  */
 export function AskScreen({
   apiKey,
-  principal,
-  onSignOut,
+  active,
   onUnauthorized,
+  onAnnounce,
+  sources,
+  selectedSource,
+  onOpenSource,
+  onCloseSource,
+  ensureConversation,
+  forgetConversation,
+  ref,
 }: AskScreenProps) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [question, setQuestion] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [mode, setMode] = useState<AnswerMode>(() => readAnswerMode());
-  const [selectedSource, setSelectedSource] = useState<SelectedSource | null>(null);
   const [conversationNotice, setConversationNotice] = useState('');
   const [copiedTurn, setCopiedTurn] = useState<string | null>(null);
   const [copiedNonce, setCopiedNonce] = useState(0);
-  const [announcement, setAnnouncement] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const sourceButtonRef = useRef<HTMLButtonElement | null>(null);
   const questionRef = useRef<HTMLTextAreaElement | null>(null);
@@ -165,15 +193,6 @@ export function AskScreen({
   const settledTurns = useRef(new Set<string>());
   const activeTurn = useRef<string | null>(null);
   const openConversationId = useRef<string | null>(null);
-  const sources = useSources(apiKey, onUnauthorized);
-  const {
-    conversationId,
-    conversations,
-    ensureConversation,
-    openConversation,
-    forgetConversation,
-    startNewConversation,
-  } = useConversation(apiKey, principal.id);
 
   const scrollRevision = turnScrollRevision(turns);
   const scrollReset = turns.map((turn) => turn.id).join(',');
@@ -199,10 +218,13 @@ export function AskScreen({
     [],
   );
 
-  const openSource = useCallback<OpenSource>((source, trigger) => {
-    sourceButtonRef.current = trigger;
-    setSelectedSource(source);
-  }, []);
+  const openSource = useCallback<OpenSource>(
+    (source, trigger) => {
+      sourceButtonRef.current = trigger;
+      onOpenSource(source, trigger);
+    },
+    [onOpenSource],
+  );
 
   function updateTurn(id: string, update: (turn: Turn) => Turn) {
     setTurns((current) =>
@@ -305,7 +327,7 @@ export function AskScreen({
     abortRef.current?.abort();
     abortRef.current = null;
     setStreaming(false);
-    setSelectedSource(null);
+    onCloseSource();
   }
 
   function dropConversation(id: string, notice: string) {
@@ -315,15 +337,7 @@ export function AskScreen({
     resetActiveAnswer();
     setTurns([]);
     setConversationNotice(notice);
-  }
-
-  function handleConversationGone(id: string) {
-    // The sidebar shows its own notice for a Conversation it could not reopen.
-    dropConversation(id, '');
-  }
-
-  function announce(message: string) {
-    setAnnouncement(message);
+    if (notice) onAnnounce(notice);
   }
 
   function settleTurn(
@@ -361,11 +375,11 @@ export function AskScreen({
     }));
 
     if (status === 'done') {
-      announce('Answer ready');
+      onAnnounce('Answer ready');
     } else if (status === 'stopped') {
-      announce('Stopped');
+      onAnnounce('Stopped');
     } else {
-      announce('Answer failed');
+      onAnnounce('Answer failed');
       toast.error(message, {
         id: FAILURE_TOAST,
         action: {
@@ -448,7 +462,7 @@ export function AskScreen({
     ]);
     setQuestion('');
     setStreaming(true);
-    announce('Searching…');
+    onAnnounce('Searching…');
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -480,7 +494,7 @@ export function AskScreen({
                 newStep(call.step, call.call_id, call.tool, call.arguments),
               ],
             }));
-            announce(`Calling ${call.tool}`);
+            onAnnounce(`Calling ${call.tool}`);
           },
           onToolApproval: (approval: ToolApprovalEvent) => {
             if (settledTurns.current.has(id)) return;
@@ -502,7 +516,7 @@ export function AskScreen({
                 }),
               };
             });
-            announce(`Tool approval needed: ${approval.tool}`);
+            onAnnounce(`Tool approval needed: ${approval.tool}`);
           },
           onToolApprovalResolved: (resolved: ToolApprovalResolvedEvent) => {
             if (settledTurns.current.has(id)) return;
@@ -596,12 +610,9 @@ export function AskScreen({
     }
   }
 
-  async function handleOpenConversation(id: string) {
-    const conversation = await openConversation(id);
-    if (!conversation) return false;
-
+  function showConversation(conversation: Conversation) {
     toast.dismiss(FAILURE_TOAST);
-    openConversationId.current = id;
+    openConversationId.current = conversation.id;
     resetActiveAnswer();
     setTurns(
       conversation.turns.map(
@@ -621,17 +632,20 @@ export function AskScreen({
       ),
     );
     setConversationNotice('');
-    return true;
   }
 
-  function handleNewConversation() {
+  function resetConversation() {
     toast.dismiss(FAILURE_TOAST);
     openConversationId.current = null;
     resetActiveAnswer();
     setTurns([]);
-    startNewConversation();
     setConversationNotice('');
   }
+
+  useImperativeHandle(ref, () => ({
+    resetConversation,
+    showConversation,
+  }));
 
   function toggleRewrittenQuery(id: string) {
     updateTurn(id, (turn) => ({ ...turn, rewriteOpen: !turn.rewriteOpen }));
@@ -643,62 +657,11 @@ export function AskScreen({
   }
 
   return (
-    <AppShell
-      principalName={principal.name}
-      onSignOut={onSignOut}
-      sidebarContent={
-        <>
-          <ConversationsSidebar
-            conversations={conversations}
-            activeId={conversationId}
-            onOpen={handleOpenConversation}
-            onNew={handleNewConversation}
-            onGone={handleConversationGone}
-            onUnauthorized={onUnauthorized}
-          />
-          <DocumentsSidebar
-            apiKey={apiKey}
-            principal={principal}
-            onUnauthorized={onUnauthorized}
-          />
-        </>
-      }
-      headerAction={
-        <Button
-          variant="outline"
-          size="sm"
-          className="md:hidden"
-          onClick={handleNewConversation}
-        >
-          <Plus />
-          New conversation
-        </Button>
-      }
-      sourcePanel={
-        selectedSource && (
-          <ChunkPanel
-            apiKey={apiKey}
-            source={selectedSource}
-            sources={sources}
-            onClose={() => setSelectedSource(null)}
-            onUnauthorized={onUnauthorized}
-          />
-        )
-      }
-    >
+    <>
       <section
         ref={answersRef}
         className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 overflow-y-auto px-4 py-6"
       >
-        <div
-          className="sr-only"
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-          data-slot="answer-status"
-        >
-          {announcement}
-        </div>
         {conversationNotice && (
           <p
             role="status"
@@ -776,6 +739,7 @@ export function AskScreen({
                       sources={sources}
                       onOpenSource={openSource}
                       cursor={turn.status === 'streaming'}
+                      hoverPreview={active}
                     >
                       {turn.answer}
                     </Markdown>
@@ -941,6 +905,6 @@ export function AskScreen({
           </div>
         </form>
       </div>
-    </AppShell>
+    </>
   );
 }
