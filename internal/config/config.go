@@ -6,18 +6,27 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/viper"
+
+	"github.com/phongnd2802/trelis/internal/secrets"
 )
 
 const envPrefix = "TRELIS"
+
+// secretKeyEnv is the environment variable the AES-256-GCM key comes from. It
+// is deliberately not a config key: the key must never be written to the YAML
+// file (ADR-0013).
+const secretKeyEnv = "TRELIS_SECRET_KEY"
 
 // minShutdownTimeout rejects unit-less values such as `5`, which would
 // otherwise decode as 5ns and silently disable the drain.
@@ -40,6 +49,10 @@ type Config struct {
 	MCP          MCP          `mapstructure:"mcp"`
 	Reconciler   Reconciler   `mapstructure:"reconciler"`
 	Log          Log          `mapstructure:"log"`
+	// SecretKey is the AES-256-GCM key decoded from TRELIS_SECRET_KEY, or nil
+	// when secret storage is not configured. It is never read from YAML and
+	// never logged.
+	SecretKey []byte `mapstructure:"-"`
 }
 
 // Server configures the HTTP listener.
@@ -54,6 +67,12 @@ type Server struct {
 	// must set TRELIS_SERVER_SWAGGER=false. Otherwise anyone who can reach
 	// the port can read the API description.
 	Swagger bool `mapstructure:"swagger"`
+	// PublicURL is how a browser reaches Trelis, such as
+	// https://trelis.example.com. The MCP OAuth callback is
+	// <PublicURL>/oauth/mcp/callback. Empty means the OAuth Connect action is
+	// refused, because the authorization server would have nowhere to send
+	// the browser.
+	PublicURL string `mapstructure:"public_url"`
 }
 
 // defaults also registers every key with viper, which is what lets an env
@@ -64,6 +83,7 @@ var defaults = map[string]any{
 	"server.addr":             ":8080",
 	"server.shutdown_timeout": 10 * time.Second,
 	"server.swagger":          false,
+	"server.public_url":       "",
 
 	"postgres.host":     "localhost",
 	"postgres.port":     5432,
@@ -135,6 +155,9 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	err := v.UnmarshalExact(&cfg)
 	if err == nil {
+		cfg.SecretKey, err = readSecretKey()
+	}
+	if err == nil {
 		cfg.Log = resolveLog(v, cfg.Env)
 		err = cfg.validate()
 	}
@@ -172,6 +195,22 @@ func sources(path string) string {
 	return fmt.Sprintf("%s with env overrides %s", path, strings.Join(set, ", "))
 }
 
+// readSecretKey reads the AES-256-GCM key from the environment. An unset
+// variable leaves secret storage unconfigured; a set one must be standard
+// base64 of exactly secrets.KeySize bytes. The error names the variable, never
+// the value.
+func readSecretKey() ([]byte, error) {
+	encoded := os.Getenv(secretKeyEnv)
+	if encoded == "" {
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(key) != secrets.KeySize {
+		return nil, fmt.Errorf("%s must be standard base64 of exactly %d bytes", secretKeyEnv, secrets.KeySize)
+	}
+	return key, nil
+}
+
 func (c *Config) validate() error {
 	var errs []error
 	if !slices.Contains(envs, c.Env) {
@@ -185,6 +224,7 @@ func (c *Config) validate() error {
 	if c.Server.ShutdownTimeout < minShutdownTimeout {
 		errs = append(errs, fmt.Errorf("server.shutdown_timeout must be at least %v (write a unit, e.g. 10s), got %v", minShutdownTimeout, c.Server.ShutdownTimeout))
 	}
+	errs = append(errs, validatePublicURL(c.Server.PublicURL)...)
 
 	required := func(key, value string) {
 		if strings.TrimSpace(value) == "" {
@@ -240,4 +280,19 @@ func (c *Config) validate() error {
 	errs = append(errs, c.Log.validate()...)
 
 	return errors.Join(errs...)
+}
+
+// validatePublicURL reports why server.public_url cannot be the base of the
+// OAuth callback. Empty is allowed and means the Connect action is refused.
+func validatePublicURL(raw string) []error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return []error{fmt.Errorf(
+			"server.public_url must be an absolute http(s) URL with no query, fragment or user info")}
+	}
+	return nil
 }

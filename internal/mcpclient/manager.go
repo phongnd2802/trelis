@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"go.uber.org/zap"
 
 	"github.com/phongnd2802/trelis/internal/config"
@@ -37,6 +38,10 @@ type Manager struct {
 type managedServer struct {
 	status  types.MCPConnectionStatus
 	session *Session
+	// owner is the OAuth dial this entry's session belongs to, nil for a
+	// server that is not OAuth. A token failure names its owner so a retired
+	// session cannot fail the entry that replaced it.
+	owner *types.MCPAuthOwner
 	// refs counts the snapshots that include this entry's session.
 	refs    int
 	retired bool
@@ -88,7 +93,7 @@ func (m *Manager) Apply(ctx context.Context, server config.MCPServer) types.MCPC
 
 	m.mu.Lock()
 	old := m.servers[server.Name]
-	entry := &managedServer{status: status, session: session}
+	entry := &managedServer{status: status, session: session, owner: oauthOwner(server.OAuth)}
 	if old == nil {
 		m.order = append(m.order, server.Name)
 	}
@@ -99,6 +104,41 @@ func (m *Manager) Apply(ctx context.Context, server config.MCPServer) types.MCPC
 		m.retire(ctx, old)
 	}
 	return status
+}
+
+// Fail replaces the server's entry with a failed one carrying cause, without
+// dialling. The old session is retired: a snapshot still holding it keeps it
+// open until that answer releases, while the next snapshot offers no tool for
+// the server. It is how a server whose secret cannot be read, or whose OAuth
+// token was refused, leaves the tool set.
+//
+// owner names the OAuth dial that failed. When it is non-nil and the current
+// entry belongs to another dial, the failure is from a session a later apply
+// replaced and is ignored, so an old refresh cannot knock out a healthy one.
+func (m *Manager) Fail(ctx context.Context, name, cause string, owner *types.MCPAuthOwner) {
+	status := types.MCPConnectionStatus{
+		MissingTools: []string{},
+		Failure:      &types.MCPFailure{Cause: cause},
+	}
+
+	m.mu.Lock()
+	old := m.servers[name]
+	if owner != nil && (old == nil || old.owner != owner) {
+		m.mu.Unlock()
+		logger.Ctx(ctx).Warn("mcp: stale OAuth token failure ignored",
+			zap.String("server", name), zap.String("cause", cause))
+		return
+	}
+	if old == nil {
+		m.order = append(m.order, name)
+	}
+	m.servers[name] = &managedServer{status: status}
+	m.mu.Unlock()
+
+	if old != nil {
+		m.retire(ctx, old)
+	}
+	logMCPFailure(ctx, "mcp: server unavailable", name, Failure{Cause: cause})
 }
 
 // Remove drops the server. An answer already running keeps its snapshot until
@@ -241,6 +281,17 @@ func (m *Manager) closeSession(ctx context.Context, session *Session) {
 func cloneStatus(status types.MCPConnectionStatus) types.MCPConnectionStatus {
 	status.MissingTools = slices.Clone(status.MissingTools)
 	return status
+}
+
+// oauthOwner extracts the dial identity from an OAuth handler, nil for none.
+func oauthOwner(handler auth.OAuthHandler) *types.MCPAuthOwner {
+	if handler == nil {
+		return nil
+	}
+	if owned, ok := handler.(interface{ Owner() *types.MCPAuthOwner }); ok {
+		return owned.Owner()
+	}
+	return nil
 }
 
 // logMCPFailure logs a fixed cause for an MCP failure. The server's error

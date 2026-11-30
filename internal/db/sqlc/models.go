@@ -154,6 +154,39 @@ type McpServer struct {
 	Tools     []string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	// How the server authenticates: none, header (one static header) or oauth (MCP Authorization)
+	AuthKind   string
+	HeaderName pgtype.Text
+	// The static header value, sealed with the server ID and header_value as AAD
+	HeaderValueEnc []byte
+	// The pre-registered OAuth client id; empty means Dynamic Client Registration
+	OauthClientID pgtype.Text
+	// The pre-registered OAuth client secret, sealed with the server ID and oauth_client_secret as AAD
+	OauthClientSecretEnc []byte
+	// Bumped when the url, auth kind, client id or a secret changes; a token exchange started under an older generation writes nothing
+	AuthGeneration int64
+}
+
+// The OAuth tokens one stored MCP server holds, encrypted at rest
+type McpServerOauthToken struct {
+	ServerID uuid.UUID
+	// The access token, sealed with the server ID and access_token as AAD
+	AccessTokenEnc []byte
+	// The refresh token, sealed with the server ID and refresh_token as AAD
+	RefreshTokenEnc []byte
+	TokenType       string
+	ExpiresAt       *time.Time
+	// The discovered token endpoint the tokens were issued by
+	TokenUrl string
+	// How the token endpoint expects the client: 0 auto-detect, 1 in params, 2 in the Authorization header
+	AuthStyle int32
+	ClientID  string
+	// The client secret the tokens were issued to, sealed with the server ID and client_secret as AAD
+	ClientSecretEnc []byte
+	Scopes          []string
+	// The last refresh was refused or the server stopped accepting the token; its tools stay out until Connect runs again
+	NeedsReconnect bool
+	UpdatedAt      time.Time
 }
 
 type ParentChunk struct {
