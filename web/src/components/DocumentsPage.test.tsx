@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,7 @@ import {
   stubFetch,
   type ControlledStream,
 } from '../test/http';
+import type { PageChange } from '../hooks/useRoute';
 import type {
   DocumentRow,
   IngestEvent,
@@ -50,8 +52,11 @@ function noContent(): Response {
 
 interface FetchOptions {
   page?: DocumentRow[];
+  pages?: Record<number, DocumentRow[]>;
+  pageResponses?: Record<number, Promise<Response>>;
+  pageFailures?: Record<number, number>;
+  reloadResponse?: { page: number; response: Promise<Response> };
   total?: number;
-  nextPage?: DocumentRow[];
   upload?: DocumentRow;
   uploadResponse?: Promise<Response>;
   uploadError?: { status: number; body: unknown };
@@ -64,6 +69,7 @@ function stubDocuments(options: FetchOptions) {
   const fetchMock = stubFetch();
   const stream = sseResponse();
   const deleted = new Set<string>();
+  const pageFailures = { ...options.pageFailures };
   let eventCalls = 0;
   fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
     const url = String(input);
@@ -76,9 +82,24 @@ function stubDocuments(options: FetchOptions) {
       }
       const params = new URL(url, 'http://test').searchParams;
       const page = Number(params.get('page'));
+      if (pageFailures[page]) {
+        pageFailures[page] -= 1;
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 1006, message: 'The list failed.' } },
+            500,
+          ),
+        );
+      }
+      if (options.pageResponses?.[page]) return options.pageResponses[page];
+      if (deleted.size > 0 && options.reloadResponse?.page === page) {
+        return options.reloadResponse.response;
+      }
       const total = (options.total ?? (options.page ?? []).length) - deleted.size;
-      const rows = (page === 2 && options.nextPage ? options.nextPage : options.page ?? [])
-        .filter((document) => !deleted.has(document.id));
+      const source = options.pages
+        ? options.pages[page] ?? []
+        : options.page ?? [];
+      const rows = source.filter((document) => !deleted.has(document.id));
       return Promise.resolve(jsonResponse({ success: true, data: rows, total }));
     }
     if (method === 'POST' && url === '/api/documents') {
@@ -130,14 +151,67 @@ function stubDocuments(options: FetchOptions) {
   return { fetchMock, stream, eventCalls: () => eventCalls };
 }
 
-function renderPage(onUnauthorized = vi.fn()) {
-  return render(
+interface RenderPageOptions {
+  page?: number;
+  active?: boolean;
+  onPageChange?: PageChange;
+  onUnauthorized?: () => void;
+}
+
+function documentsPage({
+  page = 1,
+  active = true,
+  onPageChange = vi.fn(),
+  onUnauthorized = vi.fn(),
+}: RenderPageOptions = {}) {
+  return (
+    <DocumentsPage
+      apiKey="secret"
+      principal={principal}
+      active={active}
+      page={page}
+      onPageChange={onPageChange}
+      onUnauthorized={onUnauthorized}
+    />
+  );
+}
+
+function renderPage(options: RenderPageOptions = {}) {
+  return render(documentsPage(options));
+}
+
+/** PagedDocumentsPage keeps the opened page in state, as Workspace does. */
+function PagedDocumentsPage({ initialPage = 1 }: { initialPage?: number }) {
+  const [page, setPage] = useState(initialPage);
+  return (
     <DocumentsPage
       apiKey="secret"
       principal={principal}
       active
-      onUnauthorized={onUnauthorized}
-    />,
+      page={page}
+      onPageChange={setPage}
+      onUnauthorized={vi.fn()}
+    />
+  );
+}
+
+/** QuickPageChange offers page changes outside the pager, as Back/Forward do. */
+function QuickPageChange() {
+  const [page, setPage] = useState(1);
+  return (
+    <div>
+      <button type="button" onClick={() => setPage(3)}>
+        Go to page 3
+      </button>
+      <DocumentsPage
+        apiKey="secret"
+        principal={principal}
+        active
+        page={page}
+        onPageChange={setPage}
+        onUnauthorized={vi.fn()}
+      />
+    </div>
   );
 }
 
@@ -262,62 +336,390 @@ describe('DocumentsPage', () => {
     ).toBeGreaterThan(0);
   });
 
-  it('loads the next page from Load more and does not repeat a row', async () => {
+  it('pages through the Documents and fetches only the opened page', async () => {
     const firstPage = Array.from({ length: 20 }, (_, index) =>
       documentRow(`doc-${index + 1}`, { title: `Document ${index + 1}` }),
     );
+    const secondPage = [documentRow('doc-21', { title: 'Document 21' })];
     const { fetchMock } = stubDocuments({
-      page: firstPage,
+      pages: { 1: firstPage, 2: secondPage },
       total: 21,
-      nextPage: [documentRow('doc-21', { title: 'Document 21' })],
     });
     const user = userEvent.setup();
-    renderPage();
+    render(<PagedDocumentsPage />);
 
-    await screen.findByText('Document 1');
-    await user.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1–20 of 21')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Page 1' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    const scrolled = document.querySelector('.overflow-y-auto') as HTMLElement;
+    scrolled.scrollTop = 120;
+
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
 
     expect(await screen.findByText('Document 21')).toBeInTheDocument();
+    expect(scrolled.scrollTop).toBe(0);
+    expect(screen.queryByText('Document 1')).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/documents?page=2&page_size=20',
       expect.objectContaining({
         headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
       }),
     );
-    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 21–21 of 21')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Page 2' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Previous page' }));
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('Document 21')).toBeInTheDocument();
   });
 
-  it('does not repeat a row when an upload shifts the pages', async () => {
+  it('hides the pager when every Document fits on one page', async () => {
+    stubDocuments({
+      page: [documentRow('doc-1', { title: 'Tax Guide' })],
+      total: 6,
+    });
+    renderPage();
+
+    await screen.findByText('Tax Guide');
+
+    expect(
+      screen.queryByRole('navigation', { name: 'Pagination' }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Showing /)).not.toBeInTheDocument();
+  });
+
+  it('shows only the loading message while the first list load is pending', async () => {
+    const firstPage = deferred<Response>();
+    stubDocuments({ pageResponses: { 1: firstPage.promise } });
+    renderPage();
+
+    expect(screen.getByText('Loading Documents…')).toBeInTheDocument();
+    expect(
+      screen.queryByText('No Documents yet. Upload one to start.'),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      firstPage.resolve(
+        jsonResponse({ success: true, data: [], total: 0 }),
+      );
+    });
+
+    expect(
+      await screen.findByText('No Documents yet. Upload one to start.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Loading Documents…')).not.toBeInTheDocument();
+  });
+
+  it('clamps a page past the last page through onPageChange', async () => {
+    const onPageChange = vi.fn();
+    stubDocuments({ pages: { 9: [] }, total: 21 });
+    renderPage({ page: 9, onPageChange });
+
+    await waitFor(() =>
+      expect(onPageChange).toHaveBeenCalledWith(2, { replace: true }),
+    );
+  });
+
+  it('clamps a page past the last page when there are no Documents', async () => {
+    const onPageChange = vi.fn();
+    stubDocuments({ pages: { 5: [] }, total: 0 });
+    renderPage({ page: 5, onPageChange });
+
+    await waitFor(() =>
+      expect(onPageChange).toHaveBeenCalledWith(1, { replace: true }),
+    );
+  });
+
+  it('keeps the shown page while hidden and fetches a page opened on return', async () => {
+    const { fetchMock } = stubDocuments({
+      pages: {
+        1: [documentRow('doc-1', { title: 'Document 1' })],
+        3: [documentRow('doc-41', { title: 'Document 41' })],
+      },
+      total: 41,
+    });
+    const onPageChange = vi.fn();
+    const view = renderPage({ page: 3, onPageChange });
+
+    expect(await screen.findByText('Document 41')).toBeInTheDocument();
+    expect(screen.getByText('Showing 41–41 of 41')).toBeInTheDocument();
+    const pageOneRequests = () =>
+      fetchMock.mock.calls.filter(
+        ([url]) => String(url) === '/api/documents?page=1&page_size=20',
+      );
+
+    view.rerender(documentsPage({ page: 1, active: false, onPageChange }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(pageOneRequests()).toHaveLength(0);
+    expect(screen.getByText('Document 41')).toBeInTheDocument();
+
+    view.rerender(documentsPage({ page: 3, active: true, onPageChange }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(pageOneRequests()).toHaveLength(0);
+    expect(screen.getByText('Document 41')).toBeInTheDocument();
+
+    view.rerender(documentsPage({ page: 1, active: true, onPageChange }));
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    expect(screen.queryByText('Document 41')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 1–20 of 41')).toBeInTheDocument();
+  });
+
+  it('keeps the old rows and disables the pager while a page loads', async () => {
+    const pageTwo = deferred<Response>();
     const firstPage = Array.from({ length: 20 }, (_, index) =>
       documentRow(`doc-${index + 1}`, { title: `Document ${index + 1}` }),
     );
-    const { fetchMock, stream } = stubDocuments({
-      page: firstPage,
-      total: 21,
-      nextPage: [
-        documentRow('doc-20', { title: 'Document 20' }),
-        documentRow('doc-21', { title: 'Document 21' }),
-      ],
-      upload: documentRow('doc-new', { title: 'New Note', parse_status: 'pending' }),
+    const secondPage = [documentRow('doc-21', { title: 'Document 21' })];
+    stubDocuments({
+      pages: { 1: firstPage, 2: secondPage },
+      pageResponses: { 2: pageTwo.promise },
+      total: 41,
     });
     const user = userEvent.setup();
-    renderPage();
+    render(<PagedDocumentsPage />);
 
-    await screen.findByText('Document 1');
-    await user.click(screen.getByRole('button', { name: 'Upload' }));
-    await uploadFromPage(user, stream, fetchMock);
-    await user.click(screen.getByRole('button', { name: 'Done' }));
-    await user.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
+
+    expect(screen.getByText('Document 1')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1–20 of 41')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Page 1' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Page 2' })).toBeDisabled();
+
+    await act(async () => {
+      pageTwo.resolve(
+        jsonResponse({ success: true, data: secondPage, total: 41 }),
+      );
+    });
 
     expect(await screen.findByText('Document 21')).toBeInTheDocument();
-    const ids = Array.from(document.querySelectorAll('[data-document-id]')).map((item) =>
-      item.getAttribute('data-document-id'),
+    expect(screen.queryByText('Document 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 21–40 of 41')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Page 2' })).toHaveAttribute(
+      'aria-current',
+      'page',
     );
-    expect(ids).toHaveLength(new Set(ids).size);
+    expect(screen.getByRole('button', { name: 'Page 2' })).toBeEnabled();
+  });
+
+  it('retries a page whose fetch failed', async () => {
+    const firstPage = Array.from({ length: 20 }, (_, index) =>
+      documentRow(`doc-${index + 1}`, { title: `Document ${index + 1}` }),
+    );
+    const secondPage = [documentRow('doc-21', { title: 'Document 21' })];
+    stubDocuments({
+      pages: { 1: firstPage, 2: secondPage },
+      pageFailures: { 2: 1 },
+      total: 41,
+    });
+    const user = userEvent.setup();
+    render(<PagedDocumentsPage />);
+
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The list failed.');
+    expect(screen.getByText('Document 1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Page 1' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
+
+    expect(await screen.findByText('Document 21')).toBeInTheDocument();
+    expect(screen.getByText('Showing 21–40 of 41')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Page 2' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+  });
+
+  it('ignores a stale response when the page changes again before it lands', async () => {
+    const pageTwo = deferred<Response>();
+    const firstPage = Array.from({ length: 20 }, (_, index) =>
+      documentRow(`doc-${index + 1}`, { title: `Document ${index + 1}` }),
+    );
+    const thirdPage = [documentRow('doc-41', { title: 'Document 41' })];
+    const { fetchMock } = stubDocuments({
+      pages: { 1: firstPage, 2: [], 3: thirdPage },
+      pageResponses: { 2: pageTwo.promise },
+      total: 61,
+    });
+    const user = userEvent.setup();
+    render(<QuickPageChange />);
+
+    expect(await screen.findByText('Document 1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
+    await user.click(screen.getByRole('button', { name: 'Go to page 3' }));
+
+    expect(await screen.findByText('Document 41')).toBeInTheDocument();
+    expect(screen.getByText('Showing 41–60 of 61')).toBeInTheDocument();
+    const pageThreeRequests = () =>
+      fetchMock.mock.calls.filter(
+        ([url]) => String(url) === '/api/documents?page=3&page_size=20',
+      ).length;
+    expect(pageThreeRequests()).toBe(1);
+
+    await act(async () => {
+      pageTwo.resolve(
+        jsonResponse({
+          success: true,
+          data: [documentRow('doc-21', { title: 'Document 21' })],
+          total: 61,
+        }),
+      );
+    });
+
+    expect(pageThreeRequests()).toBe(1);
+    expect(screen.getByText('Document 41')).toBeInTheDocument();
+    expect(screen.queryByText('Document 21')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 41–60 of 61')).toBeInTheDocument();
+  });
+
+  it('opens page 1 after an upload from a later page', async () => {
+    const uploadedDoc = documentRow('doc-new', {
+      title: 'New Note',
+      parse_status: 'pending',
+    });
+    const { fetchMock, stream } = stubDocuments({
+      pages: { 3: [documentRow('doc-41', { title: 'Document 41' })] },
+      total: 41,
+      upload: uploadedDoc,
+    });
+    const onPageChange = vi.fn();
+    const user = userEvent.setup();
+    renderPage({ page: 3, onPageChange });
+
+    await screen.findByText('Document 41');
+    await user.click(screen.getByRole('button', { name: 'Upload' }));
+    await uploadFromPage(user, stream, fetchMock);
+
+    expect(onPageChange).toHaveBeenCalledWith(1);
+    expect(row('doc-new')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    await act(async () => {
+      stream.send(ingestFrame('completed', {}, 1));
+    });
+  });
+
+  it('keeps an ingest event that lands before page 1 after an upload', async () => {
+    const uploadedDoc = documentRow('doc-new', {
+      title: 'New Note',
+      parse_status: 'pending',
+    });
+    const pageOne = deferred<Response>();
+    const { fetchMock, stream } = stubDocuments({
+      pages: { 3: [documentRow('doc-41', { title: 'Document 41' })] },
+      pageResponses: { 1: pageOne.promise },
+      total: 42,
+      upload: uploadedDoc,
+    });
+    const user = userEvent.setup();
+    render(<PagedDocumentsPage initialPage={3} />);
+
+    await screen.findByText('Document 41');
+    await user.click(screen.getByRole('button', { name: 'Upload' }));
+    await uploadFromPage(user, stream, fetchMock);
 
     await act(async () => {
       stream.send(ingestFrame('completed', {}, 1));
     });
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+
+    await act(async () => {
+      pageOne.resolve(
+        jsonResponse({ success: true, data: [uploadedDoc], total: 42 }),
+      );
+    });
+
+    await waitFor(() => expect(row('doc-new')).toBeInTheDocument());
+    expect(within(row('doc-new')).getByText('Completed')).toBeInTheDocument();
+  });
+
+  it('steps back a page after deleting the only row on it', async () => {
+    const onPageChange = vi.fn();
+    stubDocuments({
+      pages: { 3: [documentRow('doc-41', { title: 'Document 41' })] },
+      total: 41,
+    });
+    const user = userEvent.setup();
+    renderPage({ page: 3, onPageChange });
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Delete Document 41' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() =>
+      expect(onPageChange).toHaveBeenCalledWith(2, { replace: true }),
+    );
+    expect(screen.queryByText('Document 41')).not.toBeInTheDocument();
+  });
+
+  it('does not let a finished reload overwrite a page opened meanwhile', async () => {
+    const reload = deferred<Response>();
+    stubDocuments({
+      pages: {
+        2: [documentRow('doc-21', { title: 'Document 21' })],
+        3: [documentRow('doc-41', { title: 'Document 41' })],
+      },
+      reloadResponse: { page: 3, response: reload.promise },
+      total: 61,
+    });
+    const user = userEvent.setup();
+    render(<PagedDocumentsPage initialPage={3} />);
+
+    await screen.findByText('Document 41');
+    await user.click(screen.getByRole('button', { name: 'Delete Document 41' }));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText('Showing 41–60 of 60')).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Pagination' })).toBeInTheDocument();
+    expect(
+      screen.queryByText('No Documents yet. Upload one to start.'),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Page 2' }));
+    expect(await screen.findByText('Document 21')).toBeInTheDocument();
+    expect(screen.getByText('Showing 21–40 of 60')).toBeInTheDocument();
+
+    await act(async () => {
+      reload.resolve(
+        jsonResponse({
+          success: true,
+          data: [
+            documentRow('doc-41', { title: 'Document 41' }),
+            documentRow('doc-42', { title: 'Document 42' }),
+          ],
+          total: 41,
+        }),
+      );
+    });
+
+    expect(screen.getByText('Document 21')).toBeInTheDocument();
+    expect(screen.queryByText('Document 42')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 21–40 of 60')).toBeInTheDocument();
   });
 
   it('offers delete only on Documents the caller owns', async () => {
@@ -604,7 +1006,7 @@ describe('DocumentsPage', () => {
     const fetchMock = stubFetch();
     fetchMock.mockResolvedValue(jsonResponse({ error: 'invalid API key' }, 401));
     const onUnauthorized = vi.fn();
-    renderPage(onUnauthorized);
+    renderPage({ onUnauthorized });
 
     await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
   });

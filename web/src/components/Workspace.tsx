@@ -34,7 +34,7 @@ export function Workspace({
   onSignOut,
   onUnauthorized,
 }: WorkspaceProps) {
-  const { path, navigate, replace, navigationToken } = useRoute();
+  const { path, page, navigate, replace, setPage, navigationToken } = useRoute();
   const [visitedDocuments, setVisitedDocuments] = useState(
     () => path === DOCUMENTS_PATH,
   );
@@ -190,6 +190,8 @@ export function Workspace({
             apiKey={apiKey}
             principal={principal}
             active={documentsVisible}
+            page={page}
+            onPageChange={setPage}
             onUnauthorized={onUnauthorized}
           />
         </div>
