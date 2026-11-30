@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { jsonResponse, stubFetch } from '../test/http';
+import { deferred, jsonResponse, stubFetch } from '../test/http';
 import { stubMobileViewport } from '../test/ui';
 import { useIsMobile } from '../hooks/use-mobile';
 import { createSourceCache } from '../sources';
@@ -318,5 +319,94 @@ describe('ChunkPanel figures', () => {
     expect(await screen.findByRole('dialog', { name: 'Source 1' })).toBeInTheDocument();
     expect(document.querySelector('[data-slot="sheet-overlay"]')).toBeInTheDocument();
     expect(document.querySelector('[data-slot="sheet-content"]')).toHaveClass('bottom-0');
+  });
+
+  it('shows a source skeleton with its accessible loading text', async () => {
+    const chunkRead = deferred<Response>();
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/chunks/chunk-1') return chunkRead.promise;
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    renderPanel();
+
+    expect(screen.getByText('Loading source…')).toHaveClass('sr-only');
+    expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+
+    await act(async () => {
+      chunkRead.resolve(
+        jsonResponse({ success: true, data: chunkWith('Loaded chunk text.') }),
+      );
+    });
+
+    expect(await screen.findByText(/Loaded chunk text/)).toBeInTheDocument();
+    expect(screen.queryByText('Loading source…')).not.toBeInTheDocument();
+  });
+
+  it('shows a Document skeleton with its accessible loading text', async () => {
+    const documentRead = deferred<Response>();
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementation((input: unknown) => {
+      const url = String(input);
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(
+          jsonResponse({ success: true, data: chunkWith('Chunk text.') }),
+        );
+      }
+      if (url === '/api/documents/doc-1') return documentRead.promise;
+      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    });
+    renderPanel();
+
+    expect(await screen.findByText('Loading Document…')).toHaveClass('sr-only');
+    expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+
+    await act(async () => {
+      documentRead.resolve(
+        jsonResponse({ success: true, data: documentInfo }),
+      );
+    });
+
+    expect(await screen.findByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    expect(screen.queryByText('Loading Document…')).not.toBeInTheDocument();
+  });
+
+  it('shows a Figure skeleton with its accessible loading text', async () => {
+    const figureRead = deferred<Response>();
+    figuresFetch(`![Chart](figure:${figureID})`, () => figureRead.promise);
+    renderPanel();
+
+    expect(await screen.findByText('Loading Figure…')).toHaveClass('sr-only');
+    expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+
+    await act(async () => {
+      figureRead.resolve(
+        blobResponse(new Blob(['png'], { type: 'image/png' }), 'image/png'),
+      );
+    });
+
+    expect(await screen.findByAltText('Chart')).toBeInTheDocument();
+    expect(screen.queryByText('Loading Figure…')).not.toBeInTheDocument();
+  });
+
+  it('traps focus inside the phone sheet', async () => {
+    stubMobileViewport();
+    figuresFetch('Phone chunk text.', () =>
+      Promise.reject(new Error('unexpected figure')),
+    );
+    const user = userEvent.setup();
+    renderPanel();
+
+    const dialog = await screen.findByRole('dialog', { name: 'Source 1' });
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 });

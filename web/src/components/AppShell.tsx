@@ -21,6 +21,7 @@ import {
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '../hooks/use-mobile';
 import { isThemeChoice, useTheme, type ThemeChoice } from '../theme';
+import { Toaster } from './ui/sonner';
 
 interface AppShellProps {
   principalName: string;
@@ -126,6 +127,7 @@ export function AppShell({
         <div className="flex min-h-0 flex-1 flex-col">{children}</div>
       </SidebarInset>
       {sourcePanel}
+      <Toaster />
     </SidebarProvider>
   );
 }

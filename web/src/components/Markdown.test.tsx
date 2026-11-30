@@ -46,6 +46,22 @@ function renderMarkdown(markdown: string, known: Citation[] = []) {
   return { ...result, onOpenSource };
 }
 
+function renderCursor(markdown: string) {
+  return render(
+    <Markdown sources={sources} cursor>
+      {markdown}
+    </Markdown>,
+  );
+}
+
+function cursorIn(container: HTMLElement): HTMLElement {
+  const cursors = container.querySelectorAll<HTMLElement>(
+    '[data-streaming-cursor]',
+  );
+  expect(cursors).toHaveLength(1);
+  return cursors[0];
+}
+
 describe('Markdown', () => {
   it('renders GitHub-flavoured Markdown and opens links in a new tab', () => {
     const { container } = renderMarkdown(
@@ -154,5 +170,58 @@ describe('Markdown', () => {
     expect(screen.queryByRole('button', { name: 'Source 1' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Source 2' })).not.toBeInTheDocument();
     expect(screen.getByText(/values\[1\]/)).toBeInTheDocument();
+  });
+});
+
+describe('Markdown streaming cursor', () => {
+  it('puts the cursor at the end of the last paragraph', () => {
+    const { container } = renderCursor('First paragraph.\n\nLast paragraph.');
+
+    const cursor = cursorIn(container);
+    expect(cursor.closest('p')).toHaveTextContent('Last paragraph.');
+  });
+
+  it('puts the cursor at the end of the last item of a nested list', () => {
+    const { container } = renderCursor('- one\n  - two\n  - three');
+
+    const cursor = cursorIn(container);
+    expect(cursor.closest('li')).toHaveTextContent('three');
+    expect(cursor.closest('ul')?.parentElement?.tagName).toBe('LI');
+  });
+
+  it('puts the cursor at the end of the last table cell', () => {
+    const { container } = renderCursor('| a | b |\n| - | - |\n| 1 | 2 |');
+
+    const cursor = cursorIn(container);
+    expect(cursor.closest('td')).toHaveTextContent('2');
+  });
+
+  it('puts the cursor inside a blockquote', () => {
+    const { container } = renderCursor('> quoted text');
+
+    const cursor = cursorIn(container);
+    expect(cursor.closest('blockquote')).toHaveTextContent('quoted text');
+  });
+
+  it('puts the cursor after a trailing code block', () => {
+    const { container } = renderCursor('Before.\n\n```\ncode\n```');
+
+    const cursor = cursorIn(container);
+    expect(cursor.previousElementSibling?.tagName).toBe('PRE');
+  });
+
+  it('puts the cursor after a trailing rule', () => {
+    const { container } = renderCursor('Before.\n\n---');
+
+    const cursor = cursorIn(container);
+    expect(cursor.previousElementSibling?.tagName).toBe('HR');
+  });
+
+  it('renders no cursor when the cursor prop is off', () => {
+    const { container } = renderMarkdown('Plain answer.');
+
+    expect(
+      container.querySelectorAll('[data-streaming-cursor]'),
+    ).toHaveLength(0);
   });
 });
