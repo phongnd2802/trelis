@@ -25,6 +25,7 @@ import { isThemeChoice, useTheme, type ThemeChoice } from '../theme';
 interface AppShellProps {
   principalName: string;
   onSignOut: () => void;
+  sidebarContent?: ReactNode;
   sourcePanel?: ReactNode;
   children: ReactNode;
 }
@@ -73,7 +74,13 @@ function ThemeMenu() {
  * AppShell is the app frame: a collapsible left sidebar, the main column and
  * an optional source panel. On phone widths the sidebar becomes a sheet.
  */
-export function AppShell({ principalName, onSignOut, sourcePanel, children }: AppShellProps) {
+export function AppShell({
+  principalName,
+  onSignOut,
+  sidebarContent,
+  sourcePanel,
+  children,
+}: AppShellProps) {
   const isMobile = useIsMobile();
   const panelOpen = sourcePanel != null;
 
@@ -89,9 +96,7 @@ export function AppShell({ principalName, onSignOut, sourcePanel, children }: Ap
             <h1 className="hidden text-base font-semibold md:block">Trelis</h1>
           </div>
         </SidebarHeader>
-        <SidebarContent>
-          {/* Later tickets add the Documents and Conversations groups. */}
-        </SidebarContent>
+        <SidebarContent>{sidebarContent}</SidebarContent>
         <SidebarFooter>
           <div className="px-2 py-1">
             <p className="text-xs text-muted-foreground">Signed in as</p>

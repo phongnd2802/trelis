@@ -82,7 +82,7 @@ export function App() {
     return (
       <AskScreen
         apiKey={apiKey}
-        principalName={principal.name}
+        principal={principal}
         onSignOut={handleSignOut}
         onUnauthorized={handleUnauthorized}
       />

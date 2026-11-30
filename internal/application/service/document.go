@@ -49,6 +49,12 @@ func NewDocumentService(store db.Store, repo interfaces.DocumentRepository,
 		chunks: chunks, figures: figures, fileSvc: fileSvc, ingest: ingest, cleanup: cleanup}
 }
 
+// withOwnership marks doc as owned when callerID is its owner.
+func withOwnership(doc *types.Document, callerID uuid.UUID) *types.Document {
+	doc.Owned = doc.OwnerID == callerID
+	return doc
+}
+
 // CreateDocumentFromFile creates a pending Document from an uploaded file and
 // starts its ingest workflow. The order follows Omnisc's
 // CreateKnowledgeFromFile: check the type, hash for deduplication, validate
@@ -69,6 +75,7 @@ func (s *documentService) CreateDocumentFromFile(ctx context.Context,
 	}
 	existing, err := s.repo.GetDocumentByOwnerAndHash(ctx, owner.ID, hash)
 	if err == nil {
+		existing = withOwnership(existing, owner.ID)
 		return existing, types.NewDuplicateDocumentError(existing)
 	}
 	if !errors.Is(err, repository.ErrDocumentNotFound) {
@@ -114,7 +121,7 @@ func (s *documentService) CreateDocumentFromFile(ctx context.Context,
 	if doc.AccessList, err = s.repo.GetAccessList(ctx, doc.ID); err != nil {
 		return nil, err
 	}
-	return doc, nil
+	return withOwnership(doc, owner.ID), nil
 }
 
 // EnsureCanReplace checks that the caller can read the Document and owns it,
@@ -152,6 +159,7 @@ func (s *documentService) ReplaceDocumentFile(ctx context.Context, id uuid.UUID,
 	}
 	existing, err := s.repo.GetDocumentByOwnerAndHash(ctx, p.ID, hash)
 	if err == nil {
+		existing = withOwnership(existing, p.ID)
 		return existing, types.NewDuplicateDocumentError(existing)
 	}
 	if !errors.Is(err, repository.ErrDocumentNotFound) {
@@ -223,7 +231,7 @@ func (s *documentService) ReplaceDocumentFile(ctx context.Context, id uuid.UUID,
 	if updated.AccessList, err = s.repo.GetAccessList(ctx, doc.ID); err != nil {
 		return nil, err
 	}
-	return updated, nil
+	return withOwnership(updated, p.ID), nil
 }
 
 // accessListErr maps an unknown Principal or Group name to the bad request
@@ -246,6 +254,7 @@ func (s *documentService) uploadErr(ctx context.Context, owner uuid.UUID, hash s
 		if getErr != nil {
 			return getErr
 		}
+		existing = withOwnership(existing, owner)
 		return types.NewDuplicateDocumentError(existing)
 	default:
 		return err
@@ -365,7 +374,7 @@ func (s *documentService) ReplaceAccessList(ctx context.Context, id uuid.UUID, l
 		zap.Bool("everyone", doc.AccessList.Everyone),
 		zap.Int("principals", len(doc.AccessList.Principals)),
 		zap.Int("groups", len(doc.AccessList.Groups)))
-	return doc, nil
+	return withOwnership(doc, p.ID), nil
 }
 
 // GetDocumentByID returns a Document the caller can read, with its Access
@@ -380,7 +389,7 @@ func (s *documentService) GetDocumentByID(ctx context.Context, id uuid.UUID) (*t
 			return nil, err
 		}
 	}
-	return doc, nil
+	return withOwnership(doc, p.ID), nil
 }
 
 // GetDocumentFile opens the Source File of a Document the caller can read.
@@ -496,6 +505,9 @@ func (s *documentService) ListPagedDocuments(ctx context.Context, page *types.Pa
 	docs, total, err := s.repo.ListPagedReadableDocuments(ctx, p.ID, page)
 	if err != nil {
 		return nil, err
+	}
+	for _, doc := range docs {
+		withOwnership(doc, p.ID)
 	}
 	return types.NewPageResult(total, page, docs), nil
 }

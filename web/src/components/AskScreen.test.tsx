@@ -46,11 +46,35 @@ const secondDocumentInfo = {
   file_name: 'audit.md',
 };
 
+const principal = { id: 'principal-1', name: 'alice', operator: false, groups: [] };
+
+function answerCalls(fetchMock: ReturnType<typeof stubFetch>) {
+  return fetchMock.mock.calls.filter(([url]) => String(url) === '/api/answer');
+}
+
+/** Stubs fetch with an empty Documents page for the sidebar, then handler. */
+function stubApiFetch(
+  handler?: (url: string, init?: RequestInit) => Promise<Response> | undefined,
+) {
+  const fetchMock = stubFetch();
+  fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('/api/documents?page=')) {
+      return Promise.resolve(jsonResponse({ success: true, data: [], total: 0 }));
+    }
+    return (
+      handler?.(url, init) ??
+      Promise.reject(new Error(`unexpected fetch: ${url}`))
+    );
+  });
+  return fetchMock;
+}
+
 function renderAsk() {
   return render(
     <AskScreen
       apiKey="secret"
-      principalName="alice"
+      principal={principal}
       onSignOut={vi.fn()}
       onUnauthorized={vi.fn()}
     />,
@@ -63,10 +87,8 @@ async function ask(user: ReturnType<typeof userEvent.setup>, question = 'What is
 }
 
 function stubTwoSourceAnswer() {
-  const fetchMock = stubFetch();
   const stream = sseResponse();
-  fetchMock.mockImplementation((input: unknown) => {
-    const url = String(input);
+  const fetchMock = stubApiFetch((url) => {
     if (url === '/api/answer') return Promise.resolve(stream.response);
     if (url === '/api/chunks/chunk-1') {
       return Promise.resolve(jsonResponse({ success: true, data: chunk }));
@@ -80,7 +102,7 @@ function stubTwoSourceAnswer() {
     if (url === '/api/documents/doc-2') {
       return Promise.resolve(jsonResponse({ success: true, data: secondDocumentInfo }));
     }
-    return Promise.reject(new Error(`unexpected fetch: ${url}`));
+    return undefined;
   });
   return { fetchMock, stream };
 }
@@ -91,7 +113,7 @@ async function renderAnsweredSources() {
   renderAsk();
 
   await ask(user, 'What changed?');
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
   await act(async () => {
     stream.send(sseFrame('token', { text: 'See [1, 2].' }, 2));
@@ -113,16 +135,15 @@ function sourceCards(): HTMLElement[] {
 
 describe('AskScreen', () => {
   it('submits with Enter', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await user.type(screen.getByLabelText('Question'), 'What is the rate?{Enter}');
 
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    const [, init] = answerCalls(fetchMock)[0] as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({
       query: 'What is the rate?',
       debug: false,
@@ -134,7 +155,7 @@ describe('AskScreen', () => {
   });
 
   it('does not submit with Enter while the question is blank', async () => {
-    const fetchMock = stubFetch();
+    const fetchMock = stubApiFetch();
     const user = userEvent.setup();
     renderAsk();
     const textarea = screen.getByLabelText('Question');
@@ -142,11 +163,11 @@ describe('AskScreen', () => {
     await user.click(textarea);
     await user.keyboard('{Enter}');
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(answerCalls(fetchMock)).toHaveLength(0);
   });
 
   it('inserts a newline with Shift+Enter without submitting', async () => {
-    const fetchMock = stubFetch();
+    const fetchMock = stubApiFetch();
     const user = userEvent.setup();
     renderAsk();
     const textarea = screen.getByLabelText('Question');
@@ -154,11 +175,11 @@ describe('AskScreen', () => {
     await user.type(textarea, 'First line{Shift>}{Enter}{/Shift}Second line');
 
     expect(textarea).toHaveValue('First line\nSecond line');
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(answerCalls(fetchMock)).toHaveLength(0);
   });
 
   it('does not submit Enter during IME composition', async () => {
-    const fetchMock = stubFetch();
+    const fetchMock = stubApiFetch();
     const user = userEvent.setup();
     renderAsk();
     const textarea = screen.getByLabelText('Question');
@@ -166,16 +187,13 @@ describe('AskScreen', () => {
     await user.type(textarea, 'Câu hỏi');
     fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true, keyCode: 229 });
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(answerCalls(fetchMock)).toHaveLength(0);
     expect(textarea).toHaveValue('Câu hỏi');
   });
 
   it('stops the answer from the input icon button', async () => {
-    const fetchMock = stubFetch();
-    fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
-      if (String(input) !== '/api/answer') {
-        return Promise.reject(new Error(`unexpected fetch: ${String(input)}`));
-      }
+    stubApiFetch((url, init) => {
+      if (url !== '/api/answer') return undefined;
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => {
           reject(new DOMException('Aborted', 'AbortError'));
@@ -194,14 +212,13 @@ describe('AskScreen', () => {
   });
 
   it('shows a token while the stream is still open', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('started', { answer_id: 'answer-1' }));
@@ -216,14 +233,13 @@ describe('AskScreen', () => {
   });
 
   it('shows a citation chip as soon as its citation streams in', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [1].' }, 2));
@@ -245,14 +261,13 @@ describe('AskScreen', () => {
   });
 
   it('replaces the streamed text with the cleaned answer on done', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'Streamed answer [1].' }, 2));
@@ -272,14 +287,13 @@ describe('AskScreen', () => {
   });
 
   it('renders each cited number in a list as its own source button', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [1, 3].' }, 2));
@@ -306,11 +320,12 @@ describe('AskScreen', () => {
   });
 
   it('shows the message of a JSON failure before the stream starts', async () => {
-    const fetchMock = stubFetch();
-    fetchMock.mockResolvedValue(
-      jsonResponse(
-        { success: false, error: { code: 1006, message: 'model provider rejected the call' } },
-        502,
+    const fetchMock = stubApiFetch(() =>
+      Promise.resolve(
+        jsonResponse(
+          { success: false, error: { code: 1006, message: 'model provider rejected the call' } },
+          502,
+        ),
       ),
     );
     const user = userEvent.setup();
@@ -332,7 +347,7 @@ describe('AskScreen', () => {
         }),
       }),
     );
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const [, init] = answerCalls(fetchMock)[0] as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({
       query: 'What is the rate?',
       debug: false,
@@ -340,14 +355,13 @@ describe('AskScreen', () => {
   });
 
   it('shows an error frame and keeps the text streamed so far', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'Partial answer' }, 2));
@@ -359,10 +373,8 @@ describe('AskScreen', () => {
   });
 
   it('opens the cited Chunk and its Document when a source is clicked', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockImplementation((input: unknown) => {
-      const url = String(input);
+    const fetchMock = stubApiFetch((url) => {
       if (url === '/api/answer') return Promise.resolve(stream.response);
       if (url === '/api/chunks/chunk-1') {
         return Promise.resolve(jsonResponse({ success: true, data: chunk }));
@@ -370,13 +382,13 @@ describe('AskScreen', () => {
       if (url === '/api/documents/doc-1') {
         return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
       }
-      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+      return undefined;
     });
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [1].' }, 2));
@@ -406,10 +418,8 @@ describe('AskScreen', () => {
   });
 
   it('says a missing source is not available', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockImplementation((input: unknown) => {
-      const url = String(input);
+    const fetchMock = stubApiFetch((url) => {
       if (url === '/api/answer') return Promise.resolve(stream.response);
       if (url === '/api/chunks/chunk-1' || url === '/api/documents/doc-1') {
         return Promise.resolve(
@@ -419,13 +429,13 @@ describe('AskScreen', () => {
           ),
         );
       }
-      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+      return undefined;
     });
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [1].' }, 2));
@@ -446,14 +456,15 @@ describe('AskScreen', () => {
   });
 
   it('reports a 401 from the answer to the app', async () => {
-    const fetchMock = stubFetch();
-    fetchMock.mockResolvedValue(jsonResponse({ error: 'invalid API key' }, 401));
+    stubApiFetch(() =>
+      Promise.resolve(jsonResponse({ error: 'invalid API key' }, 401)),
+    );
     const onUnauthorized = vi.fn();
     const user = userEvent.setup();
     render(
       <AskScreen
         apiKey="secret"
-        principalName="alice"
+        principal={principal}
         onSignOut={vi.fn()}
         onUnauthorized={onUnauthorized}
       />,
@@ -465,13 +476,13 @@ describe('AskScreen', () => {
   });
 
   it('signs out from the header', async () => {
-    stubFetch();
+    stubApiFetch();
     const onSignOut = vi.fn();
     const user = userEvent.setup();
     render(
       <AskScreen
         apiKey="secret"
-        principalName="alice"
+        principal={principal}
         onSignOut={onSignOut}
         onUnauthorized={vi.fn()}
       />,
@@ -483,7 +494,7 @@ describe('AskScreen', () => {
   });
 
   it('overrides the theme from the sidebar menu', async () => {
-    stubFetch();
+    stubApiFetch();
     const user = userEvent.setup();
     renderAsk();
 
@@ -530,7 +541,7 @@ describe('AskScreen', () => {
     renderAsk();
 
     await ask(user, 'What changed?');
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [2, 1].' }, 2));
@@ -570,10 +581,8 @@ describe('AskScreen', () => {
   });
 
   it('says a source card whose Document is missing is not available', async () => {
-    const fetchMock = stubFetch();
     const stream = sseResponse();
-    fetchMock.mockImplementation((input: unknown) => {
-      const url = String(input);
+    const fetchMock = stubApiFetch((url) => {
       if (url === '/api/answer') return Promise.resolve(stream.response);
       if (url === '/api/documents/doc-1') {
         return Promise.resolve(
@@ -583,13 +592,13 @@ describe('AskScreen', () => {
           ),
         );
       }
-      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+      return undefined;
     });
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
 
     await act(async () => {
       stream.send(sseFrame('token', { text: 'See [1].' }, 2));
@@ -675,15 +684,13 @@ describe('AskScreen', () => {
   });
 
   it('focuses the clicked citation when two turns use the same marker', async () => {
-    const fetchMock = stubFetch();
     const firstStream = sseResponse();
     const secondStream = sseResponse();
-    let answerCalls = 0;
-    fetchMock.mockImplementation((input: unknown) => {
-      const url = String(input);
+    let answerCount = 0;
+    const fetchMock = stubApiFetch((url) => {
       if (url === '/api/answer') {
-        answerCalls += 1;
-        return Promise.resolve(answerCalls === 1 ? firstStream.response : secondStream.response);
+        answerCount += 1;
+        return Promise.resolve(answerCount === 1 ? firstStream.response : secondStream.response);
       }
       if (url === '/api/chunks/chunk-1') {
         return Promise.resolve(jsonResponse({ success: true, data: chunk }));
@@ -691,10 +698,9 @@ describe('AskScreen', () => {
       if (url === '/api/documents/doc-1') {
         return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
       }
-      return Promise.reject(new Error(`unexpected fetch: ${url}`));
+      return undefined;
     });
-    const answerRequestCount = () =>
-      fetchMock.mock.calls.filter(([url]) => url === '/api/answer').length;
+    const answerRequestCount = () => answerCalls(fetchMock).length;
     const user = userEvent.setup();
     renderAsk();
 

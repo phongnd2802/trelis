@@ -1,4 +1,13 @@
-import type { Chunk, Citation, DocumentInfo, Principal } from '../types';
+import type {
+  Chunk,
+  Citation,
+  DocumentAccessList,
+  DocumentInfo,
+  DocumentRow,
+  IngestEvent,
+  IngestEventType,
+  Principal,
+} from '../types';
 import { SSEParser, type SSEEvent } from './sse';
 
 /**
@@ -25,6 +34,26 @@ export class UnauthorizedError extends ApiError {
     super(message, 401);
     this.name = 'UnauthorizedError';
   }
+}
+
+/**
+ * DuplicateDocumentError is a 409 from an upload: the caller already uploaded
+ * the same content, and document is that earlier Document.
+ */
+export class DuplicateDocumentError extends ApiError {
+  /** document is the earlier Document with the same content. */
+  readonly document: DocumentRow;
+
+  constructor(message: string, document: DocumentRow) {
+    super(message, 409);
+    this.name = 'DuplicateDocumentError';
+    this.document = document;
+  }
+}
+
+/** Reports whether error is a 409 duplicate upload. */
+export function isDuplicateDocument(error: unknown): error is DuplicateDocumentError {
+  return error instanceof DuplicateDocumentError;
 }
 
 /** Reports whether error is a 401 from the API. */
@@ -84,10 +113,14 @@ function messageFromBody(body: unknown, status: number): string {
   return `Request failed with status ${status}`;
 }
 
+function errorFromBody(body: unknown, status: number): ApiError {
+  const message = messageFromBody(body, status);
+  if (status === 401) return new UnauthorizedError(message);
+  return new ApiError(message, status);
+}
+
 async function errorFromResponse(response: Response): Promise<ApiError> {
-  const message = messageFromBody(await readBody(response), response.status);
-  if (response.status === 401) return new UnauthorizedError(message);
-  return new ApiError(message, response.status);
+  return errorFromBody(await readBody(response), response.status);
 }
 
 function dataFromBody<T>(body: unknown): T {
@@ -122,6 +155,92 @@ export function getChunk(key: string, chunkId: string): Promise<Chunk> {
 /** Returns one readable Document's metadata by id, or throws a 404 ApiError. */
 export function getDocument(key: string, documentId: string): Promise<DocumentInfo> {
   return getJSON<DocumentInfo>(`/api/documents/${encodeURIComponent(documentId)}`, key);
+}
+
+/** DocumentPage is one page of the Documents the caller can read. */
+export interface DocumentPage {
+  /** documents are the rows on this page, newest first. */
+  documents: DocumentRow[];
+  /** total is how many readable Documents there are in all. */
+  total: number;
+}
+
+/**
+ * Returns one page of the Documents the caller can read. The page envelope
+ * carries the total outside data, so it is read here rather than through
+ * dataFromBody.
+ */
+export async function listDocuments(
+  key: string,
+  page: number,
+  pageSize: number,
+): Promise<DocumentPage> {
+  const response = await fetch(
+    `/api/documents?page=${page}&page_size=${pageSize}`,
+    { headers: { Authorization: `Bearer ${key}` } },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+
+  const body = await readBody(response);
+  if (isRecord(body) && body.success === true && Array.isArray(body.data)) {
+    return {
+      documents: body.data as DocumentRow[],
+      total: typeof body.total === 'number' ? body.total : body.data.length,
+    };
+  }
+  if (isRecord(body) && body.success === false) {
+    throw new ApiError(messageFromBody(body, response.status), response.status);
+  }
+  throw new ApiError('Unexpected response from the API.', response.status);
+}
+
+/**
+ * Uploads one Source File as a new Document with its Access List. A 409
+ * duplicate throws a DuplicateDocumentError carrying the earlier Document.
+ */
+export async function uploadDocument(
+  key: string,
+  file: File,
+  accessList: DocumentAccessList,
+): Promise<DocumentRow> {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('principals', accessList.principals.join(','));
+  form.append('groups', accessList.groups.join(','));
+  form.append('everyone', accessList.everyone ? 'true' : 'false');
+
+  const response = await fetch('/api/documents', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}` },
+    body: form,
+  });
+  if (!response.ok) {
+    const body = await readBody(response);
+    if (
+      response.status === 409 &&
+      isRecord(body) &&
+      body.code === 'duplicate_document' &&
+      isRecord(body.data)
+    ) {
+      throw new DuplicateDocumentError(
+        typeof body.message === 'string'
+          ? body.message
+          : 'You already uploaded this Source File.',
+        body.data as unknown as DocumentRow,
+      );
+    }
+    throw errorFromBody(body, response.status);
+  }
+  return dataFromBody<DocumentRow>(await readBody(response));
+}
+
+/** Deletes a Document the caller owns, or throws an ApiError. */
+export async function deleteDocument(key: string, documentId: string): Promise<void> {
+  const response = await fetch(`/api/documents/${encodeURIComponent(documentId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${key}` },
+  });
+  if (!response.ok) throw await errorFromResponse(response);
 }
 
 /**
@@ -168,6 +287,45 @@ function citationFrom(value: unknown): Citation | undefined {
 }
 
 /**
+ * drainEventStream reads an SSE body until dispatch returns true or the body
+ * ends, then cancels the reader. It reports whether dispatch stopped it.
+ */
+async function drainEventStream(
+  body: ReadableStream<Uint8Array>,
+  dispatch: (event: SSEEvent) => boolean,
+): Promise<boolean> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const parser = new SSEParser();
+  let finished = false;
+
+  const drain = (events: SSEEvent[]): boolean => {
+    for (const event of events) {
+      if (dispatch(event)) return true;
+    }
+    return false;
+  };
+
+  try {
+    while (!finished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      finished = drain(parser.feed(decoder.decode(value, { stream: true })));
+    }
+
+    if (!finished) finished = drain(parser.feed(decoder.decode()));
+    if (!finished) finished = drain(parser.flush());
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The stream is already closed or the read was aborted.
+    }
+  }
+  return finished;
+}
+
+/**
  * streamAnswer posts a query and reads the Answer Events off the SSE
  * response. A failure before streaming starts is a JSON error and throws;
  * after that, an error event is reported to onError and ends the stream.
@@ -196,11 +354,6 @@ export async function streamAnswer(
     throw new ApiError(message, response.status);
   }
   if (!response.body) throw new ApiError('The answer stream was empty.', response.status);
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  const parser = new SSEParser();
-  let finished = false;
 
   const dispatch = (event: SSEEvent): boolean => {
     let payload: unknown;
@@ -244,27 +397,96 @@ export async function streamAnswer(
     return false;
   };
 
-  const drain = (events: SSEEvent[]): boolean => {
-    for (const event of events) {
-      if (dispatch(event)) return true;
-    }
-    return false;
-  };
+  await drainEventStream(response.body, dispatch);
+}
 
+function ingestEventFrom(frame: SSEEvent): IngestEvent | undefined {
+  let payload: unknown;
   try {
-    while (!finished) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      finished = drain(parser.feed(decoder.decode(value, { stream: true })));
-    }
+    payload = JSON.parse(frame.data);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(payload)) return undefined;
 
-    if (!finished) finished = drain(parser.feed(decoder.decode()));
-    if (!finished) finished = drain(parser.flush());
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // The stream is already closed or the read was aborted.
+  const type = typeof payload.type === 'string' ? payload.type : frame.event;
+  if (type === undefined) return undefined;
+  const { document_id, upload_id, created_at } = payload;
+  if (typeof document_id !== 'string' || typeof upload_id !== 'string') return undefined;
+
+  return {
+    document_id,
+    upload_id,
+    type: type as IngestEventType,
+    detail: isRecord(payload.detail) ? payload.detail : null,
+    created_at: typeof created_at === 'string' ? created_at : '',
+  };
+}
+
+const INITIAL_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+
+/**
+ * waitForReconnect resolves true after ms, or false as soon as signal aborts.
+ */
+function waitForReconnect(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+
+  return new Promise((resolve) => {
+    const finish = (resume: boolean) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(resume);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * streamIngestEvents follows one Document's Ingest Events. The stream ends at
+ * the current Upload's completed or failed event; when it ends before one,
+ * the read reconnects after a growing wait with Last-Event-ID so no step is
+ * lost.
+ */
+export async function streamIngestEvents(
+  key: string,
+  documentId: string,
+  onEvent: (event: IngestEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const path = `/api/documents/${encodeURIComponent(documentId)}/events`;
+  let lastId: string | undefined;
+  let reconnectDelay = INITIAL_RECONNECT_DELAY_MS;
+
+  for (;;) {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${key}`,
+      Accept: 'text/event-stream',
+    };
+    if (lastId !== undefined) headers['Last-Event-ID'] = lastId;
+
+    const response = await fetch(path, { headers, signal });
+    if (!response.ok) throw await errorFromResponse(response);
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('text/event-stream')) {
+      const message = messageFromBody(await readBody(response), response.status);
+      throw new ApiError(message, response.status);
     }
+    if (!response.body) throw new ApiError('The ingest stream was empty.', response.status);
+
+    const finished = await drainEventStream(response.body, (frame) => {
+      if (frame.id !== undefined && frame.id !== '') lastId = frame.id;
+      const event = ingestEventFrom(frame);
+      if (!event) return false;
+      reconnectDelay = INITIAL_RECONNECT_DELAY_MS;
+      onEvent(event);
+      return event.type === 'completed' || event.type === 'failed';
+    });
+    if (finished) return;
+    if (!(await waitForReconnect(reconnectDelay, signal))) return;
+    reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
   }
 }

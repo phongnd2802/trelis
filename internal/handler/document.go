@@ -109,7 +109,7 @@ func NewDocumentHandler(service interfaces.DocumentService, maxFileSize int64,
 // uploaded the same content.
 //
 //	@Summary		Upload a Document
-//	@Description	Uploads one file as a new Document. "principals" and "groups" each name a comma-separated list added to the Access List; the uploader is always on it. "everyone", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Answers 409 when the caller already uploaded the same content.
+//	@Description	Uploads one file as a new Document. "principals" and "groups" each name a comma-separated list added to the Access List; the uploader is always on it. "everyone", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Answers 409 when the caller already uploaded the same content; the earlier Document in that answer carries owned true.
 //	@Tags			documents
 //	@Accept			multipart/form-data
 //	@Produce		json
@@ -121,7 +121,7 @@ func NewDocumentHandler(service interfaces.DocumentService, maxFileSize int64,
 //	@Success		200			{object}	handler.DataResponse{data=types.Document}
 //	@Failure		400			{object}	handler.ErrorResponse	"Malformed upload, invalid everyone value, unknown Principal or Group, or unsupported file type"
 //	@Failure		401			{object}	router.ErrorResponse	"Missing or invalid API key"
-//	@Failure		409			{object}	handler.DuplicateDocumentResponse	"The caller already uploaded this content"
+//	@Failure		409			{object}	handler.DuplicateDocumentResponse	"The caller already uploaded this content; data is the earlier Document with owned true"
 //	@Failure		413			{object}	handler.ErrorResponse	"File larger than storage.max_file_size_mb"
 //	@Failure		500			{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
 //	@Router			/documents [post]
@@ -160,7 +160,7 @@ func (h *DocumentHandler) CreateDocumentFromFile(w http.ResponseWriter, r *http.
 // already has the same content, or 409 when a concurrent change won.
 //
 //	@Summary		Replace a Document's Source File
-//	@Description	Replaces the Document's Source File with the uploaded one, under a new upload ID, and starts ingesting the new upload. The Access List is unchanged. Only the owner may replace it; the access and owner checks run before the body is read. Answers 409 with the earlier Document when the caller already has a Document with the same content. A concurrent re-upload answers 412; a concurrent delete answers 404. The old Chunks are removed before this returns.
+//	@Description	Replaces the Document's Source File with the uploaded one, under a new upload ID, and starts ingesting the new upload. The Access List is unchanged. Only the owner may replace it; the access and owner checks run before the body is read. Answers 409 with the earlier Document when the caller already has a Document with the same content. A concurrent re-upload answers 412; a concurrent delete answers 404. The old Chunks are removed before this returns. The returned Document and the earlier Document in a 409 carry owned true.
 //	@Tags			documents
 //	@Accept			multipart/form-data
 //	@Produce		json
@@ -172,7 +172,7 @@ func (h *DocumentHandler) CreateDocumentFromFile(w http.ResponseWriter, r *http.
 //	@Failure		401		{object}	router.ErrorResponse	"Missing or invalid API key"
 //	@Failure		403		{object}	handler.ErrorResponse	"The caller can read the Document but is not its owner"
 //	@Failure		404		{object}	handler.ErrorResponse	"No readable Document with that ID"
-//	@Failure		409		{object}	handler.DuplicateDocumentResponse	"The caller already has a Document with this content"
+//	@Failure		409		{object}	handler.DuplicateDocumentResponse	"The caller already has a Document with this content; data is the earlier Document with owned true"
 //	@Failure		412		{object}	handler.ErrorResponse	"A concurrent re-upload changed the Document; retry"
 //	@Failure		413		{object}	handler.ErrorResponse	"File larger than storage.max_file_size_mb"
 //	@Failure		500		{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
@@ -215,7 +215,7 @@ func (h *DocumentHandler) ReplaceDocumentFile(w http.ResponseWriter, r *http.Req
 // effect on the very next request.
 //
 //	@Summary		Replace a Document's Access List
-//	@Description	Replaces the whole Access List with the named Principals and Groups, and sets "everyone" (optional, false when absent) to make it readable by every Principal, including ones created later. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name or an invalid everyone value is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list.
+//	@Description	Replaces the whole Access List with the named Principals and Groups, and sets "everyone" (optional, false when absent) to make it readable by every Principal, including ones created later. Both lists are required and either may be empty; naming a Principal or Group twice is harmless. The owner always stays on the list, whether or not the body names them. Only the owner may change it; the access and owner checks run before the body is read. An unknown Principal or Group name or an invalid everyone value is a 400, and the previous Access List stays in place. The change takes effect on the very next request. Answers with the Document as GET /documents/{id} answers it for its owner, including access_list and owned true.
 //	@Tags			documents
 //	@Accept			json
 //	@Produce		json
@@ -324,7 +324,7 @@ func (h *DocumentHandler) handleDuplicateDocumentError(ctx context.Context, w ht
 // existence is not revealed. Only the owner sees its Access List.
 //
 //	@Summary		Get a Document
-//	@Description	Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List.
+//	@Description	Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List. owned is true when the caller is the Document's owner.
 //	@Tags			documents
 //	@Produce		json
 //	@Security		bearerAuth
@@ -495,7 +495,7 @@ func (h *DocumentHandler) GetDocumentFigure(w http.ResponseWriter, r *http.Reque
 // Documents the caller can read, newest first, without Access Lists.
 //
 //	@Summary		List readable Documents
-//	@Description	Returns one page of the Documents the caller can read, newest first, without Access Lists. A page or page_size of 0, or either left out, takes the default: page 1 and page_size 20.
+//	@Description	Returns one page of the Documents the caller can read, newest first, without Access Lists. owned is true for the Documents the caller owns, so a client can offer delete to owners only. A page or page_size of 0, or either left out, takes the default: page 1 and page_size 20.
 //	@Tags			documents
 //	@Produce		json
 //	@Security		bearerAuth

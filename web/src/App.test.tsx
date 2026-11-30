@@ -8,10 +8,22 @@ import { stubSystemTheme } from './test/ui';
 
 const principal = { id: 'principal-1', name: 'alice', operator: false, groups: [] };
 
+function stubAppFetch(me: Response) {
+  const fetchMock = stubFetch();
+  fetchMock.mockImplementation((input: unknown) => {
+    const url = String(input);
+    if (url === '/api/me') return Promise.resolve(me);
+    if (url.startsWith('/api/documents?page=')) {
+      return Promise.resolve(jsonResponse({ success: true, data: [], total: 0 }));
+    }
+    return Promise.reject(new Error(`unexpected fetch: ${url}`));
+  });
+  return fetchMock;
+}
+
 describe('App', () => {
   it('shows the Ask screen after a valid key and clears it on sign out', async () => {
-    const fetchMock = stubFetch();
-    fetchMock.mockResolvedValue(jsonResponse(principal));
+    stubAppFetch(jsonResponse(principal));
     const user = userEvent.setup();
     render(<App />);
 
@@ -29,8 +41,7 @@ describe('App', () => {
 
   it('restores a stored key', async () => {
     localStorage.setItem('trelis.apiKey', 'secret');
-    const fetchMock = stubFetch();
-    fetchMock.mockResolvedValue(jsonResponse(principal));
+    stubAppFetch(jsonResponse(principal));
     render(<App />);
 
     expect(await screen.findByText('alice')).toBeInTheDocument();
@@ -38,8 +49,7 @@ describe('App', () => {
 
   it('drops a stored key that the API rejects', async () => {
     localStorage.setItem('trelis.apiKey', 'stale');
-    const fetchMock = stubFetch();
-    fetchMock.mockResolvedValue(jsonResponse({ error: 'invalid API key' }, 401));
+    stubAppFetch(jsonResponse({ error: 'invalid API key' }, 401));
     render(<App />);
 
     expect(await screen.findByRole('alert')).toHaveTextContent(

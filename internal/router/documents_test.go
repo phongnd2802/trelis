@@ -301,6 +301,7 @@ type documentBody struct {
 	FileSize    int64  `json:"file_size"`
 	FileHash    string `json:"file_hash"`
 	ParseStatus string `json:"parse_status"`
+	Owned       bool   `json:"owned"`
 	AccessList  *struct {
 		Principals []string `json:"principals"`
 		Groups     []string `json:"groups"`
@@ -551,6 +552,53 @@ func TestOnlyTheOwnerSeesTheAccessList(t *testing.T) {
 		if got := doc(reader).AccessList; got != nil {
 			t.Errorf("%s sees access list %+v, want none", reader, got)
 		}
+	}
+}
+
+func TestOwnedNamesTheCallersOwnDocumentsInListAndGet(t *testing.T) {
+	c := newServer(t, "alice", "bob")
+	id := c.uploaded("alice", upFile("nghi-dinh.txt", "Nghị định 65"), principals("bob"))
+
+	list := func(as string) []documentBody {
+		t.Helper()
+		rec := get(t, c.h, "/documents", c.key(as))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /documents as %s = %d %s, want 200", as, rec.Code, rec.Body)
+		}
+		var docs []documentBody
+		if err := json.Unmarshal(decode(t, rec).Data, &docs); err != nil {
+			t.Fatal(err)
+		}
+		return docs
+	}
+
+	if got := decodeDoc(t, get(t, c.h, "/documents/"+id, c.key("alice"))).Owned; !got {
+		t.Error("alice's own Document has owned false, want true")
+	}
+	aliceRows := list("alice")
+	if len(aliceRows) != 1 || !aliceRows[0].Owned {
+		t.Errorf("alice lists %+v, want her Document with owned true", aliceRows)
+	}
+
+	if got := decodeDoc(t, get(t, c.h, "/documents/"+id, c.key("bob"))).Owned; got {
+		t.Error("bob's readable Document has owned true, want false for a reader who is not the owner")
+	}
+	bobRows := list("bob")
+	if len(bobRows) != 1 || bobRows[0].Owned {
+		t.Errorf("bob lists %+v, want the Document with owned false", bobRows)
+	}
+}
+
+func TestTheDuplicateConflictNamesTheEarlierDocumentAsOwned(t *testing.T) {
+	c := newServer(t, "alice")
+	id := c.uploaded("alice", upFile("luat.txt", "Luật 04/2007"))
+
+	rec := c.upload("alice", upFile("copy.txt", "Luật 04/2007"))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("second upload = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if doc := decodeDoc(t, rec); doc.ID != id || !doc.Owned {
+		t.Errorf("409 Document = %+v, want the earlier Document %s with owned true", doc, id)
 	}
 }
 

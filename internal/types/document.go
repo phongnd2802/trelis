@@ -50,6 +50,9 @@ type Document struct {
 	// ParseError is why the last parse failed; empty unless ParseStatus is
 	// failed. It names no file name or Document text.
 	ParseError string `json:"parse_error,omitempty"`
+	// Owned is true when the caller is the Document's owner. It names no
+	// Principal, so it reveals nothing about the Access List.
+	Owned bool `json:"owned"`
 	// Creation time of the Document
 	CreatedAt time.Time `json:"created_at"`
 	// Last updated time of the Document
