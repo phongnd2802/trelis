@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
 import type { IngestEvent } from '../types';
 import {
+  ApiError,
   createConversation,
   DuplicateDocumentError,
   getConversation,
   isNotFound,
   listDocuments,
+  resolveToolApproval,
   streamAnswer,
   streamIngestEvents,
   uploadDocument,
@@ -264,7 +266,315 @@ describe('streamAnswer', () => {
     });
   });
 
+  it('asks for an Agent Answer without a Retrieval Config', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+
+    await closeAndWait(
+      stream,
+      streamAnswer('What changed?', 'secret', {}, {
+        conversationId: 'conversation-1',
+        mode: 'agent',
+      }),
+    );
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: 'What changed?',
+      debug: false,
+      conversation_id: 'conversation-1',
+      mode: 'agent',
+    });
   });
+
+  it('sends only the Retrieval Config for a Pipeline Answer request', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+
+    await closeAndWait(
+      stream,
+      streamAnswer('And in 2024?', 'secret', {}, {
+        conversationId: 'conversation-1',
+        retrievalConfig: { techniques: ['dense', 'query_rewrite'] },
+        mode: 'pipeline',
+      }),
+    );
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({
+      query: 'And in 2024?',
+      debug: false,
+      conversation_id: 'conversation-1',
+      retrieval_config: { techniques: ['dense', 'query_rewrite'] },
+    });
+  });
+
+  it('skips a Tool Approval whose expiry is not a date', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const approvals: unknown[] = [];
+
+    const done = streamAnswer(
+      'What changed?',
+      'secret',
+      { onToolApproval: (approval) => approvals.push(approval) },
+      { mode: 'agent' },
+    );
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    stream.send(
+      sseFrame(
+        'tool_approval',
+        {
+          approval_id: 'approval-1',
+          step: 1,
+          call_id: 'call-1',
+          tool: 'docs__search',
+          arguments: { query: 'rate' },
+          expires_at: 'not-a-date',
+        },
+        2,
+      ),
+    );
+    stream.close();
+    await done;
+
+    expect(approvals).toEqual([]);
+  });
+
+  it('dispatches each tool event with its parsed fields', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const events: Array<[string, unknown]> = [];
+
+    const done = streamAnswer(
+      'What changed?',
+      'secret',
+      {
+        onToolCall: (call) => events.push(['call', call]),
+        onToolApproval: (approval) => events.push(['approval', approval]),
+        onToolApprovalResolved: (resolved) => events.push(['resolved', resolved]),
+        onToolResult: (result) => events.push(['result', result]),
+      },
+      { conversationId: 'conversation-1', mode: 'agent' },
+    );
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    stream.send(
+      sseFrame(
+        'tool_call',
+        {
+          step: 1,
+          call_id: 'call-1',
+          tool: 'chunk_search',
+          arguments: { query: 'what changed?' },
+        },
+        2,
+      ),
+    );
+    stream.send(
+      sseFrame(
+        'tool_approval',
+        {
+          approval_id: 'approval-1',
+          step: 1,
+          call_id: 'call-1',
+          tool: 'docs__search',
+          arguments: { query: 'rate' },
+          expires_at: '2026-01-01T00:02:00Z',
+        },
+        3,
+      ),
+    );
+    stream.send(
+      sseFrame(
+        'tool_approval_resolved',
+        { approval_id: 'approval-1', call_id: 'call-1', status: 'approved' },
+        4,
+      ),
+    );
+    stream.send(
+      sseFrame(
+        'tool_result',
+        {
+          step: 1,
+          call_id: 'call-1',
+          tool: 'chunk_search',
+          sources: [{ marker: 2, chunk_id: 'chunk-2', document_id: 'doc-2' }],
+        },
+        5,
+      ),
+    );
+    stream.close();
+    await done;
+
+    expect(events).toEqual([
+      [
+        'call',
+        {
+          step: 1,
+          call_id: 'call-1',
+          tool: 'chunk_search',
+          arguments: { query: 'what changed?' },
+        },
+      ],
+      [
+        'approval',
+        {
+          approval_id: 'approval-1',
+          step: 1,
+          call_id: 'call-1',
+          tool: 'docs__search',
+          arguments: { query: 'rate' },
+          expires_at: '2026-01-01T00:02:00Z',
+        },
+      ],
+      ['resolved', { approval_id: 'approval-1', call_id: 'call-1', status: 'approved' }],
+      [
+        'result',
+        {
+          step: 1,
+          call_id: 'call-1',
+          tool: 'chunk_search',
+          sources: [{ marker: 2, chunk_id: 'chunk-2', document_id: 'doc-2' }],
+          error: undefined,
+        },
+      ],
+    ]);
+  });
+
+  it('skips malformed tool payloads and bad source entries', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const calls: unknown[] = [];
+    const results: unknown[] = [];
+
+    const done = streamAnswer(
+      'What changed?',
+      'secret',
+      {
+        onToolCall: (call) => calls.push(call),
+        onToolApproval: (approval) => calls.push(approval),
+        onToolApprovalResolved: (resolved) => calls.push(resolved),
+        onToolResult: (result) => results.push(result),
+      },
+      { mode: 'agent' },
+    );
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    stream.send(sseFrame('tool_call', { step: 1, call_id: 'call-1' }, 2));
+    stream.send(
+      sseFrame('tool_call', { step: 1, call_id: 'call-2', tool: 'chunk_search' }, 2),
+    );
+    stream.send(
+      sseFrame('tool_approval', { approval_id: 'approval-1', expires_at: 3 }, 3),
+    );
+    stream.send(
+      sseFrame(
+        'tool_approval_resolved',
+        { approval_id: 'approval-1', call_id: 'call-1', status: 'pending' },
+        4,
+      ),
+    );
+    stream.send(
+      sseFrame(
+        'tool_result',
+        {
+          step: 1,
+          call_id: 'call-1',
+          tool: 'chunk_search',
+          sources: [
+            { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+            { marker: 'two', chunk_id: 'chunk-2', document_id: 'doc-2' },
+          ],
+        },
+        5,
+      ),
+    );
+    stream.close();
+    await done;
+
+    expect(calls).toEqual([]);
+    expect(results).toEqual([
+      {
+        step: 1,
+        call_id: 'call-1',
+        tool: 'chunk_search',
+        sources: [{ marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }],
+        error: undefined,
+      },
+    ]);
+  });
+});
+
+describe('resolveToolApproval', () => {
+  const approval = {
+    id: 'approval-1',
+    answer_id: 'answer-1',
+    conversation_id: 'conversation-1',
+    call_id: 'call-1',
+    tool: 'docs__search',
+    arguments: { query: 'rate' },
+    status: 'approved',
+    remember: false,
+    created_at: '2026-01-01T00:00:00Z',
+    expires_at: '2026-01-01T00:02:00Z',
+    resolved_at: '2026-01-01T00:00:10Z',
+  };
+
+  it('posts the decision and returns the resolved approval', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse({ success: true, data: approval }));
+
+    const resolved = await resolveToolApproval(
+      'secret',
+      'approval-1',
+      'approve',
+      false,
+    );
+
+    expect(resolved).toEqual(approval);
+    expect(fetchMock).toHaveBeenCalledWith('/api/tool-approvals/approval-1', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer secret',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ decision: 'approve', remember: false }),
+    });
+  });
+
+  it('reports an approval that is no longer pending as a 409', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        {
+          success: false,
+          error: { code: 1009, message: 'tool approval is no longer pending' },
+        },
+        409,
+      ),
+    );
+
+    const failure = await resolveToolApproval(
+      'secret',
+      'approval-1',
+      'reject',
+      false,
+    ).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(failure).toMatchObject({
+      status: 409,
+      message: 'tool approval is no longer pending',
+    });
+  });
+});
 
 describe('streamIngestEvents', () => {
   it('dispatches every event type and stops at the terminal event', async () => {

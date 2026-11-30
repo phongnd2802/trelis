@@ -169,6 +169,155 @@ async function ask(user: ReturnType<typeof userEvent.setup>, question = 'What is
   await user.click(screen.getByRole('button', { name: 'Ask' }));
 }
 
+function toolCallFrame(
+  step = 1,
+  callId = 'call-1',
+  tool = 'chunk_search',
+  args: unknown = { query: 'rate' },
+  id = 2,
+) {
+  return sseFrame(
+    'tool_call',
+    { step, call_id: callId, tool, arguments: args },
+    id,
+  );
+}
+
+function toolResultFrame(
+  sources: unknown[],
+  error?: string,
+  id = 3,
+) {
+  return sseFrame(
+    'tool_result',
+    {
+      step: 1,
+      call_id: 'call-1',
+      tool: 'chunk_search',
+      sources,
+      ...(error === undefined ? {} : { error }),
+    },
+    id,
+  );
+}
+
+function approvalPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'approval-1',
+    answer_id: 'answer-1',
+    conversation_id: 'conversation-1',
+    call_id: 'call-1',
+    tool: 'docs__search',
+    arguments: { query: 'rate' },
+    status: 'pending',
+    remember: false,
+    created_at: '2026-01-01T00:00:00Z',
+    expires_at: new Date(Date.now() + 120_000).toISOString(),
+    resolved_at: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Streams one Agent Answer step that waits for a Tool Approval, after asking
+ * the question with Enter so the textarea keeps focus.
+ */
+async function renderPendingApproval(
+  approvalResponse: (init: RequestInit) => Response | Promise<Response> = () =>
+    jsonResponse({ success: true, data: approvalPayload({ status: 'approved' }) }),
+  expiresAt = new Date(Date.now() + 120_000).toISOString(),
+) {
+  const stream = sseResponse();
+  const fetchMock = stubApiFetch((url, init) => {
+    if (url === '/api/answer') return Promise.resolve(stream.response);
+    if (url === '/api/tool-approvals/approval-1') {
+      return Promise.resolve(approvalResponse(init ?? {}));
+    }
+    return undefined;
+  });
+  const user = userEvent.setup();
+  renderAsk();
+
+  await user.click(screen.getByRole('radio', { name: 'Agent' }));
+  await user.type(screen.getByLabelText('Question'), 'What is the rate?{Enter}');
+  await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+  const approval = approvalPayload({ expires_at: expiresAt });
+  await act(async () => {
+    stream.send(toolCallFrame(1, 'call-1', 'docs__search', { query: 'rate' }));
+    stream.send(
+      sseFrame(
+        'tool_approval',
+        {
+          approval_id: approval.id,
+          step: 1,
+          call_id: approval.call_id,
+          tool: approval.tool,
+          arguments: approval.arguments,
+          expires_at: approval.expires_at,
+        },
+        3,
+      ),
+    );
+  });
+  await screen.findByText('Tool approval needed');
+
+  return { user, stream, fetchMock, approval };
+}
+
+function approvalCall(fetchMock: ReturnType<typeof stubFetch>) {
+  return fetchMock.mock.calls.find(
+    ([url]) => String(url) === '/api/tool-approvals/approval-1',
+  );
+}
+
+async function flushPromises() {
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+}
+
+/**
+ * Opens a pending Tool Approval with the fake clock the test installed,
+ * without userEvent, whose clicks need timers the fake clock holds.
+ */
+async function renderPendingApprovalOnFakeClock(expiresAt: string) {
+  const stream = sseResponse();
+  const fetchMock = stubApiFetch((url) =>
+    url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+  );
+  renderAsk();
+
+  fireEvent.click(screen.getByRole('radio', { name: 'Agent' }));
+  fireEvent.change(screen.getByLabelText('Question'), {
+    target: { value: 'What is the rate?' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
+  await act(async () => {
+    await flushPromises();
+  });
+  expect(answerCalls(fetchMock)).toHaveLength(1);
+
+  await act(async () => {
+    stream.send(toolCallFrame(1, 'call-1', 'docs__search'));
+    stream.send(
+      sseFrame(
+        'tool_approval',
+        {
+          approval_id: 'approval-1',
+          step: 1,
+          call_id: 'call-1',
+          tool: 'docs__search',
+          arguments: { query: 'rate' },
+          expires_at: expiresAt,
+        },
+        3,
+      ),
+    );
+    await flushPromises();
+  });
+
+  return { stream, fetchMock };
+}
+
 function stubTwoSourceAnswer() {
   const stream = sseResponse();
   const fetchMock = stubApiFetch((url) => {
@@ -2681,5 +2830,714 @@ describe('AskScreen', () => {
     }
 
     expect(reached).toBe(true);
+  });
+
+  describe('Agent Answer', () => {
+    it('remembers an Agent Answer and asks the next question with it', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      expect(screen.getByRole('radio', { name: 'Pipeline' })).toBeChecked();
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+
+      expect(localStorage.getItem('trelis.answerMode')).toBe('agent');
+      expect(screen.getByRole('radio', { name: 'Agent' })).toBeChecked();
+
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      const [, init] = answerCalls(fetchMock)[0] as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        query: 'What is the rate?',
+        debug: false,
+        conversation_id: 'conversation-1',
+        mode: 'agent',
+      });
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('restores the stored Agent Answer', async () => {
+      localStorage.setItem('trelis.answerMode', 'agent');
+      stubApiFetch();
+
+      renderAsk();
+
+      expect(screen.getByRole('radio', { name: 'Agent' })).toBeChecked();
+      expect(screen.getByRole('radio', { name: 'Pipeline' })).not.toBeChecked();
+      await screen.findByText('No Documents yet');
+    });
+
+    it('asks for a Pipeline Answer when the stored choice is unknown', async () => {
+      localStorage.setItem('trelis.answerMode', 'deep');
+      stubApiFetch();
+
+      renderAsk();
+
+      expect(screen.getByRole('radio', { name: 'Pipeline' })).toBeChecked();
+      await screen.findByText('No Documents yet');
+    });
+
+    it('keeps the current answer when the active choice is clicked again', async () => {
+      const fetchMock = stubApiFetch();
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Pipeline' }));
+      expect(screen.getByRole('radio', { name: 'Pipeline' })).toBeChecked();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+
+      expect(screen.getByRole('radio', { name: 'Agent' })).toBeChecked();
+      expect(localStorage.getItem('trelis.answerMode')).toBe('agent');
+      expect(answerCalls(fetchMock)).toHaveLength(0);
+    });
+
+    it('shows steps live and opens a step source in the panel', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) => {
+        if (url === '/api/answer') return Promise.resolve(stream.response);
+        if (url === '/api/chunks/chunk-1') {
+          return Promise.resolve(jsonResponse({ success: true, data: chunk }));
+        }
+        if (url === '/api/documents/doc-1') {
+          return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+        }
+        return undefined;
+      });
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user, 'What changed?');
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame(1, 'call-1', 'chunk_search', {
+          query: 'what changed?',
+        }));
+      });
+
+      expect(await screen.findByText('chunk_search')).toBeInTheDocument();
+      expect(screen.getByText('Waiting for result')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Hide steps (1)' }),
+      ).toBeInTheDocument();
+      expect(answerStatus()).toHaveTextContent('Calling chunk_search');
+      expect(screen.getByText(/"query": "what changed\?"/)).toBeInTheDocument();
+
+      await act(async () => {
+        stream.send(
+          toolResultFrame([
+            { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' },
+          ]),
+        );
+      });
+
+      expect(await screen.findByText('Found 1 source')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Source 1' }));
+
+      expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('says a step found no sources and shows a step error', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame());
+        stream.send(toolResultFrame([], undefined, 3));
+      });
+      expect(await screen.findByText('No sources')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.send(toolCallFrame(1, 'call-2', 'document_read', { id: 'doc-1' }, 4));
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 1,
+              call_id: 'call-2',
+              tool: 'document_read',
+              sources: [],
+              error: 'document not found',
+            },
+            5,
+          ),
+        );
+      });
+
+      const failed = await screen.findByText('document not found');
+      expect(failed).toHaveClass('text-destructive');
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('clips long step arguments until they are expanded', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(
+          toolCallFrame(1, 'call-1', 'chunk_search', {
+            lines: ['one', 'two', 'three', 'four', 'five', 'six', 'seven'],
+          }),
+        );
+      });
+
+      expect(await screen.findByRole('button', { name: 'Show more' })).toBeInTheDocument();
+      expect(screen.queryByText(/"seven"/)).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Show more' }));
+
+      expect(screen.getByText(/"seven"/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Show less' })).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('collapses the steps on done and reopens them with the toggle', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame());
+        stream.send(toolResultFrame([]));
+        stream.send(sseFrame('done', { answer: 'Done.', finish_reason: 'stop' }, 4));
+      });
+
+      expect(await screen.findByText('Done.')).toBeInTheDocument();
+      const toggle = await screen.findByRole('button', { name: 'Show steps (1)' });
+      expect(screen.queryByText('chunk_search')).not.toBeInTheDocument();
+
+      await user.click(toggle);
+
+      expect(screen.getByText('chunk_search')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Hide steps (1)' }),
+      ).toBeInTheDocument();
+    });
+
+    it('keeps steps apart when a later step repeats its call id', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame(1, 'call_0', 'chunk_search', { query: 'first' }, 2));
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 1,
+              call_id: 'call_0',
+              tool: 'chunk_search',
+              sources: [{ marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }],
+            },
+            3,
+          ),
+        );
+        stream.send(toolCallFrame(2, 'call_0', 'document_read', { id: 'doc-2' }, 4));
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 2,
+              call_id: 'call_0',
+              tool: 'document_read',
+              sources: [{ marker: 2, chunk_id: 'chunk-2', document_id: 'doc-2' }],
+            },
+            5,
+          ),
+        );
+      });
+
+      expect(await screen.findByText('document_read')).toBeInTheDocument();
+      const rows = document.querySelectorAll<HTMLElement>('[data-slot="agent-step"]');
+      expect(rows).toHaveLength(2);
+      expect(within(rows[0]).getByText('chunk_search')).toBeInTheDocument();
+      expect(within(rows[0]).getByText('Found 1 source')).toBeInTheDocument();
+      expect(
+        within(rows[0]).getByRole('button', { name: 'Source 1' }),
+      ).toBeInTheDocument();
+      expect(within(rows[1]).getByText('document_read')).toBeInTheDocument();
+      expect(within(rows[1]).getByText('Found 1 source')).toBeInTheDocument();
+      expect(
+        within(rows[1]).getByRole('button', { name: 'Source 2' }),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('shows writing progress between the last step and the answer', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame());
+        stream.send(toolResultFrame([]));
+      });
+
+      expect(await screen.findByText('Writing the answer…')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.send(sseFrame('token', { text: 'Done.' }, 4));
+      });
+
+      expect(screen.queryByText('Writing the answer…')).not.toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('retries a failed Agent Answer as an Agent Answer', async () => {
+      const streams = [sseResponse(), sseResponse()];
+      let answers = 0;
+      const fetchMock = stubApiFetch((url) => {
+        if (url !== '/api/answer') return undefined;
+        const stream = streams[answers];
+        answers += 1;
+        return Promise.resolve(stream.response);
+      });
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user, 'What is the rate?');
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+      await act(async () => {
+        streams[0].send(sseFrame('error', { message: 'generation failed' }, 2));
+      });
+      expect(
+        await screen.findByText('This answer failed: generation failed'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('radio', { name: 'Pipeline' }));
+      await user.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+
+      const [, init] = answerCalls(fetchMock)[1] as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        query: 'What is the rate?',
+        debug: false,
+        conversation_id: 'conversation-1',
+        mode: 'agent',
+      });
+
+      await act(async () => {
+        streams[1].close();
+      });
+    });
+
+    it('posts an approval and shows the decision', async () => {
+      const { user, stream, fetchMock } = await renderPendingApproval();
+
+      expect(answerStatus()).toHaveTextContent(
+        'Tool approval needed: docs__search',
+      );
+      expect(screen.getByLabelText('Question')).toHaveFocus();
+      expect(screen.getByText(/"query": "rate"/)).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+      await waitFor(() => expect(approvalCall(fetchMock)).toBeDefined());
+      const [, init] = approvalCall(fetchMock) as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        decision: 'approve',
+        remember: false,
+      });
+      expect(await screen.findByText('Approved')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('sends remember when the box is checked for an approval', async () => {
+      const { user, stream, fetchMock } = await renderPendingApproval();
+
+      await user.click(
+        screen.getByRole('checkbox', {
+          name: 'Allow this tool for the rest of the Conversation',
+        }),
+      );
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+      await waitFor(() => expect(approvalCall(fetchMock)).toBeDefined());
+      const [, init] = approvalCall(fetchMock) as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        decision: 'approve',
+        remember: true,
+      });
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('rejects an approval without remember', async () => {
+      const { user, stream, fetchMock } = await renderPendingApproval(() =>
+        jsonResponse({
+          success: true,
+          data: approvalPayload({ status: 'rejected' }),
+        }),
+      );
+
+      await user.click(
+        screen.getByRole('checkbox', {
+          name: 'Allow this tool for the rest of the Conversation',
+        }),
+      );
+      await user.click(screen.getByRole('button', { name: 'Reject' }));
+
+      await waitFor(() => expect(approvalCall(fetchMock)).toBeDefined());
+      const [, init] = approvalCall(fetchMock) as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({
+        decision: 'reject',
+        remember: false,
+      });
+      expect(await screen.findByText('Rejected')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('says an approval is no longer pending on a 409', async () => {
+      const { user, stream } = await renderPendingApproval(() =>
+        jsonResponse(
+          {
+            success: false,
+            error: { code: 1009, message: 'tool approval is no longer pending' },
+          },
+          409,
+        ),
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+      expect(
+        await screen.findByText('This approval is no longer pending'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('shows a failed approval and retries the same decision', async () => {
+      let attempts = 0;
+      const { user, stream, fetchMock } = await renderPendingApproval(() => {
+        attempts += 1;
+        if (attempts === 1) {
+          return jsonResponse(
+            {
+              success: false,
+              error: { code: 1006, message: 'The store is unavailable.' },
+            },
+            500,
+          );
+        }
+        return jsonResponse({
+          success: true,
+          data: approvalPayload({ status: 'approved' }),
+        });
+      });
+
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+      expect(
+        await screen.findByText('The store is unavailable.'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+
+      await waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(
+            ([url]) => String(url) === '/api/tool-approvals/approval-1',
+          ),
+        ).toHaveLength(2),
+      );
+      expect(await screen.findByText('Approved')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('makes the approval card reachable by Tab without stealing focus', async () => {
+      const { user, stream } = await renderPendingApproval();
+
+      expect(screen.getByLabelText('Question')).toHaveFocus();
+      const toggle = screen.getByRole('button', { name: 'Hide steps (1)' });
+      toggle.focus();
+      await user.tab();
+
+      expect(
+        screen.getByRole('checkbox', {
+          name: 'Allow this tool for the rest of the Conversation',
+        }),
+      ).toHaveFocus();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('applies tool_approval_resolved as the final status', async () => {
+      const { user, stream } = await renderPendingApproval();
+
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+      expect(await screen.findByText('Approved')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.send(
+          sseFrame(
+            'tool_approval_resolved',
+            { approval_id: 'approval-1', call_id: 'call-1', status: 'rejected' },
+            4,
+          ),
+        );
+      });
+
+      expect(await screen.findByText('Rejected')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('disables the approval buttons while the decision is in flight', async () => {
+      const decision = deferred<Response>();
+      const { user, stream } = await renderPendingApproval(() => decision.promise);
+
+      await user.click(screen.getByRole('button', { name: 'Approve' }));
+
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+
+      await act(async () => {
+        decision.resolve(
+          jsonResponse({
+            success: true,
+            data: approvalPayload({ status: 'approved' }),
+          }),
+        );
+      });
+
+      expect(await screen.findByText('Approved')).toBeInTheDocument();
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('ends a pending approval when the answer fails', async () => {
+      const { stream } = await renderPendingApproval();
+
+      await act(async () => {
+        stream.send(sseFrame('error', { message: 'generation failed' }, 4));
+      });
+
+      expect(
+        await screen.findByText('Answer ended', { selector: 'p' }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+    });
+
+    it('ignores tool events after the answer is stopped', async () => {
+      const { user, stream } = await renderPendingApproval();
+
+      await user.click(screen.getByRole('button', { name: 'Stop' }));
+
+      expect(
+        await screen.findByText('Stopped', { selector: 'p' }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+
+      // The stream keeps sending after Stop; none of the four tool events may
+      // change the settled turn.
+      await act(async () => {
+        stream.send(toolCallFrame(2, 'call-2', 'document_read', {}, 4));
+        stream.send(
+          sseFrame(
+            'tool_approval',
+            {
+              approval_id: 'approval-2',
+              step: 1,
+              call_id: 'call-1',
+              tool: 'docs__search',
+              arguments: { query: 'late' },
+              expires_at: new Date(Date.now() + 120_000).toISOString(),
+            },
+            5,
+          ),
+        );
+        stream.send(
+          sseFrame(
+            'tool_approval_resolved',
+            { approval_id: 'approval-1', call_id: 'call-1', status: 'expired' },
+            6,
+          ),
+        );
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 1,
+              call_id: 'call-1',
+              tool: 'docs__search',
+              sources: [{ marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }],
+            },
+            7,
+          ),
+        );
+      });
+
+      expect(screen.queryByText('document_read')).not.toBeInTheDocument();
+      expect(screen.queryByText('Found 1 source')).not.toBeInTheDocument();
+      expect(screen.getByText('Stopped', { selector: 'p' })).toBeInTheDocument();
+      expect(screen.queryByText(/Expires in/)).not.toBeInTheDocument();
+      expect(screen.queryByText('Expired')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+      expect(
+        document.querySelectorAll('[data-slot="agent-step"]'),
+      ).toHaveLength(1);
+
+      await act(async () => {
+        stream.close();
+      });
+    });
+
+    it('waits for the decision when the expiry has already passed', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:01:00Z'));
+        const { stream } = await renderPendingApprovalOnFakeClock(
+          '2026-01-01T00:00:00Z',
+        );
+
+        expect(screen.getByText('Waiting for your decision')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+        });
+
+        expect(screen.getByText('Waiting for your decision')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+
+        await act(async () => {
+          stream.send(
+            sseFrame(
+              'tool_approval_resolved',
+              { approval_id: 'approval-1', call_id: 'call-1', status: 'expired' },
+              4,
+            ),
+          );
+          await flushPromises();
+        });
+
+        expect(screen.getByText('Expired')).toBeInTheDocument();
+        expect(
+          screen.queryByRole('button', { name: 'Approve' }),
+        ).not.toBeInTheDocument();
+
+        await act(async () => {
+          stream.close();
+          await flushPromises();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('expires the approval when its countdown reaches zero', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+        const { stream } = await renderPendingApprovalOnFakeClock(
+          '2026-01-01T00:00:03Z',
+        );
+
+        expect(screen.getByText('Expires in 0:03')).toBeInTheDocument();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3100);
+        });
+
+        expect(screen.getByText('Expired')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
+
+        await act(async () => {
+          stream.close();
+          await flushPromises();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
