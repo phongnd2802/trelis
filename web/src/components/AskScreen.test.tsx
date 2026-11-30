@@ -1,8 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import type { ComponentProps } from 'react';
 
-import { jsonResponse, sseFrame, sseResponse, stubFetch } from '../test/http';
+import {
+  deferred,
+  jsonResponse,
+  sseFrame,
+  sseResponse,
+  stubFetch,
+} from '../test/http';
 import { stubMobileViewport } from '../test/ui';
 import { AskScreen } from './AskScreen';
 
@@ -52,31 +59,105 @@ function answerCalls(fetchMock: ReturnType<typeof stubFetch>) {
   return fetchMock.mock.calls.filter(([url]) => String(url) === '/api/answer');
 }
 
-/** Stubs fetch with an empty Documents page for the sidebar, then handler. */
+/**
+ * Stubs fetch with an empty Documents page and an empty Conversation, then
+ * handler for anything a test needs to answer itself.
+ */
 function stubApiFetch(
   handler?: (url: string, init?: RequestInit) => Promise<Response> | undefined,
 ) {
   const fetchMock = stubFetch();
+  let conversations = 0;
   fetchMock.mockImplementation((input: unknown, init?: RequestInit) => {
     const url = String(input);
     if (url.startsWith('/api/documents?page=')) {
       return Promise.resolve(jsonResponse({ success: true, data: [], total: 0 }));
     }
-    return (
-      handler?.(url, init) ??
-      Promise.reject(new Error(`unexpected fetch: ${url}`))
-    );
+    const handled = handler?.(url, init);
+    if (handled) return handled;
+    if (url === '/api/conversations' && init?.method === 'POST') {
+      conversations += 1;
+      return Promise.resolve(
+        jsonResponse(
+          {
+            success: true,
+            data: {
+              id: `conversation-${conversations}`,
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          },
+          201,
+        ),
+      );
+    }
+    if (url.startsWith('/api/conversations/')) {
+      const id = decodeURIComponent(url.slice('/api/conversations/'.length));
+      return Promise.resolve(
+        jsonResponse({
+          success: true,
+          data: { id, created_at: '2026-01-01T00:00:00Z', turns: [] },
+        }),
+      );
+    }
+    return Promise.reject(new Error(`unexpected fetch: ${url}`));
   });
   return fetchMock;
 }
 
-function renderAsk() {
+function conversationPosts(fetchMock: ReturnType<typeof stubFetch>) {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) =>
+      String(url) === '/api/conversations' && (init as RequestInit | undefined)?.method === 'POST',
+  );
+}
+
+function conversationReads(fetchMock: ReturnType<typeof stubFetch>) {
+  return fetchMock.mock.calls.filter(([url, init]) => {
+    const method = (init as RequestInit | undefined)?.method ?? 'GET';
+    return method === 'GET' && String(url).startsWith('/api/conversations/');
+  });
+}
+
+function seedStoredConversations(
+  conversations: Array<{ id: string; title: string }>,
+  principalId = 'principal-1',
+) {
+  localStorage.setItem(
+    `trelis.conversations.${principalId}`,
+    JSON.stringify(
+      conversations.map((conversation) => ({
+        ...conversation,
+        updated_at: '2026-01-01T00:00:00Z',
+      })),
+    ),
+  );
+}
+
+function seedStoredConversation(
+  id: string,
+  title: string,
+  principalId = 'principal-1',
+) {
+  seedStoredConversations([{ id, title }], principalId);
+}
+
+const CONVERSATION_GONE_NOTICE =
+  'That conversation is no longer available. Ask again to start a new one.';
+
+function storedConversationList(principalId = 'principal-1') {
+  return JSON.parse(
+    localStorage.getItem(`trelis.conversations.${principalId}`) ?? '[]',
+  );
+}
+
+function renderAsk(overrides: Partial<ComponentProps<typeof AskScreen>> = {}) {
   return render(
     <AskScreen
       apiKey="secret"
       principal={principal}
       onSignOut={vi.fn()}
       onUnauthorized={vi.fn()}
+      {...overrides}
     />,
   );
 }
@@ -136,7 +217,9 @@ function sourceCards(): HTMLElement[] {
 describe('AskScreen', () => {
   it('submits with Enter', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -147,6 +230,8 @@ describe('AskScreen', () => {
     expect(JSON.parse(String(init.body))).toEqual({
       query: 'What is the rate?',
       debug: false,
+      conversation_id: 'conversation-1',
+      retrieval_config: { techniques: ['dense', 'query_rewrite'] },
     });
 
     await act(async () => {
@@ -213,7 +298,9 @@ describe('AskScreen', () => {
 
   it('shows a token while the stream is still open', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -234,7 +321,9 @@ describe('AskScreen', () => {
 
   it('shows a citation chip as soon as its citation streams in', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -262,7 +351,9 @@ describe('AskScreen', () => {
 
   it('replaces the streamed text with the cleaned answer on done', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -288,7 +379,9 @@ describe('AskScreen', () => {
 
   it('renders each cited number in a list as its own source button', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -320,13 +413,18 @@ describe('AskScreen', () => {
   });
 
   it('shows the message of a JSON failure before the stream starts', async () => {
-    const fetchMock = stubApiFetch(() =>
-      Promise.resolve(
-        jsonResponse(
-          { success: false, error: { code: 1006, message: 'model provider rejected the call' } },
-          502,
-        ),
-      ),
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer'
+        ? Promise.resolve(
+            jsonResponse(
+              {
+                success: false,
+                error: { code: 1006, message: 'model provider rejected the call' },
+              },
+              502,
+            ),
+          )
+        : undefined,
     );
     const user = userEvent.setup();
     renderAsk();
@@ -351,12 +449,16 @@ describe('AskScreen', () => {
     expect(JSON.parse(String(init.body))).toEqual({
       query: 'What is the rate?',
       debug: false,
+      conversation_id: 'conversation-1',
+      retrieval_config: { techniques: ['dense', 'query_rewrite'] },
     });
   });
 
   it('shows an error frame and keeps the text streamed so far', async () => {
     const stream = sseResponse();
-    const fetchMock = stubApiFetch(() => Promise.resolve(stream.response));
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
     const user = userEvent.setup();
     renderAsk();
 
@@ -456,8 +558,10 @@ describe('AskScreen', () => {
   });
 
   it('reports a 401 from the answer to the app', async () => {
-    stubApiFetch(() =>
-      Promise.resolve(jsonResponse({ error: 'invalid API key' }, 401)),
+    stubApiFetch((url) =>
+      url === '/api/answer'
+        ? Promise.resolve(jsonResponse({ error: 'invalid API key' }, 401))
+        : undefined,
     );
     const onUnauthorized = vi.fn();
     const user = userEvent.setup();
@@ -747,5 +851,1011 @@ describe('AskScreen', () => {
     expect(document.querySelector('[data-slot="sheet-overlay"]')).toBeInTheDocument();
     expect(document.querySelector('[data-slot="sheet-content"]')).toHaveClass('bottom-0');
     expect(inset).not.toHaveClass('pr-(--source-panel-width)');
+  });
+
+  it('creates one Conversation and asks every question in it', async () => {
+    const firstStream = sseResponse();
+    const secondStream = sseResponse();
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      answers += 1;
+      return Promise.resolve(answers === 1 ? firstStream.response : secondStream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What is the EU AI Act about?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls.indexOf('/api/conversations')).toBeGreaterThanOrEqual(0);
+    expect(urls.indexOf('/api/conversations')).toBeLessThan(urls.indexOf('/api/answer'));
+    expect(conversationPosts(fetchMock)).toHaveLength(1);
+
+    const [, firstInit] = answerCalls(fetchMock)[0] as [string, RequestInit];
+    expect(JSON.parse(String(firstInit.body))).toEqual({
+      query: 'What is the EU AI Act about?',
+      debug: false,
+      conversation_id: 'conversation-1',
+      retrieval_config: { techniques: ['dense', 'query_rewrite'] },
+    });
+    expect(
+      screen.getByRole('button', { name: 'What is the EU AI Act about?' }),
+    ).toBeInTheDocument();
+    expect(storedConversationList()).toEqual([
+      expect.objectContaining({
+        id: 'conversation-1',
+        title: 'What is the EU AI Act about?',
+      }),
+    ]);
+
+    await act(async () => {
+      firstStream.send(
+        sseFrame('done', { answer: 'It regulates AI.', finish_reason: 'stop' }, 2),
+      );
+    });
+    expect(await screen.findByText('It regulates AI.')).toBeInTheDocument();
+
+    await ask(user, 'And when does it apply?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+
+    expect(conversationPosts(fetchMock)).toHaveLength(1);
+    const [, secondInit] = answerCalls(fetchMock)[1] as [string, RequestInit];
+    expect(JSON.parse(String(secondInit.body))).toMatchObject({
+      query: 'And when does it apply?',
+      conversation_id: 'conversation-1',
+    });
+
+    await act(async () => {
+      secondStream.close();
+    });
+  });
+
+  it('shows the rewritten query after the answer when it differs from the question', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/conversations/conversation-1') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-1',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'What is the rate?',
+                  rewritten_query: 'What is the standard tax rate?',
+                  answer: 'Ten percent.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(sseFrame('done', { answer: 'Ten percent.', finish_reason: 'stop' }, 2));
+    });
+
+    const toggle = await screen.findByRole('button', { name: 'Show rewritten query' });
+    expect(screen.queryByText(/Searched for/)).not.toBeInTheDocument();
+
+    await user.click(toggle);
+
+    expect(
+      screen.getByText('Searched for: What is the standard tax rate?'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Hide rewritten query' }),
+    ).toBeInTheDocument();
+  });
+
+  it('leaves the rewritten-query toggle out when the Conversation cannot be read', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/conversations/conversation-1') {
+        return Promise.resolve(
+          jsonResponse(
+            { success: false, error: { code: 1006, message: 'The store is down.' } },
+            500,
+          ),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(sseFrame('done', { answer: 'Ten percent.', finish_reason: 'stop' }, 2));
+    });
+
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+    await waitFor(() => expect(conversationReads(fetchMock)).toHaveLength(1));
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Show rewritten query' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('starts a new Conversation and clears the turns', async () => {
+    const firstStream = sseResponse();
+    const secondStream = sseResponse();
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      answers += 1;
+      return Promise.resolve(answers === 1 ? firstStream.response : secondStream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'First question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      firstStream.send(
+        sseFrame('done', { answer: 'First answer.', finish_reason: 'stop' }, 2),
+      );
+    });
+    expect(await screen.findByText('First answer.')).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+
+    expect(screen.queryByText('First answer.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'First question?' }),
+    ).not.toBeInTheDocument();
+
+    await ask(user, 'Second question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+
+    expect(conversationPosts(fetchMock)).toHaveLength(2);
+    const [, init] = answerCalls(fetchMock)[1] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      query: 'Second question?',
+      conversation_id: 'conversation-2',
+    });
+
+    await act(async () => {
+      secondStream.close();
+    });
+  });
+
+  it('aborts a streaming answer when a new Conversation starts', async () => {
+    stubApiFetch((url, init) => {
+      if (url !== '/api/answer') return undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'Slow question?');
+    await screen.findByRole('button', { name: 'Stop' });
+    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('heading', { name: 'Slow question?' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByRole('button', { name: 'Ask' })).toBeInTheDocument();
+  });
+
+  it('shows a failed Conversation creation on the turn', async () => {
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/conversations'
+        ? Promise.resolve(
+            jsonResponse(
+              {
+                success: false,
+                error: { code: 1006, message: 'Conversation store unavailable.' },
+              },
+              500,
+            ),
+          )
+        : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Conversation store unavailable.',
+    );
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('reopens a recent Conversation with its turns, including a withheld one', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) => {
+      if (url !== '/api/conversations/conversation-1') return undefined;
+      return Promise.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-1',
+            created_at: '2026-01-01T00:00:00Z',
+            turns: [
+              {
+                seq: 1,
+                question: 'What is the rate?',
+                rewritten_query: 'What is the standard tax rate?',
+                answer: 'Ten percent.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+              {
+                seq: 2,
+                question: 'And the limit?',
+                answer: '',
+                withheld: true,
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      );
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    const entry = await screen.findByRole('button', { name: 'What is the rate?' });
+    await user.click(entry);
+
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+    expect(entry).toHaveAttribute('data-active', 'true');
+    expect(screen.getByText('And the limit?')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'This answer is withheld because you can no longer read one of its sources.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Show rewritten query' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('continues a reopened Conversation with the same id', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    const stream = sseResponse();
+    let reads = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url !== '/api/conversations/conversation-1') return undefined;
+
+      reads += 1;
+      const first = {
+        seq: 1,
+        question: 'What is the rate?',
+        answer: 'Ten percent.',
+        created_at: '2026-01-01T00:00:00Z',
+      };
+      const turns =
+        reads === 1
+          ? [first]
+          : [
+              first,
+              {
+                seq: 2,
+                question: 'And in 2024?',
+                rewritten_query: 'What is the rate in 2024?',
+                answer: 'Twelve percent.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ];
+      return Promise.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-1',
+            created_at: '2026-01-01T00:00:00Z',
+            turns,
+          },
+        }),
+      );
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'What is the rate?' }));
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+
+    await ask(user, 'And in 2024?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    expect(conversationPosts(fetchMock)).toHaveLength(0);
+    const [, init] = answerCalls(fetchMock)[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      query: 'And in 2024?',
+      conversation_id: 'conversation-1',
+    });
+
+    await act(async () => {
+      stream.send(
+        sseFrame('done', { answer: 'Twelve percent.', finish_reason: 'stop' }, 3),
+      );
+    });
+
+    expect(await screen.findByText('Twelve percent.')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', { name: 'Show rewritten query' }),
+    ).toBeInTheDocument();
+  });
+
+  it('drops a Conversation that answers 404', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) =>
+      url === '/api/conversations/conversation-1'
+        ? Promise.resolve(
+            jsonResponse(
+              {
+                success: false,
+                error: { code: 1004, message: 'conversation not found' },
+              },
+              404,
+            ),
+          )
+        : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'What is the rate?' }));
+
+    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'What is the rate?' }),
+    ).not.toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
+  });
+
+  it('keeps a Conversation and shows the error when reopening fails', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) =>
+      url === '/api/conversations/conversation-1'
+        ? Promise.resolve(
+            jsonResponse(
+              { success: false, error: { code: 1006, message: 'The store is down.' } },
+              500,
+            ),
+          )
+        : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'What is the rate?' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The store is down.');
+    expect(
+      screen.getByRole('button', { name: 'What is the rate?' }),
+    ).toBeInTheDocument();
+  });
+
+  it('reports a 401 from a Conversation to the app', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) =>
+      url === '/api/conversations/conversation-1'
+        ? Promise.resolve(jsonResponse({ error: 'invalid API key' }, 401))
+        : undefined,
+    );
+    const onUnauthorized = vi.fn();
+    const user = userEvent.setup();
+    renderAsk({ onUnauthorized });
+
+    await user.click(await screen.findByRole('button', { name: 'What is the rate?' }));
+
+    await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
+  });
+
+  it('does not show another Principal’s Conversations', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    renderAsk({
+      principal: { id: 'principal-2', name: 'bob', operator: false, groups: [] },
+    });
+
+    expect(await screen.findByText('No conversations yet')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'What is the rate?' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('closes the phone sidebar after a Conversation is picked', async () => {
+    stubMobileViewport();
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) => {
+      if (url !== '/api/conversations/conversation-1') return undefined;
+      return Promise.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-1',
+            created_at: '2026-01-01T00:00:00Z',
+            turns: [
+              {
+                seq: 1,
+                question: 'What is the rate?',
+                answer: 'Ten percent.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      );
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(screen.getByRole('button', { name: 'Toggle Sidebar' }));
+    await user.click(await screen.findByRole('button', { name: 'What is the rate?' }));
+
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Sidebar' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('shows the followed-up question’s rewritten query after a stopped turn', async () => {
+    const secondStream = sseResponse();
+    let answers = 0;
+    const fetchMock = stubApiFetch((url, init) => {
+      if (url === '/api/answer') {
+        answers += 1;
+        if (answers === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }
+        return Promise.resolve(secondStream.response);
+      }
+      if (url === '/api/conversations/conversation-1') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-1',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'First question?',
+                  rewritten_query: 'First rewritten query?',
+                  answer: 'Stopped answer.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+                {
+                  seq: 2,
+                  question: 'Second question?',
+                  rewritten_query: 'Second rewritten query?',
+                  answer: 'Second answer.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'First question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await user.click(await screen.findByRole('button', { name: 'Stop' }));
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+
+    await ask(user, 'Second question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    await act(async () => {
+      secondStream.send(
+        sseFrame('done', { answer: 'Second answer.', finish_reason: 'stop' }, 2),
+      );
+    });
+
+    await user.click(await screen.findByRole('button', { name: 'Show rewritten query' }));
+
+    expect(
+      screen.getByText('Searched for: Second rewritten query?'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Searched for: First rewritten query?'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('ignores a Conversation creation that finishes after New', async () => {
+    const created = deferred<Response>();
+    const stream = sseResponse();
+    let creates = 0;
+    const fetchMock = stubApiFetch((url, init) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url !== '/api/conversations' || init?.method !== 'POST') return undefined;
+      creates += 1;
+      if (creates === 1) return created.promise;
+      return Promise.resolve(
+        jsonResponse(
+          {
+            success: true,
+            data: { id: 'conversation-2', created_at: '2026-01-01T00:00:00Z' },
+          },
+          201,
+        ),
+      );
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'Slow question?');
+    await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
+    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+
+    await act(async () => {
+      created.resolve(
+        jsonResponse(
+          {
+            success: true,
+            data: { id: 'conversation-1', created_at: '2026-01-01T00:00:00Z' },
+          },
+          201,
+        ),
+      );
+    });
+
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+    expect(
+      screen.queryByRole('heading', { name: 'Slow question?' }),
+    ).not.toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
+
+    await ask(user, 'Fresh question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    const [, init] = answerCalls(fetchMock)[0] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      conversation_id: 'conversation-2',
+    });
+    expect(conversationPosts(fetchMock)).toHaveLength(2);
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('ignores a Conversation creation that finishes after a reopen', async () => {
+    seedStoredConversation('conversation-b', 'Earlier question?');
+    const created = deferred<Response>();
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/conversations') return created.promise;
+      if (url === '/api/conversations/conversation-b') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-b',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'Earlier question?',
+                  answer: 'Earlier answer.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'Slow question?');
+    await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
+
+    const entry = await screen.findByRole('button', { name: 'Earlier question?' });
+    await user.click(entry);
+    expect(await screen.findByText('Earlier answer.')).toBeInTheDocument();
+
+    await act(async () => {
+      created.resolve(
+        jsonResponse(
+          {
+            success: true,
+            data: { id: 'conversation-1', created_at: '2026-01-01T00:00:00Z' },
+          },
+          201,
+        ),
+      );
+    });
+
+    expect(entry).toHaveAttribute('data-active', 'true');
+    expect(screen.getByText('Earlier answer.')).toBeInTheDocument();
+    expect(storedConversationList()).toEqual([
+      expect.objectContaining({ id: 'conversation-b' }),
+    ]);
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('keeps the last picked Conversation when reopen reads resolve out of order', async () => {
+    seedStoredConversations([
+      { id: 'conversation-a', title: 'A question?' },
+      { id: 'conversation-b', title: 'B question?' },
+    ]);
+    const aRead = deferred<Response>();
+    stubApiFetch((url) => {
+      if (url === '/api/conversations/conversation-a') return aRead.promise;
+      if (url === '/api/conversations/conversation-b') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-b',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'B question?',
+                  answer: 'B answer.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'A question?' }));
+    await user.click(await screen.findByRole('button', { name: 'B question?' }));
+    expect(await screen.findByText('B answer.')).toBeInTheDocument();
+    const bEntry = screen.getByRole('button', { name: 'B question?' });
+    expect(bEntry).toHaveAttribute('data-active', 'true');
+
+    await act(async () => {
+      aRead.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-a',
+            created_at: '2026-01-01T00:00:00Z',
+            turns: [
+              {
+                seq: 1,
+                question: 'A question?',
+                answer: 'A answer.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      );
+    });
+
+    expect(screen.getByText('B answer.')).toBeInTheDocument();
+    expect(screen.queryByText('A answer.')).not.toBeInTheDocument();
+    expect(bEntry).toHaveAttribute('data-active', 'true');
+  });
+
+  it('ignores a reopen that finishes after New', async () => {
+    seedStoredConversation('conversation-a', 'A question?');
+    const aRead = deferred<Response>();
+    stubApiFetch((url) =>
+      url === '/api/conversations/conversation-a' ? aRead.promise : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    const entry = await screen.findByRole('button', { name: 'A question?' });
+    await user.click(entry);
+    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+
+    await act(async () => {
+      aRead.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-a',
+            created_at: '2026-01-01T00:00:00Z',
+            turns: [
+              {
+                seq: 1,
+                question: 'A question?',
+                answer: 'A answer.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      );
+    });
+
+    expect(
+      screen.queryByRole('heading', { name: 'A question?' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Ask a question about the Documents you can read.'),
+    ).toBeInTheDocument();
+    expect(entry).not.toHaveAttribute('data-active', 'true');
+    expect(storedConversationList()).toEqual([
+      expect.objectContaining({ id: 'conversation-a' }),
+    ]);
+  });
+
+  it('does not replace a newer answer when a reopen read finishes later', async () => {
+    seedStoredConversation('conversation-a', 'A question?');
+    const aRead = deferred<Response>();
+    const stream = sseResponse();
+    stubApiFetch((url) => {
+      if (url === '/api/conversations/conversation-a') return aRead.promise;
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'A question?' }));
+    await ask(user, 'Fresh question?');
+    expect(await screen.findByRole('button', { name: 'Stop' })).toBeInTheDocument();
+
+    await act(async () => {
+      aRead.resolve(
+        jsonResponse({
+          success: true,
+          data: {
+            id: 'conversation-a',
+            created_at: '2026-01-01T00:00:00Z',
+            turns: [
+              {
+                seq: 1,
+                question: 'A question?',
+                answer: 'A answer.',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        }),
+      );
+    });
+
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    expect(screen.queryByText('A answer.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'A question?' }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      stream.send(
+        sseFrame('done', { answer: 'Fresh answer.', finish_reason: 'stop' }, 2),
+      );
+    });
+    expect(await screen.findByText('Fresh answer.')).toBeInTheDocument();
+  });
+
+  it('ignores a failed Conversation creation that arrives after New', async () => {
+    const created = deferred<Response>();
+    const fetchMock = stubApiFetch((url, init) => {
+      if (url !== '/api/conversations' || init?.method !== 'POST') return undefined;
+      return created.promise;
+    });
+    const onUnauthorized = vi.fn();
+    const user = userEvent.setup();
+    renderAsk({ onUnauthorized });
+
+    await ask(user, 'Slow question?');
+    await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
+    await user.click(screen.getAllByRole('button', { name: 'New conversation' })[0]);
+
+    await act(async () => {
+      created.resolve(jsonResponse({ error: 'invalid API key' }, 401));
+    });
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+    expect(
+      screen.queryByRole('heading', { name: 'Slow question?' }),
+    ).not.toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
+  });
+
+  it('ignores a failed reopen that arrives after a newer question', async () => {
+    seedStoredConversation('conversation-a', 'A question?');
+    const aRead = deferred<Response>();
+    const stream = sseResponse();
+    stubApiFetch((url) => {
+      if (url === '/api/conversations/conversation-a') return aRead.promise;
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(await screen.findByRole('button', { name: 'A question?' }));
+    await ask(user, 'Fresh question?');
+    expect(await screen.findByRole('button', { name: 'Stop' })).toBeInTheDocument();
+
+    await act(async () => {
+      aRead.resolve(
+        jsonResponse(
+          {
+            success: false,
+            error: { code: 1006, message: 'The store is down.' },
+          },
+          500,
+        ),
+      );
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+
+    await act(async () => {
+      stream.send(
+        sseFrame('done', { answer: 'Fresh answer.', finish_reason: 'stop' }, 2),
+      );
+    });
+    expect(await screen.findByText('Fresh answer.')).toBeInTheDocument();
+  });
+
+  it('drops the open Conversation when its answer answers 404', async () => {
+    const stream = sseResponse();
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      answers += 1;
+      if (answers === 1) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: false,
+              error: { code: 1004, message: 'conversation not found' },
+            },
+            404,
+          ),
+        );
+      }
+      return Promise.resolve(stream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What is the rate?');
+
+    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'What is the rate?' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Ask a question about the Documents you can read.'),
+    ).toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
+
+    await ask(user, 'A fresh question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    expect(conversationPosts(fetchMock)).toHaveLength(2);
+    const [, init] = answerCalls(fetchMock)[1] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      conversation_id: 'conversation-2',
+    });
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
+  it('drops the open Conversation when the post-done read answers 404', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/conversations/conversation-1') {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              success: false,
+              error: { code: 1004, message: 'conversation not found' },
+            },
+            404,
+          ),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(
+        sseFrame('done', { answer: 'Ten percent.', finish_reason: 'stop' }, 2),
+      );
+    });
+
+    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(screen.queryByText('Ten percent.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'What is the rate?' }),
+    ).not.toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
+  });
+
+  it('drops the turns when reopening the open Conversation answers 404', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    let reads = 0;
+    stubApiFetch((url) => {
+      if (url !== '/api/conversations/conversation-1') return undefined;
+      reads += 1;
+      if (reads === 1) {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-1',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'What is the rate?',
+                  answer: 'Ten percent.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse(
+          {
+            success: false,
+            error: { code: 1004, message: 'conversation not found' },
+          },
+          404,
+        ),
+      );
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    const entry = await screen.findByRole('button', { name: 'What is the rate?' });
+    await user.click(entry);
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+
+    await user.click(entry);
+
+    expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: 'What is the rate?' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText('Ask a question about the Documents you can read.'),
+    ).toBeInTheDocument();
+    expect(storedConversationList()).toEqual([]);
   });
 });
