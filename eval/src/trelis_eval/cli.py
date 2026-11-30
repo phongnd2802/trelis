@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -466,6 +467,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("eval/reports"),
         help="directory for ablation-matrix.md and ablation-matrix.html",
+    )
+    report_command.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a report in --out-dir that was built from another Golden Set",
     )
     report_command.set_defaults(handler=_run_report)
 
@@ -1027,6 +1033,28 @@ def _judge_settings(
     return base_url, model, api_key
 
 
+_REPORT_GOLDEN_SHA256 = re.compile(r"^- Golden Set sha256: `([0-9a-f]{64})`$", re.MULTILINE)
+
+
+def _refuse_replacing_another_golden_set(markdown_path: Path, sha256: str) -> None:
+    """Stop a report from overwriting one built from another Golden Set.
+
+    The default --out-dir is the committed eval/reports, so a report of a
+    subdirectory such as eval/baselines/agent-strat100 would otherwise replace
+    the committed Ablation Matrix without a word.
+    """
+    if not markdown_path.is_file():
+        return
+    found = _REPORT_GOLDEN_SHA256.search(markdown_path.read_text(encoding="utf-8"))
+    if found is None or found.group(1) == sha256:
+        return
+    raise CliError(
+        f"{markdown_path} is a report of another Golden Set (sha256 {found.group(1)[:12]}…, "
+        f"these results use {sha256[:12]}…); pass --out-dir for a separate report, "
+        "or --force to replace it"
+    )
+
+
 def _run_report(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
     """Build the Ablation Matrix report from results files alone."""
     del transport
@@ -1038,9 +1066,11 @@ def _run_report(args: argparse.Namespace, transport: httpx.BaseTransport | None)
         prices=_prices(args.prices),
         labels=[load_label_file(path) for path in args.labels],
     )
-    args.out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path = args.out_dir / "ablation-matrix.md"
     html_path = args.out_dir / "ablation-matrix.html"
+    if not args.force:
+        _refuse_replacing_another_golden_set(markdown_path, matrix.golden_set.sha256)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path.write_text(render_markdown(matrix), encoding="utf-8", newline="\n")
     html_path.write_text(render_html(matrix), encoding="utf-8", newline="\n")
     print(markdown_path)

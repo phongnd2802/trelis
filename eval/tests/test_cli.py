@@ -1883,6 +1883,68 @@ def test_report_exits_one_on_results_from_different_golden_sets(tmp_path, monkey
     assert not (tmp_path / "report").exists()
 
 
+def _results_on_another_golden_set(tmp_path, results):
+    """A copy of results whose header names a different Golden Set."""
+    lines = results.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    header["golden_set"]["sha256"] = "1" * 64
+    other = tmp_path / "other-golden" / "dense.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text("\n".join([json.dumps(header), *lines[1:]]) + "\n", encoding="utf-8")
+    return other
+
+
+def test_report_refuses_to_replace_a_report_of_another_golden_set(tmp_path, monkeypatch, capsys):
+    results = write_varied_results_file(tmp_path, monkeypatch)
+    out_dir = tmp_path / "report"
+    assert main(["report", str(results), "--resamples", "50", "--out-dir", str(out_dir)]) == 0
+    kept = {
+        name: (out_dir / name).read_bytes()
+        for name in ("ablation-matrix.md", "ablation-matrix.html")
+    }
+    capsys.readouterr()
+
+    other = _results_on_another_golden_set(tmp_path, results)
+    code = main(["report", str(other), "--resamples", "50", "--out-dir", str(out_dir)])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "another Golden Set" in error
+    assert "--out-dir" in error
+    assert "--force" in error
+    for name, content in kept.items():
+        assert (out_dir / name).read_bytes() == content
+
+
+def test_report_force_replaces_a_report_of_another_golden_set(tmp_path, monkeypatch):
+    results = write_varied_results_file(tmp_path, monkeypatch)
+    out_dir = tmp_path / "report"
+    assert main(["report", str(results), "--resamples", "50", "--out-dir", str(out_dir)]) == 0
+
+    other = _results_on_another_golden_set(tmp_path, results)
+    code = main(["report", str(other), "--resamples", "50", "--out-dir", str(out_dir), "--force"])
+
+    assert code == 0
+    assert "1" * 64 in (out_dir / "ablation-matrix.md").read_text(encoding="utf-8")
+
+
+def test_report_replaces_a_report_of_the_same_golden_set(tmp_path, monkeypatch):
+    results = write_varied_results_file(tmp_path, monkeypatch)
+    out_dir = tmp_path / "report"
+    assert (
+        main(
+            ["report", str(results), "--seed", "1", "--resamples", "50", "--out-dir", str(out_dir)]
+        )
+        == 0
+    )
+
+    code = main(
+        ["report", str(results), "--seed", "2", "--resamples", "50", "--out-dir", str(out_dir)]
+    )
+
+    assert code == 0
+
+
 def test_the_default_price_table_is_the_committed_template():
     assert DEFAULT_PRICES == Path(__file__).resolve().parent.parent / "prices.toml"
     assert DEFAULT_PRICES.is_file()

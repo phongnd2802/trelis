@@ -9,6 +9,7 @@ Every read of a Document, or of anything derived from one (Chunks, Figures, Extr
 - A Principal who cannot read a Document gets the same answer as for one that does not exist: the same status and body. Counts, totals, error messages and citations reveal nothing about Documents the caller cannot read.
 - Derived data follows ADR-0004 exactly: a graph result needs at least one readable Mention or evidence Chunk; a Wiki Page needs every source Document readable.
 - A new read path comes with a test where a second Principal, not on the Access List, gets nothing (as in `internal/router/documents_test.go`).
+- A check that guards access or Leakage **fails closed**: when its dependency is not wired, a row it looks up is missing, or the lookup errors, it blocks rather than allows (as the Restricted Document check in `internal/agent/engine.go` does). A doc comment saying "nil never blocks" is the finding.
 
 ## Layers
 
@@ -57,3 +58,4 @@ ADR-0005: background work runs as workflows that pass IDs and do their I/O in ac
 - A test of a file another component reads (an env file, a manifest, a results file) reads it the way that component does: through the real reader, or whole lines and parsed fields, never a substring of the text.
 - A test that checks logging asserts on fields through `zaptest/observer`, and asserts that no content (prompts, inputs, Document text) appears.
 - A regression test is shown **red**: without the fix it fails on its own assertion, not on a build error, an SQL error or a skip. `scripts/red-check.sh <package> <test-regexp> <fix files>...` puts the fix files back as they are on `main`, runs the test and restores them; `--each` does the same for several Go tests and `--py <node-id>,...` for pytest tests in `eval/`, passing only when every test is red. The PR quotes the failing line. A control inside the test (a copy of the old query, a forced plan) asserts that its setup still reproduces the bug, so the test cannot pass by accident.
+- Code added only to handle an edge case (a cleanup, a fallback, a retry, a guard) is shown **red** the same way: its test fails with that code removed. A test that stays green without it means the code is dead or the test misses the case; remove the code or sharpen the test.
