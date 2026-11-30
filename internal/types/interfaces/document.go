@@ -55,6 +55,11 @@ type DocumentService interface {
 	// read, with the same not-found error as GetDocumentByID. The caller
 	// closes the reader.
 	GetDocumentFile(ctx context.Context, id uuid.UUID) (*types.Document, io.ReadCloser, error)
+	// GetDocumentMarkdown opens the parsed Markdown of a Document the caller
+	// can read, with the same not-found error as GetDocumentByID. A Document
+	// with no stored Markdown answers NewMarkdownNotStoredError's not-found
+	// error. The caller closes the reader.
+	GetDocumentMarkdown(ctx context.Context, id uuid.UUID) (io.ReadCloser, error)
 	// GetFigure opens one Figure of a Document the caller can read. Every
 	// miss answers one not-found error: a Document they cannot read, a Figure
 	// of another Document or of a superseded upload, an unknown Figure ID,

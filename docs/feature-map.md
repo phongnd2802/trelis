@@ -5,7 +5,7 @@ What Trelis can do today, where each piece lives, and what is planned, split int
 Status: **done** (built, tested, reachable), **partial** (code exists but nothing in the running service calls it yet), **planned** (only an issue).
 
 - [System at a glance](features/system.md): the one Go process, the stores, the layers and a request's path through the middleware.
-- [Documents and access](features/documents-and-access.md): Principals, Groups, API keys, authentication, upload, Access Lists (including everyone), re-upload, delete, Chunks, Figures, Source Files, Leakage.
+- [Documents and access](features/documents-and-access.md): Principals, Groups, API keys, authentication, upload, Access Lists (including everyone), re-upload, delete, Chunks, Figures, Source Files, parsed Markdown, Leakage.
 - [Retrieval](features/retrieval.md): the Retrieval Techniques (dense, BM25, hybrid RRF, rerank, parent-child, query rewrite, query decomposition, HyDE) and `POST /retrieve`.
 - [Answering](features/answering.md): Pipeline Answers, streamed answers, Agent Answers and their tools, External Tools over MCP, Tool Approval, Conversations.
 - [Ingest](features/ingest.md): parsing, supported file types, the chunker, the Temporal ingest workflow, embeddings, ingest progress, OCR.
