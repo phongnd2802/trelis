@@ -51,6 +51,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/models/rerank"
 	"github.com/phongnd2802/trelis/internal/parser"
 	"github.com/phongnd2802/trelis/internal/router"
+	"github.com/phongnd2802/trelis/internal/secrets"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
@@ -355,9 +356,21 @@ func run(configPath string, args []string) (err error) {
 	// The MCP manager owns every server's session, YAML and stored, so a saved
 	// change applies to the next answer without a restart (ADR-0012).
 	mcpServerRepo := repository.NewMCPServerRepository(dbStore)
+	// Without a key, secret storage is unconfigured: a header or oauth server
+	// is refused at save and a stored one is not dialled (ADR-0013).
+	secretBox, err := secrets.New(cfg.SecretKey)
+	if err != nil {
+		return fmt.Errorf("secret key: %w", err)
+	}
+	if secretBox == nil {
+		logger.Ctx(ctx).Warn("no secret key configured; MCP servers that need a secret cannot be saved or used")
+	}
 	mcpManager := mcpclient.NewManager()
 	defer mcpManager.Close()
-	mcpServerService := service.NewMCPServerService(mcpServerRepo, mcpManager, cfg.MCP.Servers)
+	mcpServerService := service.NewMCPServerService(mcpServerRepo, mcpManager, cfg.MCP.Servers,
+		service.WithMCPServerSecrets(secretBox),
+		service.WithMCPServerPublicURL(cfg.Server.PublicURL),
+		service.WithMCPServerTransactions(dbStore))
 	for _, server := range cfg.MCP.Servers {
 		mcpManager.Apply(ctx, server)
 	}

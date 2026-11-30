@@ -20,13 +20,34 @@ const (
 	CauseServerError = types.MCPFailureServerError
 	// CauseTransport is any other transport or protocol failure.
 	CauseTransport = types.MCPFailureTransport
+	// CauseUnauthorized is a 401 or 403 from the server, without OAuth.
+	CauseUnauthorized = types.MCPFailureUnauthorized
+	// CauseNotConnected is an OAuth server with no token yet, which needs the
+	// Connect action's browser consent.
+	CauseNotConnected = types.MCPFailureNotConnected
+	// CauseNeedsReconnect is an OAuth token the server refused or could not
+	// refresh.
+	CauseNeedsReconnect = types.MCPFailureNeedsReconnect
 )
+
+// ErrUnauthorized marks a 401 or 403 response from an MCP server that is not
+// using OAuth.
+var ErrUnauthorized = errors.New("the MCP server rejected the request")
+
+// ErrNotConnected marks an OAuth server whose request needs consent the
+// browser has not given yet.
+var ErrNotConnected = errors.New("the MCP server has not been connected yet")
+
+// ErrNeedsReconnect marks an OAuth server whose stored token was refused or
+// whose refresh failed.
+var ErrNeedsReconnect = errors.New("the MCP server needs to be connected again")
 
 // Failure is the log-safe classification of an MCP connect, call or close
 // error.
 type Failure struct {
-	// Cause is one of CauseTimeout, CauseCanceled, CauseServerError or
-	// CauseTransport.
+	// Cause is one of CauseTimeout, CauseCanceled, CauseServerError,
+	// CauseTransport, CauseUnauthorized, CauseNotConnected or
+	// CauseNeedsReconnect.
 	Cause string
 	// Code is the server's numeric JSON-RPC error code when Cause is
 	// CauseServerError, and 0 otherwise.
@@ -41,6 +62,14 @@ func Classify(err error) Failure {
 	}
 	if errors.Is(err, context.Canceled) {
 		return Failure{Cause: CauseCanceled}
+	}
+	switch {
+	case errors.Is(err, ErrNotConnected):
+		return Failure{Cause: CauseNotConnected}
+	case errors.Is(err, ErrNeedsReconnect):
+		return Failure{Cause: CauseNeedsReconnect}
+	case errors.Is(err, ErrUnauthorized):
+		return Failure{Cause: CauseUnauthorized}
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) {

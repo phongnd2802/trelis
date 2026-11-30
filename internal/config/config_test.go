@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,10 +12,14 @@ import (
 
 	"github.com/phongnd2802/trelis/internal/chunker"
 	"github.com/phongnd2802/trelis/internal/models/api"
+	"github.com/phongnd2802/trelis/internal/secrets"
 )
 
 func writeConfig(t *testing.T, body string) string {
 	t.Helper()
+	// A key in the developer's shell must not reach a test that did not set
+	// one; a test that needs a key sets it after this call.
+	t.Setenv(secretKeyEnv, "")
 	path := filepath.Join(t.TempDir(), "trelis.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -1307,6 +1314,91 @@ func TestValidateMCPHTTPConnectChecksOnlyTheEndpoint(t *testing.T) {
 			}
 			if !strings.Contains(errs[0].Error(), tc.want) {
 				t.Errorf("error %q does not mention %q", errs[0], tc.want)
+			}
+		})
+	}
+}
+
+func TestSecretKeyIsReadFromTheEnvironmentOnly(t *testing.T) {
+	key := make([]byte, secrets.KeySize)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	path := writeConfig(t, validYAML)
+	t.Setenv(secretKeyEnv, base64.StdEncoding.EncodeToString(key))
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !bytes.Equal(cfg.SecretKey, key) {
+		t.Errorf("SecretKey = %v, want the decoded key", cfg.SecretKey)
+	}
+
+	// The YAML file must not be able to carry the key at all.
+	if _, err := Load(writeConfig(t, validYAML+"secret_key: c2VjcmV0\n")); err == nil ||
+		!strings.Contains(err.Error(), "secret_key") {
+		t.Errorf("Load with secret_key in YAML = %v, want an unknown-key error naming it", err)
+	}
+}
+
+func TestAMalformedSecretKeyFailsStartupWithoutEchoingIt(t *testing.T) {
+	const marker = "not-a-real-key-5c1e"
+	cases := map[string]string{
+		"not base64":   marker + "!!",
+		"wrong length": base64.StdEncoding.EncodeToString([]byte("too short")),
+	}
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, validYAML)
+			t.Setenv(secretKeyEnv, value)
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("Load = nil error, want the key rejected")
+			}
+			if !strings.Contains(err.Error(), secretKeyEnv) {
+				t.Errorf("error %q does not name %s", err, secretKeyEnv)
+			}
+			if strings.Contains(err.Error(), value) || strings.Contains(err.Error(), marker) {
+				t.Errorf("error %q echoes the key", err)
+			}
+		})
+	}
+}
+
+func TestServerPublicURL(t *testing.T) {
+	valid := []string{
+		"https://trelis.example.com",
+		"http://localhost:8080",
+		"https://example.com/trelis",
+	}
+	for _, value := range valid {
+		t.Run("valid "+value, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, validYAML+fmt.Sprintf("  public_url: %q\n", value)))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Server.PublicURL != value {
+				t.Errorf("PublicURL = %q, want %q", cfg.Server.PublicURL, value)
+			}
+		})
+	}
+	invalid := map[string]string{
+		"relative":     "/trelis",
+		"no scheme":    "trelis.example.com",
+		"other scheme": "ftp://trelis.example.com",
+		"query":        "https://trelis.example.com/?a=1",
+		"fragment":     "https://trelis.example.com/#x",
+		"user info":    "https://user:pass@trelis.example.com",
+	}
+	for name, value := range invalid {
+		t.Run("invalid "+name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, validYAML+fmt.Sprintf("  public_url: %q\n", value)))
+			if err == nil || !strings.Contains(err.Error(), "server.public_url") {
+				t.Errorf("Load = %v, want a server.public_url error", err)
+			}
+			if name == "user info" && strings.Contains(err.Error(), "user:pass") {
+				t.Errorf("error %q echoes the credentials in the rejected URL", err)
 			}
 		})
 	}

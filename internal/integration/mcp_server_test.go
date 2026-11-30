@@ -29,6 +29,14 @@ type mcpServerView struct {
 		Cause string `json:"cause"`
 		Code  int64  `json:"code"`
 	} `json:"last_error"`
+	Auth struct {
+		Kind            string `json:"kind"`
+		HeaderName      string `json:"header_name"`
+		HeaderValueSet  bool   `json:"header_value_set"`
+		ClientID        string `json:"client_id"`
+		ClientSecretSet bool   `json:"client_secret_set"`
+		OAuthConnected  bool   `json:"oauth_connected"`
+	} `json:"auth"`
 }
 
 // mcpServerEnvelope is the response of one MCP server request.

@@ -19,10 +19,12 @@ import (
 // New returns the service's routes. GET /healthz is liveness and ignores
 // dependencies; GET /readyz probes every dependency in ready. Both are open
 // so orchestrators can probe them, as are /swagger/* (the UI and its spec)
-// when swagger is true. Everything else, unknown paths and methods included,
-// needs an API key that authn accepts, so a caller without one cannot map
-// the routes. principals serves /me and Group membership, docs /documents,
-// retrieval /retrieve, answers /answer and /answers, conversations
+// when swagger is true, and GET /oauth/mcp/callback, which the browser reaches
+// from an MCP authorization server without an API key: its single-use state is
+// the capability (ADR-0013). Everything else, unknown paths and methods
+// included, needs an API key that authn accepts, so a caller without one
+// cannot map the routes. principals serves /me and Group membership, docs
+// /documents, retrieval /retrieve, answers /answer and /answers, conversations
 // /conversations, chunks /chunks, toolApprovals /tool-approvals and mcpServers
 // /mcp-servers; any may be nil only where its routes are never called.
 //
@@ -53,6 +55,10 @@ func New(ready Readiness, authn interfaces.AuthService,
 	}
 	r.Get("/healthz", healthz)
 	r.Get("/readyz", ready.handler)
+	// The authorization server redirects the operator's browser here, which
+	// carries no API key; the state the SDK generated is the capability and is
+	// checked by the service, one use and ten minutes.
+	r.Get("/oauth/mcp/callback", mcpServers.OAuthCallback)
 
 	authed := authenticate(authn)
 	r.NotFound(authed(http.NotFoundHandler()).ServeHTTP)
@@ -90,6 +96,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Get("/mcp-servers", mcpServers.List)
 		r.Post("/mcp-servers", mcpServers.Create)
 		r.Post("/mcp-servers/test", mcpServers.Test)
+		r.Post("/mcp-servers/{name}/oauth/connect", mcpServers.Connect)
 		r.Put("/mcp-servers/{name}", mcpServers.Update)
 		r.Delete("/mcp-servers/{name}", mcpServers.Delete)
 	})

@@ -32,6 +32,12 @@ server:
   # Serve the open Swagger UI at /swagger/index.html for manual API testing.
   # Production should set TRELIS_SERVER_SWAGGER=false.
   swagger: true
+  # How a browser reaches Trelis, used as the base of the MCP OAuth callback
+  # (<public_url>/oauth/mcp/callback). Empty means the OAuth Connect action is
+  # refused, because the authorization server would have nowhere to redirect.
+  # Set it to the deployed origin, e.g. https://trelis.example.com. The MCP
+  # server secrets key is TRELIS_SECRET_KEY in the environment, never here.
+  public_url: ""
 
 postgres:
   host: localhost

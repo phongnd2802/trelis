@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/config"
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/handler"
+	"github.com/phongnd2802/trelis/internal/secrets"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -31,14 +33,29 @@ var mcpRoot = types.Principal{
 // stubMCPServers is an in-memory MCPServerRepository.
 type stubMCPServers struct {
 	servers map[string]types.MCPServerRecord
+	tokens  map[uuid.UUID]types.MCPServerOAuthTokenRecord
 }
 
 func newStubMCPServers() *stubMCPServers {
-	return &stubMCPServers{servers: make(map[string]types.MCPServerRecord)}
+	return &stubMCPServers{
+		servers: make(map[string]types.MCPServerRecord),
+		tokens:  make(map[uuid.UUID]types.MCPServerOAuthTokenRecord),
+	}
 }
 
 func cloneMCPServerRecord(record types.MCPServerRecord) types.MCPServerRecord {
 	record.Tools = slices.Clone(record.Tools)
+	record.HeaderValueEnc = slices.Clone(record.HeaderValueEnc)
+	record.OAuthClientSecretEnc = slices.Clone(record.OAuthClientSecretEnc)
+	return record
+}
+
+// withTokenState copies the token row's state onto a record, as the SQL join
+// does.
+func (s *stubMCPServers) withTokenState(record types.MCPServerRecord) types.MCPServerRecord {
+	token, ok := s.tokens[record.ID]
+	record.OAuthConnected = ok
+	record.NeedsReconnect = ok && token.NeedsReconnect
 	return record
 }
 
@@ -63,30 +80,98 @@ func (s *stubMCPServers) ListMCPServers(context.Context) ([]types.MCPServerRecor
 	slices.Sort(names)
 	records := make([]types.MCPServerRecord, len(names))
 	for i, name := range names {
-		records[i] = cloneMCPServerRecord(s.servers[name])
+		records[i] = s.withTokenState(cloneMCPServerRecord(s.servers[name]))
 	}
 	return records, nil
 }
 
+func (s *stubMCPServers) GetMCPServer(_ context.Context,
+	name string,
+) (*types.MCPServerRecord, error) {
+	record, exists := s.servers[name]
+	if !exists {
+		return nil, repository.ErrMCPServerNotFound
+	}
+	record = s.withTokenState(cloneMCPServerRecord(record))
+	return &record, nil
+}
+
 func (s *stubMCPServers) UpdateMCPServer(_ context.Context,
-	server *types.MCPServerRecord,
+	server *types.MCPServerRecord, bumpAuthGeneration bool,
 ) (*types.MCPServerRecord, error) {
 	record, exists := s.servers[server.Name]
 	if !exists {
 		return nil, repository.ErrMCPServerNotFound
 	}
+	if bumpAuthGeneration {
+		record.AuthGeneration++
+	}
 	record.URL, record.Timeout = server.URL, server.Timeout
 	record.Tools = slices.Clone(server.Tools)
+	record.AuthKind = server.AuthKind
+	record.HeaderName = server.HeaderName
+	record.HeaderValueEnc = slices.Clone(server.HeaderValueEnc)
+	record.OAuthClientID = server.OAuthClientID
+	record.OAuthClientSecretEnc = slices.Clone(server.OAuthClientSecretEnc)
 	record.UpdatedAt = time.Now()
 	s.servers[server.Name] = record
 	return &record, nil
 }
 
 func (s *stubMCPServers) DeleteMCPServer(_ context.Context, name string) error {
-	if _, exists := s.servers[name]; !exists {
+	record, exists := s.servers[name]
+	if !exists {
 		return repository.ErrMCPServerNotFound
 	}
 	delete(s.servers, name)
+	delete(s.tokens, record.ID)
+	return nil
+}
+
+func (s *stubMCPServers) GetMCPServerOAuthToken(_ context.Context,
+	serverID uuid.UUID,
+) (*types.MCPServerOAuthTokenRecord, error) {
+	token, ok := s.tokens[serverID]
+	if !ok {
+		return nil, nil
+	}
+	return &token, nil
+}
+
+func (s *stubMCPServers) SaveMCPServerOAuthToken(_ context.Context,
+	token *types.MCPServerOAuthTokenRecord,
+) (bool, error) {
+	record, ok := s.serversByID(token.ServerID)
+	if !ok || record.AuthGeneration != token.AuthGeneration {
+		return false, nil
+	}
+	s.tokens[token.ServerID] = *token
+	return true, nil
+}
+
+func (s *stubMCPServers) serversByID(id uuid.UUID) (types.MCPServerRecord, bool) {
+	for _, record := range s.servers {
+		if record.ID == id {
+			return record, true
+		}
+	}
+	return types.MCPServerRecord{}, false
+}
+
+func (s *stubMCPServers) DeleteMCPServerOAuthToken(_ context.Context, serverID uuid.UUID) error {
+	delete(s.tokens, serverID)
+	return nil
+}
+
+func (s *stubMCPServers) MarkMCPServerOAuthTokenNeedsReconnect(_ context.Context,
+	serverID uuid.UUID,
+) error {
+	token, ok := s.tokens[serverID]
+	if !ok {
+		return nil
+	}
+	token.NeedsReconnect = true
+	s.tokens[serverID] = token
 	return nil
 }
 
@@ -113,6 +198,15 @@ func (m *stubMCPManager) Apply(_ context.Context, server config.MCPServer) types
 	status := types.MCPConnectionStatus{Connected: true, MissingTools: []string{}}
 	m.statuses[server.Name] = status
 	return status
+}
+
+func (m *stubMCPManager) Fail(_ context.Context, name, cause string,
+	_ *types.MCPAuthOwner,
+) {
+	m.statuses[name] = types.MCPConnectionStatus{
+		MissingTools: []string{},
+		Failure:      &types.MCPFailure{Cause: cause},
+	}
 }
 
 func (m *stubMCPManager) Remove(_ context.Context, name string) {
@@ -190,6 +284,7 @@ func TestMCPServerRoutesNeedAKey(t *testing.T) {
 		{http.MethodGet, "/mcp-servers", ""},
 		{http.MethodPost, "/mcp-servers", `{}`},
 		{http.MethodPost, "/mcp-servers/test", `{}`},
+		{http.MethodPost, "/mcp-servers/docs/oauth/connect", ``},
 		{http.MethodPut, "/mcp-servers/docs", `{}`},
 		{http.MethodDelete, "/mcp-servers/docs", ""},
 		{http.MethodPatch, "/mcp-servers", `{}`},
@@ -213,6 +308,7 @@ func TestANonOperatorGetsTheUnknownRoute404OnEveryMCPServerRoute(t *testing.T) {
 		{http.MethodGet, "/mcp-servers", ""},
 		{http.MethodPost, "/mcp-servers", `{"name":"docs","url":"http://mcp","tools":["a"]}`},
 		{http.MethodPost, "/mcp-servers/test", `{"url":"http://mcp"}`},
+		{http.MethodPost, "/mcp-servers/docs/oauth/connect", ``},
 		{http.MethodPut, "/mcp-servers/docs", `{"url":"http://mcp","tools":["a"]}`},
 		{http.MethodDelete, "/mcp-servers/docs", ""},
 		{http.MethodGet, "/mcp-servers/docs/extra", ""},
@@ -279,6 +375,14 @@ func (panicMCPServers) TestMCPServer(context.Context, types.MCPServerTestRequest
 
 func (panicMCPServers) LoadStoredMCPServers(context.Context) error {
 	panic("the MCP server startup load was reached")
+}
+
+func (panicMCPServers) ConnectMCPServer(context.Context, string) (*types.MCPServerConnectResult, error) {
+	panic("the MCP OAuth connect route was reached")
+}
+
+func (panicMCPServers) CompleteMCPOAuth(context.Context, types.MCPOAuthCallback) error {
+	panic("the MCP OAuth callback route was reached")
 }
 
 func TestAnOperatorCreatesListsUpdatesAndDeletesAnMCPServer(t *testing.T) {
@@ -657,5 +761,153 @@ func TestMCPTestConnectionAnswersTheOfferedTools(t *testing.T) {
 	}
 	if len(manager.tested) != 0 {
 		t.Errorf("tested = %+v, want no dial for an invalid url", manager.tested)
+	}
+}
+
+// mcpAuthRouter is the MCP routes over the stubs with a secret box and a
+// public URL, so the auth bodies can be exercised end to end.
+func mcpAuthRouter(t *testing.T, repo interfaces.MCPServerRepository,
+	manager interfaces.MCPServerManager, configured ...config.MCPServer,
+) http.Handler {
+	t.Helper()
+	box, err := secrets.New(bytes.Repeat([]byte{7}, secrets.KeySize))
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	return newMCPServerRouter(service.NewMCPServerService(repo, manager, configured,
+		service.WithMCPServerSecrets(box),
+		service.WithMCPServerPublicURL("https://trelis.example.com")))
+}
+
+func TestASecretIsWriteOnlyInEveryMCPServerResponse(t *testing.T) {
+	const (
+		headerSecret = "Bearer header-marker-5e1a"
+		clientSecret = "client-marker-8b3c"
+	)
+	repo := newStubMCPServers()
+	manager := newStubMCPManager()
+	h := mcpAuthRouter(t, repo, manager)
+
+	created := doJSON(t, h, http.MethodPost, "/mcp-servers",
+		`{"name":"docs","url":"http://docs/mcp","tools":["search"],`+
+			`"auth":{"kind":"header","header_name":"Authorization","header_value":"`+headerSecret+`"}}`,
+		"Bearer trelis_root")
+	if created.Code != http.StatusCreated {
+		t.Fatalf("POST with a header = %d %s, want 201", created.Code, created.Body)
+	}
+	if strings.Contains(created.Body.String(), headerSecret) {
+		t.Errorf("create body = %s, want the secret left out", created.Body)
+	}
+	item := mcpServerItem(t, created)
+	if item.Auth.Kind != types.MCPAuthHeader || item.Auth.HeaderName != "Authorization" ||
+		!item.Auth.HeaderValueSet || item.Auth.ClientSecretSet {
+		t.Errorf("auth = %+v, want the header marked set", item.Auth)
+	}
+
+	oauth := doJSON(t, h, http.MethodPost, "/mcp-servers",
+		`{"name":"oauth","url":"http://oauth/mcp","tools":["search"],`+
+			`"auth":{"kind":"oauth","client_id":"client-1","client_secret":"`+clientSecret+`"}}`,
+		"Bearer trelis_root")
+	if oauth.Code != http.StatusCreated {
+		t.Fatalf("POST with oauth = %d %s, want 201", oauth.Code, oauth.Body)
+	}
+	if strings.Contains(oauth.Body.String(), clientSecret) {
+		t.Errorf("create body = %s, want the secret left out", oauth.Body)
+	}
+	item = mcpServerItem(t, oauth)
+	if item.Auth.Kind != types.MCPAuthOAuth || item.Auth.ClientID != "client-1" ||
+		!item.Auth.ClientSecretSet || item.Auth.HeaderValueSet || item.Auth.OAuthConnected {
+		t.Errorf("auth = %+v, want the client marked set and no token", item.Auth)
+	}
+
+	listed := doJSON(t, h, http.MethodGet, "/mcp-servers", "", "Bearer trelis_root")
+	if listed.Code != http.StatusOK {
+		t.Fatalf("GET = %d %s, want 200", listed.Code, listed.Body)
+	}
+	for _, secret := range []string{headerSecret, clientSecret} {
+		if strings.Contains(listed.Body.String(), secret) {
+			t.Errorf("list body = %s, want %q left out", listed.Body, secret)
+		}
+	}
+}
+
+func TestAWrongStaticHeaderIsUnauthorizedInTheTestConnection(t *testing.T) {
+	repo := newStubMCPServers()
+	manager := newStubMCPManager()
+	manager.testFailure = &types.MCPFailure{Cause: types.MCPFailureUnauthorized}
+	h := mcpAuthRouter(t, repo, manager)
+
+	rec := doJSON(t, h, http.MethodPost, "/mcp-servers/test",
+		`{"url":"http://docs/mcp","auth":{"kind":"header","header_name":"X-API-Key","header_value":"wrong"}}`,
+		"Bearer trelis_root")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("POST /mcp-servers/test = %d %s, want 502", rec.Code, rec.Body)
+	}
+	if e := decode(t, rec).Error; e == nil || !strings.Contains(e.Message, "unauthorized") {
+		t.Errorf("error = %+v, want the classified cause", e)
+	}
+	if len(manager.tested) != 1 || manager.tested[0].HeaderName != "X-API-Key" ||
+		manager.tested[0].HeaderValue != "wrong" {
+		t.Errorf("tested = %+v, want the probe to carry the header", manager.tested)
+	}
+}
+
+func TestTheMCPOAuthCallbackIsPublicAndGeneric(t *testing.T) {
+	repo := newStubMCPServers()
+	manager := newStubMCPManager()
+	h := newMCPServerRouter(mcpService(t, repo, manager))
+	const marker = "callback-state-marker-6d2f"
+
+	rec := doJSON(t, h, http.MethodGet, "/oauth/mcp/callback?state="+marker+"&code=x", "", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /oauth/mcp/callback without a key = %d %s, want the generic 400", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Errorf("Content-Type = %q, want text/html", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	if strings.Contains(rec.Body.String(), marker) || strings.Contains(rec.Body.String(), "<details>") {
+		t.Errorf("page = %s, want no state and no detail", rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "The connection could not be completed.") {
+		t.Errorf("page = %s, want the one generic failure text", rec.Body)
+	}
+}
+
+func TestConnectAnswersTheFailureStates(t *testing.T) {
+	repo := newStubMCPServers()
+	manager := newStubMCPManager()
+	repo.servers["header"] = types.MCPServerRecord{
+		ID: uuid.New(), Name: "header", URL: "http://header/mcp", Tools: []string{"a"},
+		AuthKind: types.MCPAuthHeader, HeaderName: "Authorization",
+	}
+	repo.servers["oauth"] = types.MCPServerRecord{
+		ID: uuid.New(), Name: "oauth", URL: "http://oauth/mcp", Tools: []string{"a"},
+		AuthKind: types.MCPAuthOAuth,
+	}
+	yaml := config.MCPServer{Name: "yaml", Transport: config.MCPTransportHTTP,
+		URL: "http://yaml/mcp", Tools: []string{"a"}}
+	h := mcpAuthRouter(t, repo, manager, yaml)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want int
+	}{
+		{"unknown", "/mcp-servers/missing/oauth/connect", http.StatusNotFound},
+		{"config name", "/mcp-servers/yaml/oauth/connect", http.StatusConflict},
+		{"not oauth", "/mcp-servers/header/oauth/connect", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSON(t, h, http.MethodPost, tc.path, "", "Bearer trelis_root")
+			if rec.Code != tc.want {
+				t.Errorf("POST %s = %d %s, want %d", tc.path, rec.Code, rec.Body, tc.want)
+			}
+		})
 	}
 }

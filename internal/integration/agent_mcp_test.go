@@ -134,10 +134,10 @@ func (r *mcpCallRecorder) recorded() []mcpCall {
 	return slices.Clone(r.calls)
 }
 
-// startMCPTestServer starts an in-process MCP server over streamable HTTP. It
+// mcpTestHandler builds the in-process MCP server the MCP tests call. It
 // offers two tools: lookup, which the test config allow-lists, and unlisted,
 // which it does not.
-func startMCPTestServer(t *testing.T, recorder *mcpCallRecorder) *httptest.Server {
+func mcpTestHandler(t *testing.T, recorder *mcpCallRecorder) http.Handler {
 	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1"}, nil)
 	server.AddTool(&mcp.Tool{
@@ -168,8 +168,13 @@ func startMCPTestServer(t *testing.T, recorder *mcpCallRecorder) *httptest.Serve
 		return nil, fmt.Errorf("the unlisted tool must never be called")
 	})
 
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	httpServer := httptest.NewServer(handler)
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+}
+
+// startMCPTestServer starts the in-process MCP server over streamable HTTP.
+func startMCPTestServer(t *testing.T, recorder *mcpCallRecorder) *httptest.Server {
+	t.Helper()
+	httpServer := httptest.NewServer(mcpTestHandler(t, recorder))
 	t.Cleanup(httpServer.Close)
 	return httpServer
 }

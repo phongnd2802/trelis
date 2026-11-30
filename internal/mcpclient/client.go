@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os/exec"
 	"slices"
 	"strings"
@@ -66,10 +67,75 @@ func transport(ctx context.Context, server config.MCPServer) (mcp.Transport, err
 	case config.MCPTransportStdio:
 		return &mcp.CommandTransport{Command: exec.CommandContext(ctx, server.Command, server.Args...)}, nil
 	case config.MCPTransportHTTP:
-		return &mcp.StreamableClientTransport{Endpoint: server.URL}, nil
+		return httpTransport(server)
 	default:
 		return nil, fmt.Errorf("mcp client: server %q: unsupported transport %q", server.Name, server.Transport)
 	}
+}
+
+// httpTransport builds the streamable HTTP transport for server's auth kind.
+// A header server sets its header on every request; an OAuth server hands the
+// SDK the handler the service built, so the SDK can ask for consent and send
+// the bearer token. Without OAuth, a 401 or 403 becomes ErrUnauthorized so a
+// test connection or a save can report the classified cause.
+func httpTransport(server config.MCPServer) (mcp.Transport, error) {
+	client := &http.Client{Timeout: server.TimeoutOrDefault()}
+	switch server.Auth {
+	case "", types.MCPAuthNone:
+		client.Transport = unauthorizedTransport{next: http.DefaultTransport}
+		return &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: client}, nil
+	case types.MCPAuthHeader:
+		client.Transport = unauthorizedTransport{next: headerTransport{
+			name: server.HeaderName, value: server.HeaderValue, next: http.DefaultTransport,
+		}}
+		return &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: client}, nil
+	case types.MCPAuthOAuth:
+		if server.OAuth == nil {
+			return nil, fmt.Errorf("mcp client: server %q: oauth is selected but no handler is configured", server.Name)
+		}
+		return &mcp.StreamableClientTransport{
+			Endpoint: server.URL, HTTPClient: client, OAuthHandler: server.OAuth,
+		}, nil
+	default:
+		return nil, fmt.Errorf("mcp client: server %q: unsupported auth kind %q", server.Name, server.Auth)
+	}
+}
+
+// headerTransport sets one static header on every request to an MCP server. It
+// clones the request, so the caller's request is left as it was.
+type headerTransport struct {
+	name  string
+	value string
+	next  http.RoundTripper
+}
+
+// RoundTrip adds the header to a clone of req.
+func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set(t.name, t.value)
+	return t.next.RoundTrip(clone)
+}
+
+// unauthorizedTransport turns a 401 or 403 response into ErrUnauthorized. The
+// SDK would otherwise report only the status text, which Classify cannot tell
+// from any other transport failure. It is not used for an OAuth server: there
+// the SDK needs the response to start the authorization flow.
+type unauthorizedTransport struct {
+	next http.RoundTripper
+}
+
+// RoundTrip fails on a 401 or 403 and closes the response, so nothing reads a
+// rejected body.
+func (t unauthorizedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
+	}
+	return resp, nil
 }
 
 // connect connects over transport, lists the server's tools, and keeps only

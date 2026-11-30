@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
+
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -70,6 +72,25 @@ type MCPServer struct {
 	// Timeout bounds connecting to the server and each External Tool call.
 	// Nil means DefaultMCPTimeout; a set value must be greater than zero.
 	Timeout *time.Duration `mapstructure:"timeout"`
+	// Auth is how a stored server authenticates: types.MCPAuthNone,
+	// types.MCPAuthHeader or types.MCPAuthOAuth. A YAML entry is always none;
+	// none of the auth fields is decoded from the YAML file (ADR-0013).
+	Auth string `mapstructure:"-"`
+	// HeaderName and HeaderValue are the static header a header server sends
+	// on every request. HeaderValue is plaintext only until it is sealed; it
+	// never reaches a log or a response.
+	HeaderName  string `mapstructure:"-"`
+	HeaderValue string `mapstructure:"-"`
+	// OAuth is the authorization handler an oauth server dials with, built by
+	// the service from the stored client and token.
+	OAuth auth.OAuthHandler `mapstructure:"-"`
+}
+
+// String renders the server without the header value or the OAuth handler, so
+// a stray %v or a structured log cannot print a secret.
+func (s MCPServer) String() string {
+	return fmt.Sprintf("MCPServer{Name: %q, Transport: %q, URL: %q, Auth: %q, HeaderName: %q, OAuth: %t}",
+		s.Name, s.Transport, s.URL, s.Auth, s.HeaderName, s.OAuth != nil)
 }
 
 // TimeoutOrDefault is how long connecting to the server and each External
@@ -178,11 +199,11 @@ func ValidateMCPServer(server MCPServer, key string) []error {
 }
 
 // ValidateMCPHTTPConnect reports why a test-connection request cannot dial:
-// url must be an absolute http(s) URL and timeout, when set, greater than
+// endpoint must be an absolute http(s) URL and timeout, when set, greater than
 // zero. It checks only what a test connection sends, because that request
 // carries no server name or allow-list.
-func ValidateMCPHTTPConnect(url string, timeout *time.Duration) []error {
-	errs := validateMCPURL("url", url)
+func ValidateMCPHTTPConnect(endpoint string, timeout *time.Duration) []error {
+	errs := validateMCPURL("url", endpoint)
 	return append(errs, validateMCPTimeout("timeout", timeout)...)
 }
 
