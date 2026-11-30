@@ -184,7 +184,7 @@ func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, princi
 	c.docs = handler.NewDocumentHandler(docs, testMaxFileSize, docOpts...)
 	c.h = New(Readiness{}, authn, handler.NewPrincipalHandler(principalSvc),
 		c.docs, nil, nil, nil,
-		nil, nil, false)
+		nil, nil, nil, false)
 	return c
 }
 

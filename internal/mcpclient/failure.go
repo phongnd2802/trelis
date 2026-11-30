@@ -5,19 +5,21 @@ import (
 	"errors"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 // The fixed causes Classify reports. They are the only part of an MCP error a
 // log record may carry.
 const (
 	// CauseTimeout is a connect, call or close that ran past its deadline.
-	CauseTimeout = "timeout"
+	CauseTimeout = types.MCPFailureTimeout
 	// CauseCanceled is a connect, call or close stopped by its context.
-	CauseCanceled = "canceled"
+	CauseCanceled = types.MCPFailureCanceled
 	// CauseServerError is a JSON-RPC error response from the server.
-	CauseServerError = "server_error"
+	CauseServerError = types.MCPFailureServerError
 	// CauseTransport is any other transport or protocol failure.
-	CauseTransport = "transport"
+	CauseTransport = types.MCPFailureTransport
 )
 
 // Failure is the log-safe classification of an MCP connect, call or close

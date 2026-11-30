@@ -5,12 +5,14 @@ package router
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	_ "github.com/phongnd2802/trelis/internal/apidocs"
 	"github.com/phongnd2802/trelis/internal/handler"
+	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
@@ -21,8 +23,8 @@ import (
 // needs an API key that authn accepts, so a caller without one cannot map
 // the routes. principals serves /me and Group membership, docs /documents,
 // retrieval /retrieve, answers /answer and /answers, conversations
-// /conversations, chunks /chunks, toolApprovals /tool-approvals; any may be
-// nil only where its routes are never called.
+// /conversations, chunks /chunks, toolApprovals /tool-approvals and mcpServers
+// /mcp-servers; any may be nil only where its routes are never called.
 //
 //	@title						Trelis API
 //	@version					0.1.0
@@ -37,7 +39,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 	principals *handler.PrincipalHandler, docs *handler.DocumentHandler,
 	retrieval *handler.RetrievalHandler, answers *handler.AnswerHandler,
 	conversations *handler.ConversationHandler, chunks *handler.ChunkHandler,
-	toolApprovals *handler.ToolApprovalHandler,
+	toolApprovals *handler.ToolApprovalHandler, mcpServers *handler.MCPServerHandler,
 	swagger bool,
 ) http.Handler {
 	r := chi.NewRouter()
@@ -54,9 +56,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 
 	authed := authenticate(authn)
 	r.NotFound(authed(http.NotFoundHandler()).ServeHTTP)
-	r.MethodNotAllowed(authed(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	})).ServeHTTP)
+	r.MethodNotAllowed(authed(http.HandlerFunc(methodNotAllowed)).ServeHTTP)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authed)
@@ -81,7 +81,58 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Get("/tool-approvals/{id}", toolApprovals.Get)
 		r.Post("/tool-approvals/{id}", toolApprovals.Resolve)
 	})
+
+	// A non-operator must not learn that the MCP server routes exist, so the
+	// group answers exactly what an unknown route does.
+	r.Group(func(r chi.Router) {
+		r.Use(authed)
+		r.Use(operatorOnly)
+		r.Get("/mcp-servers", mcpServers.List)
+		r.Post("/mcp-servers", mcpServers.Create)
+		r.Post("/mcp-servers/test", mcpServers.Test)
+		r.Put("/mcp-servers/{name}", mcpServers.Update)
+		r.Delete("/mcp-servers/{name}", mcpServers.Delete)
+	})
 	return r
+}
+
+// operatorOnly hides a route from every caller but an operator: the answer is
+// byte for byte the router's unknown-route 404, not the 403 the Group
+// membership routes use. Authentication runs before it, so a missing key is
+// still 401.
+func operatorOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isOperator(r) {
+			http.NotFoundHandler().ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// methodNotAllowed answers a known path with an unresolved method. Chi runs it
+// before a group's middleware, so the MCP subtree is checked here as well: a
+// non-operator's wrong method gets the unknown-route 404, not a 405 that would
+// reveal the routes. An operator keeps the 405.
+func methodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	if isMCPPath(r.URL.Path) && !isOperator(r) {
+		http.NotFoundHandler().ServeHTTP(w, r)
+		return
+	}
+	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+// isOperator reports whether the authenticated caller carries the operator
+// flag. Authentication has already run wherever this is called.
+func isOperator(r *http.Request) bool {
+	p, ok := types.PrincipalFromContext(r.Context())
+	return ok && p.Operator
+}
+
+// isMCPPath reports whether path belongs to the operator-only MCP server
+// subtree, including an unknown sub-path under it.
+func isMCPPath(path string) bool {
+	return path == "/mcp-servers" || strings.HasPrefix(path, "/mcp-servers/")
 }
 
 // HealthStatus is what GET /healthz answers with.

@@ -665,3 +665,159 @@ func toolNames(definitions []types.ToolDefinition) []string {
 	}
 	return names
 }
+
+// fakeToolSource is an ExternalToolSource over tools the test can swap, so a
+// test can prove a turn keeps what its Begin snapshot took.
+type fakeToolSource struct {
+	tools     []interfaces.AgentTool
+	snapshots int
+	released  int
+}
+
+func (s *fakeToolSource) Snapshot() ([]interfaces.AgentTool, func()) {
+	s.snapshots++
+	return slices.Clone(s.tools), func() { s.released++ }
+}
+
+func TestATurnKeepsTheToolsItsBeginSnapshotted(t *testing.T) {
+	external := &fakeTool{name: "web__fetch", result: &types.AgentToolResult{Text: "found"}}
+	source := &fakeToolSource{tools: []interfaces.AgentTool{external}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "web__fetch", `{}`),
+		reply("Answered from the External Tool."),
+	}}
+	engine := NewEngine(NewRegistry(), caller, 8, WithExternalTools(source))
+	turn, err := engine.Begin(context.Background(), &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+		Mode:             types.AnswerModeAgent,
+	}, nil, true)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+
+	// A save replaces the source's tools while the answer runs.
+	source.tools = []interfaces.AgentTool{&fakeTool{name: "web__search"}}
+
+	if _, err := turn.Run(context.Background(), nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(external.calls) != 1 {
+		t.Errorf("the snapshotted tool ran %d times, want once", len(external.calls))
+	}
+	for i, offered := range caller.tools {
+		if !slices.Contains(toolNames(offered), "web__fetch") {
+			t.Errorf("call %d offered %v, want the snapshotted web__fetch", i, toolNames(offered))
+		}
+		if slices.Contains(toolNames(offered), "web__search") {
+			t.Errorf("call %d offered web__search, want the later save left out", i)
+		}
+	}
+	if source.released != 1 {
+		t.Errorf("snapshot releases = %d, want Run to release it once", source.released)
+	}
+}
+
+func TestANewAnswerUsesTheSnapshotItsOwnBeginTook(t *testing.T) {
+	first := &fakeTool{name: "web__fetch"}
+	second := &fakeTool{name: "web__search"}
+	source := &fakeToolSource{tools: []interfaces.AgentTool{first}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		reply("first"),
+		reply("second"),
+	}}
+	engine := NewEngine(NewRegistry(), caller, 8, WithExternalTools(source))
+
+	beginAndRun := func() {
+		t.Helper()
+		turn, err := engine.Begin(context.Background(), &types.AnswerRequest{
+			RetrievalRequest: types.RetrievalRequest{Query: "question"},
+			Mode:             types.AnswerModeAgent,
+		}, nil, true)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		if _, err := turn.Run(context.Background(), nil, nil); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+
+	beginAndRun()
+	source.tools = []interfaces.AgentTool{second}
+	beginAndRun()
+
+	if len(caller.tools) != 2 {
+		t.Fatalf("chat calls = %d, want one per answer", len(caller.tools))
+	}
+	if got := toolNames(caller.tools[0]); !slices.Equal(got, []string{"web__fetch"}) {
+		t.Errorf("first answer tools = %v, want web__fetch only", got)
+	}
+	if got := toolNames(caller.tools[1]); !slices.Equal(got, []string{"web__search"}) {
+		t.Errorf("second answer tools = %v, want the swapped web__search only", got)
+	}
+	if source.snapshots != 2 || source.released != 2 {
+		t.Errorf("snapshots = %d, releases = %d; want one of each per answer", source.snapshots, source.released)
+	}
+}
+
+func TestBeginReleasesTheSnapshotWhenTheFirstCallFails(t *testing.T) {
+	source := &fakeToolSource{tools: []interfaces.AgentTool{&fakeTool{name: "web__fetch"}}}
+	caller := &scriptedCaller{errs: []error{errors.New("provider down")}}
+	engine := NewEngine(NewRegistry(), caller, 8, WithExternalTools(source))
+
+	if _, err := engine.Begin(context.Background(), &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+	}, nil, true); err == nil {
+		t.Fatal("Begin = nil, want the first chat call's failure")
+	}
+	if source.released != 1 {
+		t.Errorf("snapshot releases = %d, want Begin's error path to release it", source.released)
+	}
+}
+
+func TestRunReleasesTheSnapshotOnAFailedAnswer(t *testing.T) {
+	source := &fakeToolSource{tools: []interfaces.AgentTool{&fakeTool{name: "web__fetch"}}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{{Content: "  ", FinishReason: "stop"}}}
+	engine := NewEngine(NewRegistry(), caller, 8, WithExternalTools(source))
+	turn, err := engine.Begin(context.Background(), &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+	}, nil, true)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+
+	if _, err := turn.Run(context.Background(), nil, nil); err == nil {
+		t.Fatal("Run = nil, want the blank-answer failure")
+	}
+	if source.released != 1 {
+		t.Errorf("snapshot releases = %d, want the failed Run to release it", source.released)
+	}
+}
+
+// failingRestrictedChecker makes the pre-call Restricted Document check fail.
+type failingRestrictedChecker struct{}
+
+func (failingRestrictedChecker) AnyRestricted(context.Context, []uuid.UUID) (bool, error) {
+	return false, errors.New("restricted lookup failed")
+}
+
+func TestBeginReleasesTheSnapshotWhenTheRestrictedCheckFails(t *testing.T) {
+	source := &fakeToolSource{tools: []interfaces.AgentTool{&fakeTool{name: "web__fetch"}}}
+	engine := NewEngine(NewRegistry(), &scriptedCaller{}, 8,
+		WithExternalTools(source),
+		WithRestrictedDocumentChecker(failingRestrictedChecker{}))
+
+	_, err := engine.Begin(context.Background(), &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{
+			Query: "question",
+			History: []types.ConversationTurn{{
+				SourceDocumentIDs: []uuid.UUID{uuid.New()},
+			}},
+		},
+	}, nil, true)
+	if err == nil {
+		t.Fatal("Begin = nil, want the restricted check's failure")
+	}
+	if source.released != 1 {
+		t.Errorf("snapshot releases = %d, want Begin's restricted-check error to release it", source.released)
+	}
+}
