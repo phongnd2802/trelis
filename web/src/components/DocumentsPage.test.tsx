@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  blobResponse,
   deferred,
   jsonResponse,
   sseFrame,
@@ -25,6 +26,22 @@ const principal: Principal = {
   operator: false,
   groups: [],
 };
+
+const createObjectURL = vi.fn();
+const revokeObjectURL = vi.fn();
+
+beforeEach(() => {
+  createObjectURL.mockReset();
+  revokeObjectURL.mockReset();
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    value: createObjectURL,
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    value: revokeObjectURL,
+  });
+});
 
 function documentRow(id: string, overrides: Partial<DocumentRow> = {}): DocumentRow {
   return {
@@ -123,6 +140,13 @@ function stubDocuments(options: FetchOptions) {
         );
       }
       return Promise.resolve(jsonResponse({ success: true, data: options.upload }));
+    }
+    if (method === 'GET' && url.endsWith('/file')) {
+      return Promise.resolve(
+        blobResponse(
+          new Blob(['# Tax rules\n\nBody.'], { type: 'text/markdown' }),
+        ),
+      );
     }
     if (method === 'GET' && url.endsWith('/events')) {
       eventCalls += 1;
@@ -986,6 +1010,113 @@ describe('DocumentsPage', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(row('doc-earlier')).toBeInTheDocument();
     expect(row('doc-earlier')).toHaveAttribute('data-highlighted', 'true');
+  });
+
+  it('shows a file-type icon and opens the preview sheet from the title', async () => {
+    const { fetchMock } = stubDocuments({
+      page: [
+        documentRow('doc-1', {
+          title: 'Tax Guide',
+          file_name: 'tax.md',
+          file_type: 'md',
+        }),
+        documentRow('doc-2', {
+          title: 'The Report',
+          file_name: 'report.pdf',
+          file_type: 'pdf',
+        }),
+      ],
+      total: 2,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    const open = await screen.findByRole('button', { name: 'Open Tax Guide' });
+    expect(
+      row('doc-1').querySelector('[data-file-type-group="text"]'),
+    ).not.toBeNull();
+    expect(
+      row('doc-2').querySelector('[data-file-type-group="pdf"]'),
+    ).not.toBeNull();
+
+    await user.click(open);
+
+    const sheet = await screen.findByRole('dialog');
+    expect(within(sheet).getByText('Tax Guide')).toBeInTheDocument();
+    expect(within(sheet).getByText(/tax\.md/)).toBeInTheDocument();
+    expect(
+      await within(sheet).findByRole(
+        'heading',
+        { name: 'Tax rules' },
+        { timeout: 3000 },
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/documents/doc-1/file',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('revokes the first PDF URL when another Document is opened', async () => {
+    createObjectURL
+      .mockReturnValueOnce('blob:first')
+      .mockReturnValueOnce('blob:second');
+    stubDocuments({
+      page: [
+        documentRow('doc-1', {
+          title: 'First PDF',
+          file_name: 'first.pdf',
+          file_type: 'pdf',
+        }),
+        documentRow('doc-2', {
+          title: 'Second PDF',
+          file_name: 'second.pdf',
+          file_type: 'pdf',
+        }),
+      ],
+      total: 2,
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Open First PDF' }),
+    );
+    expect(await screen.findByTitle('First PDF PDF')).toHaveAttribute(
+      'src',
+      'blob:first',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Open Second PDF' }));
+
+    expect(await screen.findByTitle('Second PDF PDF')).toHaveAttribute(
+      'src',
+      'blob:second',
+    );
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:first');
+  });
+
+  it('closes the preview sheet when the page goes inactive', async () => {
+    stubDocuments({
+      page: [documentRow('doc-1', { title: 'Tax Guide' })],
+      total: 1,
+    });
+    const onPageChange = vi.fn();
+    const user = userEvent.setup();
+    const view = renderPage({ onPageChange });
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Open Tax Guide' }),
+    );
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+    view.rerender(documentsPage({ active: false, onPageChange }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
   });
 
   it('shows the error instead of the empty state when the list fails', async () => {

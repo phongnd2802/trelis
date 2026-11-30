@@ -350,6 +350,23 @@ export async function getFigure(
   return response.blob();
 }
 
+/**
+ * Returns the bytes of one readable Document's Source File, or throws a 404
+ * ApiError. The preview sheet and its Download action read the originals
+ * through this, never through a bucket URL, which cannot send the bearer key.
+ */
+export async function getDocumentFile(
+  key: string,
+  documentId: string,
+): Promise<Blob> {
+  const response = await fetch(
+    `/api/documents/${encodeURIComponent(documentId)}/file`,
+    { headers: { Authorization: `Bearer ${key}` } },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+  return response.blob();
+}
+
 /** AnswerOptions asks an answer to continue a Conversation with a Retrieval Config. */
 export interface AnswerOptions {
   /** conversationId carries the Conversation's history and records the turn. */

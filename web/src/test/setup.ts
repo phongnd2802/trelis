@@ -42,7 +42,7 @@ globalThis.setTimeout = ((handler: TimerHandler, delay?: number, ...args: unknow
   );
   pendingTimers.add(id);
   return id;
-}) as typeof setTimeout;
+}) as unknown as typeof setTimeout;
 
 globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
   if (id !== undefined) pendingTimers.delete(id);

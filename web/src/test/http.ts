@@ -18,6 +18,17 @@ export function jsonResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
+/** Builds a binary response-like object for a fetch mock. */
+export function blobResponse(body: Blob): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: headers('application/octet-stream'),
+    blob: async () => body,
+    text: async () => '',
+  } as unknown as Response;
+}
+
 /** ControlledStream is an SSE response whose frames the test sends. */
 export interface ControlledStream {
   response: Response;
