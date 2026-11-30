@@ -327,6 +327,11 @@ definitions:
       id:
         description: Unique identifier of the Document
         type: string
+      owned:
+        description: |-
+          Owned is true when the caller is the Document's owner. It names no
+          Principal, so it reveals nothing about the Access List.
+        type: boolean
       parse_error:
         description: |-
           ParseError is why the last parse failed; empty unless ParseStatus is
@@ -1025,8 +1030,9 @@ paths:
   /documents:
     get:
       description: 'Returns one page of the Documents the caller can read, newest
-        first, without Access Lists. A page or page_size of 0, or either left out,
-        takes the default: page 1 and page_size 20.'
+        first, without Access Lists. owned is true for the Documents the caller owns,
+        so a client can offer delete to owners only. A page or page_size of 0, or
+        either left out, takes the default: page 1 and page_size 20.'
       parameters:
       - default: 1
         description: Page number, 1-based; 0 or absent means the default of 1
@@ -1081,7 +1087,8 @@ paths:
         name a comma-separated list added to the Access List; the uploader is always
         on it. "everyone", true or false and false when absent, makes the Document
         readable by every Principal, including ones created later. Answers 409 when
-        the caller already uploaded the same content.
+        the caller already uploaded the same content; the earlier Document in that
+        answer carries owned true.
       parameters:
       - description: The file to upload
         in: formData
@@ -1123,7 +1130,8 @@ paths:
           schema:
             $ref: '#/definitions/router.ErrorResponse'
         "409":
-          description: The caller already uploaded this content
+          description: The caller already uploaded this content; data is the earlier
+            Document with owned true
           schema:
             $ref: '#/definitions/handler.DuplicateDocumentResponse'
         "413":
@@ -1186,7 +1194,8 @@ paths:
     get:
       description: Returns the Document, or 404 when it does not exist or the caller
         cannot read it, so a Restricted Document's existence is not revealed. Only
-        the owner sees its Access List.
+        the owner sees its Access List. owned is true when the caller is the Document's
+        owner.
       parameters:
       - description: Document ID
         format: uuid
@@ -1237,7 +1246,7 @@ paths:
         Principal or Group name or an invalid everyone value is a 400, and the previous
         Access List stays in place. The change takes effect on the very next request.
         Answers with the Document as GET /documents/{id} answers it for its owner,
-        including access_list.
+        including access_list and owned true.
       parameters:
       - description: Document ID
         format: uuid
@@ -1446,6 +1455,7 @@ paths:
         body is read. Answers 409 with the earlier Document when the caller already
         has a Document with the same content. A concurrent re-upload answers 412;
         a concurrent delete answers 404. The old Chunks are removed before this returns.
+        The returned Document and the earlier Document in a 409 carry owned true.
       parameters:
       - description: Document ID
         format: uuid
@@ -1487,7 +1497,8 @@ paths:
           schema:
             $ref: '#/definitions/handler.ErrorResponse'
         "409":
-          description: The caller already has a Document with this content
+          description: The caller already has a Document with this content; data is
+            the earlier Document with owned true
           schema:
             $ref: '#/definitions/handler.DuplicateDocumentResponse'
         "412":

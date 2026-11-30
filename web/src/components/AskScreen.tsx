@@ -8,9 +8,10 @@ import {
   streamAnswer,
 } from '../api/client';
 import { useSources } from '../sources';
-import type { Citation, OpenSource, SelectedSource } from '../types';
+import type { Citation, OpenSource, Principal, SelectedSource } from '../types';
 import { AppShell } from './AppShell';
 import { ChunkPanel } from './ChunkPanel';
+import { DocumentsSidebar } from './DocumentsSidebar';
 import { Markdown } from './Markdown';
 import { SourceCards } from './SourceCards';
 import { Button } from './ui/button';
@@ -19,7 +20,7 @@ import { Textarea } from './ui/textarea';
 
 interface AskScreenProps {
   apiKey: string;
-  principalName: string;
+  principal: Principal;
   onSignOut: () => void;
   onUnauthorized: () => void;
 }
@@ -41,7 +42,7 @@ interface Turn {
  */
 export function AskScreen({
   apiKey,
-  principalName,
+  principal,
   onSignOut,
   onUnauthorized,
 }: AskScreenProps) {
@@ -161,8 +162,15 @@ export function AskScreen({
 
   return (
     <AppShell
-      principalName={principalName}
+      principalName={principal.name}
       onSignOut={onSignOut}
+      sidebarContent={
+        <DocumentsSidebar
+          apiKey={apiKey}
+          principal={principal}
+          onUnauthorized={onUnauthorized}
+        />
+      }
       sourcePanel={
         selectedSource && (
           <ChunkPanel
