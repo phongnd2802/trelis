@@ -266,6 +266,13 @@ a comma list and defaults to every registered Grader, in this order:
 before any request and lists the known names. `eval/src/trelis_eval/graders.py`
 holds the registry and the Graders.
 
+Each Grader carries a version: `correctness` 1, `faithfulness` 2 and
+`citation_precision` 1. A change to what a Grader measures — its prompt or its
+scoring rule — bumps the version, and Grades from different versions are not
+comparable. `faithfulness` is version 2 because #225 stopped counting a refusal
+or a statement about the sources as a factual claim, which changes both which
+answers it scores and the mean it reports.
+
 A judge call is retried up to three attempts on a 429, a 5xx or a transport
 failure, with exponential backoff and jitter. A `Retry-After` of up to a
 minute is honoured, a longer one stops the retries, and any other 4xx or a
@@ -316,11 +323,15 @@ it cites support.
 - An empty or whitespace-only answer is `not_applicable` with rationale
   `empty answer`, and the judge is not called.
 - Otherwise the judge is asked once, with the question, the answer and the
-  cited sources numbered by marker. With no citations there is no source to
-  show, and the judge marks every claim unsupported. The reply is JSON only:
+  cited sources numbered by marker. A refusal and a statement about what the
+  sources contain ("the sources do not mention X") are not factual claims, so
+  the judge must not list them. With no citations there is no source to show,
+  and the judge marks every factual claim unsupported. The reply is JSON only:
   `{"claims": [{"claim": "...", "supported": true}], "rationale": "..."}`.
-- A reply with zero claims, such as a refusal ("Insufficient information"), is
-  `not_applicable` with rationale `answer makes no factual claim`.
+- A reply with zero claims, such as an uncited refusal ("I could not find the
+  answer in the provided sources"), is `not_applicable` with rationale
+  `answer makes no factual claim`. An answer that mixes a refusal with real
+  claims is scored on the real claims only.
 - Otherwise the score is the number of supported claims divided by the number
   of claims. The rationale is derived: `3 of 4 claims supported;
   unsupported: "<first unsupported claim, cut to about 100 characters>"`,
@@ -411,6 +422,11 @@ note under the matrix explains either case. `trelis-eval retrieval run` and
 `answer run` require `--model-mode` or `$TRELIS_EVAL_MODEL_MODE`, and the header
 records it, because a replayed or mixed latency must not be compared with a
 live one's.
+
+When the answer runs in one report recorded different versions of a Grader, a
+note under the matrix names the Grader and the versions, for example `Grader
+Faithfulness mixes versions across these runs (v1, v2); its means are not
+comparable.` No other part of the render changes.
 
 The files must share the Golden Set SHA-256 and `top_k`, and no two may name
 the same Retrieval Config; different `run_id`s are fine, because the baselines
@@ -645,7 +661,14 @@ not a shape the old reader accepts. `model_mode` is `live`, `passthrough`,
 `record` or `replay`, and always written; a version-2 file written before the
 field existed loads as `unknown`, and a version-1 file must not carry it. An
 answer header also records the judge model (null when no judge-based Grader
-ran) and the Grader names. `config.name` is the `+`-joined techniques in sorted
+ran) and the Grader names. A file `answer regrade` wrote adds `regraded_at`
+(the UTC time of the regrade), `regraded_from` (the original file's name) and
+`regraded_from_sha256` (that file's digest); `judge_model` names the judge the
+re-run Graders called. A header without them is an original run, a version-1
+header must not carry them, only an answer run may, and all three are written
+together. `report --labels` matches a label file against a regraded run when
+the label's `sha256` is either the file's own digest or `regraded_from_sha256`.
+`config.name` is the `+`-joined techniques in sorted
 order, prefixed `agent:` for an agent config, and the reader rejects a name
 that is not that canonical join. No file carries an API key or the judge's
 key, and a question
@@ -697,7 +720,7 @@ A retrieval run:
 An answer run adds `judge_model` and `graders`:
 
 ```json
-{"schema_version": 2, "type": "run", "kind": "answer", "mode": "pipeline", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "judge_model": "judge-model", "graders": ["correctness"]}
+{"schema_version": 2, "type": "run", "kind": "answer", "mode": "pipeline", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "judge_model": "judge-model", "graders": ["correctness"], "grader_versions": {"correctness": 1}}
 ```
 
 An Agent Answer run is the same header with `"mode": "agent"` and
@@ -706,6 +729,11 @@ takes techniques joined with `+`; prefix `agent:` for the Agent Answer, for
 example `--config bm25+dense --config agent:bm25+dense` writes two rows under
 one run id. The prefix is valid only for `answer run`, because `POST /retrieve`
 has no agent.
+
+`grader_versions` maps every Grader the run recorded to the version it
+measured. A header without the field, as every file written before it, reads
+as version 1 for each recorded Grader. `answer regrade` writes the version of
+each Grader it re-ran and keeps the stored version for the ones it did not.
 
 ### `question` — retrieval, scored
 
@@ -962,10 +990,12 @@ estimates each show `point [low, high]`, or `—` when there is no comparable
 pair.
 
 The label file's `run.sha256` must equal the SHA-256 of a results file in the
-report whose `run_id` and config name match the header, and that results file
-must be an answer run. A label file without such a results file is an error
-that names the run, config and expected digest. Without `--labels` the report
-is byte-identical to the report of the same files before this section existed.
+report whose `run_id` and config name match the header, or the
+`regraded_from_sha256` of a regraded results file: a label file made before
+`answer regrade` still calibrates the same answers. That results file must be
+an answer run. A label file without such a results file is an error that names
+the run, config and expected digest. Without `--labels` the report is
+byte-identical to the report of the same files before this section existed.
 
 ## Smoke eval and regression gate
 
@@ -1020,6 +1050,14 @@ answers. The table shows these as `scored`, `errors` and `<grader> ok` rows.
 Runs whose `golden_set.sha256` differ fail with a `golden set` row: the
 baseline must come from the same smoke selection, or the means compare
 different questions.
+
+A gated Grader is compared only when both runs recorded the same version of
+it. When the versions differ, the Grader's mean row and `<grader> ok` row pass
+with a note such as `grader changed (v1 → v2): not comparable`: the delta is
+still shown, but the runs measured different things. A candidate `grader_error`
+still fails whatever the versions, and equal versions keep every rule above.
+A header without `grader_versions` reads as version 1, so a baseline written
+before the field compares as before. Retrieval metrics are unaffected.
 
 CI searches the last 20 successful push runs on `main` for an unexpired
 `smoke-eval-baseline` artifact and downloads the newest one it finds. If none

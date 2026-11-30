@@ -60,6 +60,7 @@ def answer_file(
     grader_error: int = 0,
     not_applicable: int = 0,
     golden_sha: str = SHA256,
+    grader_versions: dict[str, int] | None = None,
 ) -> AblationRunFile:
     if ok is None:
         ok = 0 if faithfulness is None else 50
@@ -89,6 +90,7 @@ def answer_file(
         techniques=(config,),
         graders=("faithfulness",),
         golden_sha=golden_sha,
+        grader_versions=grader_versions,
     )
 
 
@@ -100,6 +102,7 @@ def _file(
     techniques: tuple[str, ...],
     graders: tuple[str, ...] = (),
     golden_sha: str = SHA256,
+    grader_versions: dict[str, int] | None = None,
 ) -> AblationRunFile:
     return AblationRunFile(
         run_id=f"{config}-{kind.value}",
@@ -122,6 +125,7 @@ def _file(
             model_mode=ModelMode.REPLAY,
             judge_model="judge" if kind is RunKind.ANSWER else None,
             graders=graders,
+            grader_versions=dict(grader_versions or {}),
         ),
     )
 
@@ -254,6 +258,70 @@ def test_gate_fails_when_the_candidate_graded_fewer_answers(tmp_path):
     failures = [row for row in result.rows if not row.passed]
     assert [row.metric for row in failures] == ["faithfulness ok"]
     assert failures[0].note == "candidate graded fewer answers"
+
+
+def test_a_changed_grader_passes_with_a_not_comparable_note(tmp_path):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    write_ablation_run(baseline / "bm25.jsonl", answer_file(0.90, ok=50))
+    write_ablation_run(
+        candidate / "bm25.jsonl",
+        answer_file(
+            0.80,
+            ok=38,
+            not_applicable=12,
+            grader_versions={"faithfulness": 2},
+        ),
+    )
+
+    result = evaluate_gate(loaded_results(baseline), loaded_results(candidate))
+
+    assert not result.failed
+    faithfulness_rows = [row for row in result.rows if row.metric.startswith("faithfulness")]
+    assert [row.metric for row in faithfulness_rows] == ["faithfulness", "faithfulness ok"]
+    assert all(row.passed for row in faithfulness_rows)
+    assert {row.note for row in faithfulness_rows} == {"grader changed (v1 → v2): not comparable"}
+    rendered = format_gate(result)
+    assert rendered.count("grader changed (v1 → v2): not comparable") == 2
+
+
+def test_equal_grader_versions_still_fail_when_fewer_answers_are_graded(tmp_path):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    write_ablation_run(baseline / "bm25.jsonl", answer_file(0.90, ok=50))
+    write_ablation_run(
+        candidate / "bm25.jsonl",
+        answer_file(0.90, ok=49, grader_versions={"faithfulness": 1}),
+    )
+
+    result = evaluate_gate(loaded_results(baseline), loaded_results(candidate))
+
+    assert result.failed
+    failures = [row for row in result.rows if not row.passed]
+    assert [row.metric for row in failures] == ["faithfulness ok"]
+    assert failures[0].note == "candidate graded fewer answers"
+
+
+def test_a_grader_error_fails_even_across_versions(tmp_path):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    write_ablation_run(baseline / "bm25.jsonl", answer_file(0.90, ok=50))
+    write_ablation_run(
+        candidate / "bm25.jsonl",
+        answer_file(
+            0.90,
+            ok=38,
+            grader_error=1,
+            grader_versions={"faithfulness": 2},
+        ),
+    )
+
+    result = evaluate_gate(loaded_results(baseline), loaded_results(candidate))
+
+    assert result.failed
+    failures = [row for row in result.rows if not row.passed]
+    assert [row.metric for row in failures] == ["faithfulness ok"]
+    assert failures[0].note == "candidate had 1 Grader error; candidate graded fewer answers"
 
 
 def test_gate_fails_on_a_different_golden_set(tmp_path):

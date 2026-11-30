@@ -2551,6 +2551,26 @@ def test_a_not_applicable_grade_and_its_summary_count_round_trip(tmp_path):
     }
 
 
+def test_an_answer_header_records_each_graders_version(tmp_path):
+    path, run_file = write_not_applicable_run_file(tmp_path)
+
+    assert run_file.run.grader_versions == {"faithfulness": 2}
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert header["grader_versions"] == {"faithfulness": 2}
+    assert load_ablation_run(path).run.grader_versions == {"faithfulness": 2}
+
+
+def test_an_answer_header_without_grader_versions_reads_version_one(tmp_path):
+    path, _ = write_not_applicable_run_file(tmp_path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = json.loads(lines[0])
+    del header["grader_versions"]
+    lines[0] = json.dumps(header)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    assert load_ablation_run(path).run.grader_versions == {"faithfulness": 1}
+
+
 def test_a_summary_without_not_applicable_loads_it_as_zero(tmp_path):
     path, _ = write_not_applicable_run_file(tmp_path)
     lines = path.read_text(encoding="utf-8").splitlines()

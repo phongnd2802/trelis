@@ -351,6 +351,17 @@ class GradeSummary:
     grader_error: int
     not_applicable: int = 0
 
+    @classmethod
+    def from_questions(cls, name: str, questions: Sequence[QuestionResult]) -> GradeSummary:
+        """Average one Grader's ok scores over scored questions and count the outcomes."""
+        outcomes = grade_outcomes(questions, name)
+        return cls(
+            mean=mean(outcomes.scores),
+            ok=len(outcomes.scores),
+            grader_error=outcomes.grader_error,
+            not_applicable=outcomes.not_applicable,
+        )
+
     def to_json(self) -> dict[str, Any]:
         """Return the fields written to the summary line."""
         return {
@@ -424,6 +435,15 @@ class AblationRun:
     # such Grader ran.
     judge_model: str | None = None
     graders: tuple[str, ...] = ()
+    # What each recorded Grader measured: a Grader's version bumps when its
+    # prompt or scoring rule changes, which makes its Grades incomparable with
+    # an earlier version's. A file written before this field reads every
+    # Grader as version 1.
+    grader_versions: dict[str, int] = field(default_factory=dict)
+
+    def grader_version(self, name: str) -> int:
+        """Return the version recorded for a Grader, 1 when the run has none."""
+        return self.grader_versions.get(name, 1)
 
 
 def run_ablation(
@@ -541,6 +561,7 @@ def run_answer_ablation(
         model_mode=model_mode,
         judge_model=judge_model,
         graders=names,
+        grader_versions={grader.name: grader.version for grader in graders},
     )
 
 
@@ -597,7 +618,7 @@ def _summarize(
         error=sum(1 for result in results if result.status is QuestionStatus.ERROR),
         latency_p50=nearest_rank_percentile(latencies, 50),
         latency_p95=nearest_rank_percentile(latencies, 95),
-        grades={name: _grade_summary(name, scored) for name in grader_names},
+        grades={name: GradeSummary.from_questions(name, scored) for name in grader_names},
         leakage=LeakageSummary.from_verdicts(
             result.leakage for result in results if result.leakage is not None
         ),
@@ -639,17 +660,6 @@ def grade_outcomes(results: Sequence[QuestionResult], name: str) -> GradeOutcome
         scores=tuple(scores),
         grader_error=grader_error,
         not_applicable=not_applicable,
-    )
-
-
-def _grade_summary(name: str, scored: Sequence[QuestionResult]) -> GradeSummary:
-    """Average one Grader's ok scores, counting the three outcomes."""
-    outcomes = grade_outcomes(scored, name)
-    return GradeSummary(
-        mean=mean(outcomes.scores),
-        ok=len(outcomes.scores),
-        grader_error=outcomes.grader_error,
-        not_applicable=outcomes.not_applicable,
     )
 
 
@@ -1133,6 +1143,10 @@ class _RunHeader:
     model_mode: ModelMode
     judge_model: str | None
     graders: tuple[str, ...]
+    grader_versions: dict[str, int]
+    regraded_at: str | None = None
+    regraded_from: str | None = None
+    regraded_from_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1149,6 +1163,12 @@ class AblationRunFile:
     # none. A calibration label file names this digest so the report can prove
     # it labels the same results file.
     sha256: str = field(default="", compare=False)
+    # Present on a file ``answer regrade`` wrote: when it was re-graded, the
+    # original file's name and its digest. A header without them is an
+    # original run.
+    regraded_at: str | None = None
+    regraded_from: str | None = None
+    regraded_from_sha256: str | None = None
 
 
 def write_ablation_run(path: str | Path, run_file: AblationRunFile) -> None:
@@ -1195,6 +1215,16 @@ def _run_record(run_file: AblationRunFile) -> dict[str, Any]:
     if run.kind is RunKind.ANSWER:
         record["judge_model"] = run.judge_model
         record["graders"] = list(run.graders)
+        if run.grader_versions:
+            record["grader_versions"] = {
+                name: run.grader_versions[name]
+                for name in run.graders
+                if name in run.grader_versions
+            }
+        if run_file.regraded_at is not None:
+            record["regraded_at"] = run_file.regraded_at
+            record["regraded_from"] = run_file.regraded_from
+            record["regraded_from_sha256"] = run_file.regraded_from_sha256
     return record
 
 
@@ -1386,8 +1416,12 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             model_mode=header.model_mode,
             judge_model=header.judge_model,
             graders=header.graders,
+            grader_versions=header.grader_versions,
         ),
         sha256=file_sha256(path),
+        regraded_at=header.regraded_at,
+        regraded_from=header.regraded_from,
+        regraded_from_sha256=header.regraded_from_sha256,
     )
 
 
@@ -1425,7 +1459,18 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
     }
     check_fields(
         value,
-        required | {"kind", "mode", "model_mode", "judge_model", "graders"},
+        required
+        | {
+            "kind",
+            "mode",
+            "model_mode",
+            "judge_model",
+            "graders",
+            "grader_versions",
+            "regraded_at",
+            "regraded_from",
+            "regraded_from_sha256",
+        },
         where,
         required=required,
     )
@@ -1436,6 +1481,12 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         raise ValueError(f"{where}: a version-1 run must not carry 'mode'")
     if version == 1 and "model_mode" in value:
         raise ValueError(f"{where}: a version-1 run must not carry 'model_mode'")
+    if version == 1 and "grader_versions" in value:
+        raise ValueError(f"{where}: a version-1 run must not carry 'grader_versions'")
+    if version == 1 and (
+        "regraded_at" in value or "regraded_from" in value or "regraded_from_sha256" in value
+    ):
+        raise ValueError(f"{where}: a version-1 run must not carry regrade fields")
     if version == SCHEMA_VERSION and "kind" not in value:
         raise ValueError(f"{where}: a version-{SCHEMA_VERSION} run needs 'kind'")
     kind = _parse_run_kind(value, where)
@@ -1460,11 +1511,40 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             raise ValueError(f"{where}: 'graders' must not contain an empty name")
         if len(set(graders)) != len(graders):
             raise ValueError(f"{where}: 'graders' must not list a Grader twice")
+        grader_versions = _parse_grader_versions(value, graders, where)
+        regraded_at = optional_string_field(value, "regraded_at", where)
+        regraded_from = optional_string_field(value, "regraded_from", where)
+        regraded_from_sha256 = optional_string_field(value, "regraded_from_sha256", where)
+        regrade_fields = (regraded_at, regraded_from, regraded_from_sha256)
+        if any(field is not None for field in regrade_fields) and not all(
+            field is not None for field in regrade_fields
+        ):
+            raise ValueError(
+                f"{where}: a regraded run needs 'regraded_at', 'regraded_from' and "
+                "'regraded_from_sha256'"
+            )
+        if regraded_from is not None and not regraded_from.strip():
+            raise ValueError(f"{where}: 'regraded_from' must not be empty")
+        if regraded_from_sha256 is not None and not regraded_from_sha256.strip():
+            raise ValueError(f"{where}: 'regraded_from_sha256' must not be empty")
     else:
-        if "judge_model" in value or "graders" in value:
-            raise ValueError(f"{where}: only an answer run may carry 'judge_model' or 'graders'")
+        if (
+            "judge_model" in value
+            or "graders" in value
+            or "grader_versions" in value
+            or "regraded_at" in value
+            or "regraded_from" in value
+            or "regraded_from_sha256" in value
+        ):
+            raise ValueError(
+                f"{where}: only an answer run may carry 'judge_model', 'graders' or regrade fields"
+            )
         judge_model = None
         graders = ()
+        grader_versions = {}
+        regraded_at = None
+        regraded_from = None
+        regraded_from_sha256 = None
     return _RunHeader(
         run_id=string_field(value, "run_id", where),
         config=config,
@@ -1480,7 +1560,49 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         model_mode=_parse_model_mode(value, where),
         judge_model=judge_model,
         graders=graders,
+        grader_versions=grader_versions,
+        regraded_at=regraded_at,
+        regraded_from=regraded_from,
+        regraded_from_sha256=regraded_from_sha256,
     )
+
+
+def _parse_grader_versions(
+    value: dict[str, Any], graders: Sequence[str], where: str
+) -> dict[str, int]:
+    """Read the Grader versions; a header without the field reads version 1.
+
+    A present map must name every Grader the header records and no other, and
+    every version must be a positive integer.
+    """
+    if "grader_versions" not in value:
+        return {name: 1 for name in graders}
+    raw = value["grader_versions"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: 'grader_versions' must be an object")
+    versions: dict[str, int] = {}
+    for name, raw_version in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: 'grader_versions' must name Graders")
+        if not isinstance(raw_version, int) or isinstance(raw_version, bool) or raw_version < 1:
+            raise ValueError(
+                f"{where}: 'grader_versions' for {name!r} must be a positive integer, "
+                f"got {raw_version!r}"
+            )
+        versions[name] = raw_version
+    missing = sorted(set(graders) - set(versions))
+    if missing:
+        raise ValueError(
+            f"{where}: 'grader_versions' has no version for Grader(s): "
+            + ", ".join(repr(name) for name in missing)
+        )
+    unknown = sorted(set(versions) - set(graders))
+    if unknown:
+        raise ValueError(
+            f"{where}: 'grader_versions' names Grader(s) the run did not record: "
+            + ", ".join(repr(name) for name in unknown)
+        )
+    return {name: versions[name] for name in graders}
 
 
 def _parse_run_kind(value: dict[str, Any], where: str) -> RunKind:
