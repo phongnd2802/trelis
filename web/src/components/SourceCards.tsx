@@ -28,12 +28,16 @@ function SourceCard({ citation, sources, onOpenSource }: SourceCardProps) {
     : sourceDocument.error
       ? sourceErrorText(sourceDocument.error)
       : 'Document unavailable';
+  const name = sourceDocument.loading
+    ? `Source ${citation.marker}`
+    : `Source ${citation.marker}: ${title}`;
 
   return (
     <button
       type="button"
       data-slot="source-card"
       data-marker={citation.marker}
+      aria-label={name}
       className="flex w-full min-w-0 flex-col items-start gap-1 rounded-lg border bg-card px-3 py-2 text-left text-card-foreground shadow-xs transition-colors hover:bg-accent hover:text-accent-foreground"
       onClick={(event) =>
         onOpenSource(citationSource(citation), event.currentTarget)

@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
+import type { Parent, Root, Text } from 'mdast';
 import ReactMarkdown, { type Components, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -13,7 +14,66 @@ interface MarkdownProps {
   citations?: Citation[];
   sources: SourceCache;
   onOpenSource?: OpenSource;
+  cursor?: boolean;
   className?: string;
+}
+
+const TEXT_BLOCKS = new Set(['paragraph', 'heading', 'tableCell']);
+const BLOCK_CONTAINERS = new Set([
+  'blockquote',
+  'list',
+  'listItem',
+  'table',
+  'tableRow',
+  'tableCell',
+  'paragraph',
+  'heading',
+]);
+const VISIBLE_LEAVES = new Set(['code', 'thematicBreak', 'html']);
+
+function cursorNode(): Text {
+  return {
+    type: 'text',
+    value: '\u200B',
+    data: {
+      hName: 'span',
+      hProperties: {
+        className: ['streaming-cursor'],
+        'data-streaming-cursor': 'true',
+        'aria-hidden': 'true',
+      },
+    },
+  };
+}
+
+// lastTextBlock is where the streaming cursor belongs: at the end of the last
+// paragraph, heading or table cell, or after the content when that end is a
+// code block or rule.
+function lastTextBlock(root: Root): Parent | null {
+  for (let index = root.children.length - 1; index >= 0; index -= 1) {
+    const child = root.children[index];
+    if (!('children' in child)) {
+      if (VISIBLE_LEAVES.has(child.type)) return null;
+      continue;
+    }
+
+    let block: Parent | null = null;
+    let parent: Parent = child as Parent;
+    for (;;) {
+      if (TEXT_BLOCKS.has(parent.type)) block = parent;
+      const last = parent.children[parent.children.length - 1];
+      if (!last || !BLOCK_CONTAINERS.has(last.type)) return block;
+      parent = last as Parent;
+    }
+  }
+  return null;
+}
+
+function remarkStreamingCursor() {
+  return (tree: Root): void => {
+    const block = lastTextBlock(tree) ?? tree;
+    block.children.push(cursorNode());
+  };
 }
 
 interface CitationElementProps {
@@ -33,6 +93,7 @@ export function Markdown({
   citations,
   sources,
   onOpenSource,
+  cursor = false,
   className,
 }: MarkdownProps) {
   const components = useMemo<Components>(
@@ -77,8 +138,9 @@ export function Markdown({
     if (citations && citations.length > 0) {
       plugins.push([remarkCitations, citations]);
     }
+    if (cursor) plugins.push(remarkStreamingCursor);
     return plugins;
-  }, [citations]);
+  }, [citations, cursor]);
 
   return (
     <div

@@ -1,11 +1,24 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
+import { toast } from 'sonner';
 import { afterEach, beforeEach, vi } from 'vitest';
 
 class ResizeObserverStub {
   observe() {}
   unobserve() {}
   disconnect() {}
+}
+
+// jsdom has no Element.scrollTo; the Ask screen's answer list calls it to stay
+// pinned to the bottom, so a no-op keeps the call from throwing in tests.
+if (!HTMLElement.prototype.scrollTo) {
+  HTMLElement.prototype.scrollTo = function scrollTo() {};
+}
+
+// jsdom has no pointer capture; sonner's toast swipe handler calls it on a
+// pointerdown that bubbles from the Retry action.
+if (!Element.prototype.setPointerCapture) {
+  Element.prototype.setPointerCapture = function setPointerCapture() {};
 }
 
 // Timers a test started that have neither run nor been cleared. Radix
@@ -62,6 +75,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Sonner keeps its toast queue between mounts; one test's toast must not
+  // show up in the next.
+  toast.dismiss();
   cleanup();
   // Nothing a test scheduled may run once it has finished.
   for (const id of pendingTimers) realClearTimeout(id);

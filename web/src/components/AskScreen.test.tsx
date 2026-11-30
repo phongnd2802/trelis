@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { toast } from 'sonner';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
 
+import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
 import {
   deferred,
   jsonResponse,
@@ -210,6 +212,92 @@ async function renderAnsweredSources() {
   return user;
 }
 
+function stubOneSourceAnswer() {
+  const stream = sseResponse();
+  const fetchMock = stubApiFetch((url) => {
+    if (url === '/api/answer') return Promise.resolve(stream.response);
+    if (url === '/api/chunks/chunk-1') {
+      return Promise.resolve(jsonResponse({ success: true, data: chunk }));
+    }
+    if (url === '/api/documents/doc-1') {
+      return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+    }
+    return undefined;
+  });
+  return { fetchMock, stream };
+}
+
+async function renderOneSourceAnswer() {
+  const { fetchMock, stream } = stubOneSourceAnswer();
+  const user = userEvent.setup();
+  renderAsk();
+
+  await ask(user, 'What changed?');
+  await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+  await act(async () => {
+    stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+    stream.send(
+      sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+    );
+    stream.send(sseFrame('done', { answer: 'See [1].', finish_reason: 'stop' }, 4));
+  });
+
+  return user;
+}
+
+async function renderFailedAnswer(message = 'generation failed') {
+  const stream = sseResponse();
+  const fetchMock = stubApiFetch((url) =>
+    url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+  );
+  const user = userEvent.setup();
+  const view = renderAsk();
+
+  await ask(user);
+  await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+  await act(async () => {
+    stream.send(sseFrame('error', { message }, 2));
+  });
+  await screen.findByText(`This answer failed: ${message}`);
+  return { ...view, user, stream, fetchMock };
+}
+
+function stubClipboard(writeText: (text: string) => Promise<void>) {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  });
+}
+
+function toastMessages(): string[] {
+  return Array.from(document.querySelectorAll('[data-sonner-toast]')).map(
+    (toastNode) => toastNode.textContent ?? '',
+  );
+}
+
+function toastRetry(): HTMLElement {
+  const toastNode = document.querySelector<HTMLElement>('[data-sonner-toast]');
+  if (!toastNode) throw new Error('no toast is showing');
+  return within(toastNode).getByRole('button', { name: 'Retry' });
+}
+
+function answerStatus(): HTMLElement {
+  const region = document.querySelector<HTMLElement>('[data-slot="answer-status"]');
+  if (!region) throw new Error('the answer status region is missing');
+  return region;
+}
+
+function copyStatus(): HTMLElement {
+  const region = document.querySelector<HTMLElement>('[data-slot="copy-status"]');
+  if (!region) throw new Error('the copy status region is missing');
+  return region;
+}
+
+afterEach(() => {
+  Reflect.deleteProperty(navigator, 'clipboard');
+});
+
 function sourceCards(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>('[data-slot="source-card"]'));
 }
@@ -293,7 +381,100 @@ describe('AskScreen', () => {
     await user.click(await screen.findByRole('button', { name: 'Stop' }));
 
     expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(answerStatus()).toHaveTextContent('Stopped');
     expect(screen.getByRole('button', { name: 'Ask' })).toBeInTheDocument();
+    expect(toastMessages()).toEqual([]);
+  });
+
+  it('stops a turn while its Conversation is still being created', async () => {
+    const created = deferred<Response>();
+    const fetchMock = stubApiFetch((url, init) => {
+      if (url === '/api/conversations' && init?.method === 'POST') {
+        return created.promise;
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+
+    await act(async () => {
+      created.resolve(
+        jsonResponse(
+          {
+            success: true,
+            data: { id: 'conversation-1', created_at: '2026-01-01T00:00:00Z' },
+          },
+          201,
+        ),
+      );
+    });
+
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(toastMessages()).toEqual([]);
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+  });
+
+  it('shows no toast when a stopped Conversation creation fails', async () => {
+    const created = deferred<Response>();
+    const fetchMock = stubApiFetch((url, init) => {
+      if (url === '/api/conversations' && init?.method === 'POST') {
+        return created.promise;
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(conversationPosts(fetchMock)).toHaveLength(1));
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+
+    await act(async () => {
+      created.resolve(
+        jsonResponse(
+          {
+            success: false,
+            error: { code: 1006, message: 'Conversation creation failed.' },
+          },
+          500,
+        ),
+      );
+    });
+
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(toastMessages()).toEqual([]);
+    expect(screen.queryByText(/This answer failed/)).not.toBeInTheDocument();
+  });
+
+  it('shows no toast when an error arrives after Stop', async () => {
+    const stream = sseResponse();
+    stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    expect(
+      await screen.findByRole('button', { name: 'Stop' }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+
+    await act(async () => {
+      stream.send(sseFrame('error', { message: 'after stop' }, 2));
+      stream.close();
+    });
+
+    await waitFor(() => expect(toastMessages()).toEqual([]));
+    expect(
+      screen.queryByText('This answer failed: after stop'),
+    ).not.toBeInTheDocument();
+    expect(answerStatus()).toHaveTextContent('Stopped');
   });
 
   it('shows a token while the stream is still open', async () => {
@@ -431,8 +612,16 @@ describe('AskScreen', () => {
 
     await ask(user);
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'model provider rejected the call',
+    expect(
+      await screen.findByText(
+        'This answer failed: model provider rejected the call',
+      ),
+    ).toHaveAttribute('role', 'alert');
+    expect(answerStatus()).toHaveTextContent('Answer failed');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain(
+        'model provider rejected the call',
+      ),
     );
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/answer',
@@ -471,7 +660,13 @@ describe('AskScreen', () => {
     });
 
     expect(await screen.findByText('Partial answer')).toBeInTheDocument();
-    expect(await screen.findByRole('alert')).toHaveTextContent('generation failed');
+    expect(
+      await screen.findByText('This answer failed: generation failed'),
+    ).toHaveAttribute('role', 'alert');
+    expect(answerStatus()).toHaveTextContent('Answer failed');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain('generation failed'),
+    );
   });
 
   it('opens the cited Chunk and its Document when a source is clicked', async () => {
@@ -577,6 +772,7 @@ describe('AskScreen', () => {
     await ask(user);
 
     await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
+    expect(toastMessages()).toEqual([]);
   });
 
   it('signs out from the header', async () => {
@@ -853,6 +1049,24 @@ describe('AskScreen', () => {
     expect(inset).not.toHaveClass('pr-(--source-panel-width)');
   });
 
+  it('closes the phone source sheet with Escape and returns focus to the chip', async () => {
+    stubMobileViewport();
+    const user = await renderAnsweredSources();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+
+    await user.click(chip);
+    expect(
+      await screen.findByRole('dialog', { name: 'Source 1' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(chip).toHaveFocus();
+  });
+
   it('creates one Conversation and asks every question in it', async () => {
     const firstStream = sseResponse();
     const secondStream = sseResponse();
@@ -1080,8 +1294,16 @@ describe('AskScreen', () => {
 
     await ask(user);
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Conversation store unavailable.',
+    expect(
+      await screen.findByText(
+        'This answer failed: Conversation store unavailable.',
+      ),
+    ).toHaveAttribute('role', 'alert');
+    expect(answerStatus()).toHaveTextContent('Answer failed');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain(
+        'Conversation store unavailable.',
+      ),
     );
     expect(answerCalls(fetchMock)).toHaveLength(0);
   });
@@ -1599,7 +1821,7 @@ describe('AskScreen', () => {
       screen.queryByRole('heading', { name: 'A question?' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText('Ask a question about the Documents you can read.'),
+      screen.getByRole('heading', { name: 'Ask your Documents' }),
     ).toBeInTheDocument();
     expect(entry).not.toHaveAttribute('data-active', 'true');
     expect(storedConversationList()).toEqual([
@@ -1747,11 +1969,12 @@ describe('AskScreen', () => {
     await ask(user, 'What is the rate?');
 
     expect(await screen.findByText(CONVERSATION_GONE_NOTICE)).toBeInTheDocument();
+    expect(toastMessages()).toEqual([]);
     expect(
       screen.queryByRole('heading', { name: 'What is the rate?' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText('Ask a question about the Documents you can read.'),
+      screen.getByRole('heading', { name: 'Ask your Documents' }),
     ).toBeInTheDocument();
     expect(storedConversationList()).toEqual([]);
 
@@ -1854,8 +2077,609 @@ describe('AskScreen', () => {
       screen.queryByRole('heading', { name: 'What is the rate?' }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText('Ask a question about the Documents you can read.'),
+      screen.getByRole('heading', { name: 'Ask your Documents' }),
     ).toBeInTheDocument();
     expect(storedConversationList()).toEqual([]);
+  });
+
+  it('shows a skeleton and a hidden Searching label before the first token', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    const article = document.querySelector('article');
+    expect(article).toHaveAttribute('aria-busy', 'true');
+    expect(answerStatus()).toHaveTextContent('Searching…');
+    expect(screen.getAllByText('Searching…').length).toBeGreaterThanOrEqual(1);
+    expect(
+      article?.querySelectorAll('[data-slot="skeleton"]').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'Hello' }, 2));
+    });
+
+    expect(answerStatus()).toHaveTextContent('Searching…');
+    expect(
+      article?.querySelectorAll('[data-slot="skeleton"]').length,
+    ).toBe(0);
+    expect(article).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => {
+      stream.send(sseFrame('done', { answer: 'Hello', finish_reason: 'stop' }, 3));
+    });
+
+    expect(answerStatus()).toHaveTextContent('Answer ready');
+    expect(article).toHaveAttribute('aria-busy', 'false');
+  });
+
+  it('shows a streaming cursor while streaming and removes it on done', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'Still writing' }, 2));
+    });
+
+    const cursor = document.querySelector('[data-streaming-cursor]');
+    expect(cursor).not.toBeNull();
+    expect(cursor).toHaveAttribute('aria-hidden', 'true');
+
+    await act(async () => {
+      stream.send(sseFrame('done', { answer: 'Finished.', finish_reason: 'stop' }, 3));
+    });
+
+    expect(document.querySelector('[data-streaming-cursor]')).toBeNull();
+  });
+
+  it('offers example questions that fill the question without sending it', async () => {
+    const fetchMock = stubApiFetch();
+    const user = userEvent.setup();
+    renderAsk();
+
+    expect(
+      screen.getByRole('heading', { name: 'Ask your Documents' }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: EXAMPLE_QUESTIONS[0] }),
+    );
+
+    const textarea = screen.getByLabelText('Question');
+    expect(textarea).toHaveValue(EXAMPLE_QUESTIONS[0]);
+    expect(textarea).toHaveFocus();
+    expect(answerCalls(fetchMock)).toHaveLength(0);
+    expect(conversationPosts(fetchMock)).toHaveLength(0);
+  });
+
+  it('shows an error toast with Retry and asks the same question once', async () => {
+    const streams = [sseResponse(), sseResponse()];
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      const stream = streams[answers];
+      answers += 1;
+      return Promise.resolve(stream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What is the rate?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      streams[0].send(sseFrame('error', { message: 'generation failed' }, 2));
+    });
+
+    expect(
+      await screen.findByText('This answer failed: generation failed'),
+    ).toHaveAttribute('role', 'alert');
+    expect(answerStatus()).toHaveTextContent('Answer failed');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain('generation failed'),
+    );
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(2);
+
+    await user.click(toastRetry());
+
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    const [, init] = answerCalls(fetchMock)[1] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      query: 'What is the rate?',
+      conversation_id: 'conversation-1',
+    });
+    expect(
+      screen.getAllByRole('heading', { name: 'What is the rate?' }),
+    ).toHaveLength(2);
+
+    await act(async () => {
+      streams[1].close();
+    });
+  });
+
+  it('does nothing when Retry is pressed while another answer streams', async () => {
+    const streams = [sseResponse(), sseResponse()];
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      const stream = streams[answers];
+      answers += 1;
+      return Promise.resolve(stream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'First question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      streams[0].send(sseFrame('error', { message: 'generation failed' }, 2));
+    });
+
+    await ask(user, 'Second question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    await user.click(toastRetry());
+
+    expect(answerCalls(fetchMock)).toHaveLength(2);
+
+    await act(async () => {
+      streams[1].close();
+    });
+  });
+
+  it('keeps the failed message and Retry after the toast closes', async () => {
+    const streams = [sseResponse(), sseResponse()];
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      const stream = streams[answers];
+      answers += 1;
+      return Promise.resolve(stream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What is the rate?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      streams[0].send(sseFrame('error', { message: 'generation failed' }, 2));
+    });
+    expect(
+      await screen.findByText('This answer failed: generation failed'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+
+    toast.dismiss();
+    await waitFor(() => expect(toastMessages()).toEqual([]));
+
+    expect(
+      screen.getByText('This answer failed: generation failed'),
+    ).toBeInTheDocument();
+    const article = document.querySelector('article');
+    await user.click(
+      within(article as HTMLElement).getByRole('button', { name: 'Retry' }),
+    );
+
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    const [, init] = answerCalls(fetchMock)[1] as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      query: 'What is the rate?',
+      conversation_id: 'conversation-1',
+    });
+
+    await act(async () => {
+      streams[1].close();
+    });
+  });
+
+  it('shows one toast when a failed turn settles again', async () => {
+    await renderFailedAnswer('generation failed');
+
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain('generation failed'),
+    );
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+    expect(toastMessages()[0]).not.toContain(
+      'The answer stream ended before it finished.',
+    );
+    expect(
+      screen.getByText('This answer failed: generation failed'),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    expect(toastMessages()).toHaveLength(1);
+    expect(toastMessages()[0]).toContain('generation failed');
+  });
+
+  it('dismisses a failure toast when a new Conversation starts', async () => {
+    const { user } = await renderFailedAnswer();
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+
+    await user.click(
+      screen.getAllByRole('button', { name: 'New conversation' })[0],
+    );
+
+    await waitFor(() => expect(toastMessages()).toEqual([]));
+  });
+
+  it('dismisses a failure toast when a Conversation is reopened', async () => {
+    seedStoredConversation('conversation-b', 'Earlier question?');
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/conversations/conversation-b') {
+        return Promise.resolve(
+          jsonResponse({
+            success: true,
+            data: {
+              id: 'conversation-b',
+              created_at: '2026-01-01T00:00:00Z',
+              turns: [
+                {
+                  seq: 1,
+                  question: 'Earlier question?',
+                  answer: 'Earlier answer.',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      stream.send(sseFrame('error', { message: 'generation failed' }, 2));
+    });
+    await screen.findByText('This answer failed: generation failed');
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Earlier question?' }),
+    );
+
+    expect(await screen.findByText('Earlier answer.')).toBeInTheDocument();
+    await waitFor(() => expect(toastMessages()).toEqual([]));
+  });
+
+  it('does not replay a failure toast after the screen unmounts', async () => {
+    const first = await renderFailedAnswer();
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+
+    first.unmount();
+    renderAsk();
+
+    await waitFor(() =>
+      expect(screen.queryByText('generation failed')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('shows no failure toast when the stream fails after unmount', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    const view = renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    expect(
+      await screen.findByRole('button', { name: 'Stop' }),
+    ).toBeInTheDocument();
+
+    view.unmount();
+    await act(async () => {
+      stream.send(sseFrame('error', { message: 'late failure' }, 2));
+    });
+    renderAsk();
+
+    await waitFor(() =>
+      expect(screen.queryByText('late failure')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('replaces a failure toast when another answer fails', async () => {
+    const streams = [sseResponse(), sseResponse()];
+    let answers = 0;
+    const fetchMock = stubApiFetch((url) => {
+      if (url !== '/api/answer') return undefined;
+      const stream = streams[answers];
+      answers += 1;
+      return Promise.resolve(stream.response);
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'First question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      streams[0].send(sseFrame('error', { message: 'first failure' }, 2));
+    });
+    await screen.findByText('This answer failed: first failure');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain('first failure'),
+    );
+
+    await ask(user, 'Second question?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(2));
+    await act(async () => {
+      streams[1].send(sseFrame('error', { message: 'second failure' }, 2));
+    });
+
+    await screen.findByText('This answer failed: second failure');
+    await waitFor(() => expect(toastMessages()).toHaveLength(1));
+    expect(toastMessages()[0]).toContain('second failure');
+    expect(toastMessages()[0]).not.toContain('first failure');
+  });
+
+  it('shows a failed marker and a toast when the stream ends before done', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.close();
+    });
+
+    expect(
+      await screen.findByText(
+        'This answer failed: The answer stream ended before it finished.',
+      ),
+    ).toHaveAttribute('role', 'alert');
+    expect(answerStatus()).toHaveTextContent('Answer failed');
+    await waitFor(() =>
+      expect(toastMessages().join(' ')).toContain(
+        'The answer stream ended before it finished.',
+      ),
+    );
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(2);
+  });
+
+  it('copies the raw answer with its citation markers', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const user = await renderAnsweredSources();
+    stubClipboard(writeText);
+    const copy = await screen.findByRole('button', { name: 'Copy answer' });
+
+    await user.click(copy);
+
+    expect(writeText).toHaveBeenCalledWith('See [1, 2].');
+    expect(within(copy).getByText('Copied')).toBeInTheDocument();
+    const firstStatus = copyStatus();
+    expect(firstStatus).toHaveTextContent('Copied');
+
+    await user.click(copy);
+
+    expect(writeText).toHaveBeenCalledTimes(2);
+    const secondStatus = copyStatus();
+    expect(secondStatus).not.toBe(firstStatus);
+    expect(secondStatus).toHaveTextContent('Copied');
+  });
+
+  it('shows a toast when the answer cannot be copied', async () => {
+    const user = await renderAnsweredSources();
+    stubClipboard(vi.fn().mockRejectedValue(new Error('clipboard blocked')));
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Copy answer' }),
+    );
+
+    expect(
+      await screen.findByText('Could not copy the answer.'),
+    ).toBeInTheDocument();
+  });
+
+  it('has no Copy button while streaming or after a stop', async () => {
+    stubApiFetch((url, init) => {
+      if (url !== '/api/answer') return undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    expect(
+      await screen.findByRole('button', { name: 'Stop' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Copy answer' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Copy answer' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('has no Copy button on an errored turn', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+    await act(async () => {
+      stream.send(sseFrame('error', { message: 'generation failed' }, 2));
+    });
+
+    expect(
+      await screen.findByText('This answer failed: generation failed'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Copy answer' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('has no Copy button on a withheld turn', async () => {
+    seedStoredConversation('conversation-1', 'What is the rate?');
+    stubApiFetch((url) =>
+      url === '/api/conversations/conversation-1'
+        ? Promise.resolve(
+            jsonResponse({
+              success: true,
+              data: {
+                id: 'conversation-1',
+                created_at: '2026-01-01T00:00:00Z',
+                turns: [
+                  {
+                    seq: 1,
+                    question: 'What is the rate?',
+                    answer: '',
+                    withheld: true,
+                    created_at: '2026-01-01T00:00:00Z',
+                  },
+                ],
+              },
+            }),
+          )
+        : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await user.click(
+      await screen.findByRole('button', { name: 'What is the rate?' }),
+    );
+
+    expect(
+      await screen.findByText(
+        'This answer is withheld because you can no longer read one of its sources.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Copy answer' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('opens the source panel from the keyboard and Escape returns focus to the chip', async () => {
+    const user = await renderOneSourceAnswer();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+
+    chip.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByRole('dialog', { name: 'Source 1' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(chip).toHaveFocus();
+  });
+
+  it('keeps the source panel open when Escape closes the Upload dialog', async () => {
+    const user = await renderOneSourceAnswer();
+    await user.click(await screen.findByRole('button', { name: 'Source 1' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Source 1' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Upload' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Upload a Document' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Upload a Document' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByRole('dialog', { name: 'Source 1' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Source 1' }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it('tabs from a chip to its source card and then the Copy button', async () => {
+    const user = await renderOneSourceAnswer();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+    const card = await screen.findByRole('button', {
+      name: 'Source 1: Tax Guide',
+    });
+    const copy = screen.getByRole('button', { name: 'Copy answer' });
+
+    chip.focus();
+    await user.tab();
+    expect(card).toHaveFocus();
+    await user.tab();
+    expect(copy).toHaveFocus();
+  });
+
+  it('opens the hover preview when a chip takes focus', async () => {
+    await renderOneSourceAnswer();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+
+    act(() => chip.focus());
+
+    const preview = await waitFor(() => {
+      const content = document.querySelector<HTMLElement>(
+        '[data-slot="hover-card-content"]',
+      );
+      expect(content).not.toBeNull();
+      return content as HTMLElement;
+    });
+    expect(within(preview).getByText('Tax Guide')).toBeInTheDocument();
+  });
+
+  it('reaches the source panel Close button with Tab on desktop', async () => {
+    const user = await renderOneSourceAnswer();
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+
+    chip.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: 'Source 1' });
+    const close = within(dialog).getByRole('button', { name: 'Close' });
+
+    let reached = false;
+    for (let step = 0; step < 12 && !reached; step += 1) {
+      await user.tab();
+      reached = document.activeElement === close;
+    }
+
+    expect(reached).toBe(true);
   });
 });

@@ -20,6 +20,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from './ui/sheet';
+import { LoadingSkeleton } from './ui/loading-skeleton';
 
 interface ChunkPanelProps {
   apiKey: string;
@@ -133,7 +134,17 @@ export function ChunkPanel({
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6">
           {chunk.loading && (
-            <p className="text-sm text-muted-foreground">Loading source…</p>
+            <LoadingSkeleton
+              label="Loading source…"
+              className="space-y-3"
+              lines={[
+                'h-5 w-48',
+                'h-3 w-16',
+                'h-3 w-full',
+                'h-3 w-5/6',
+                'h-3 w-2/3',
+              ]}
+            />
           )}
           {chunk.error && !isUnauthorized(chunk.error) ? (
             <p className="text-sm text-destructive" role="alert">
@@ -142,13 +153,18 @@ export function ChunkPanel({
           ) : null}
           {chunk.data && (
             <div className="space-y-3">
-              <p className="font-medium">
-                {sourceDocument.data
-                  ? documentHeading(sourceDocument.data)
-                  : sourceDocument.loading
-                    ? 'Loading Document…'
-                    : 'Document details unavailable.'}
-              </p>
+              <div className="font-medium">
+                {sourceDocument.data ? (
+                  documentHeading(sourceDocument.data)
+                ) : sourceDocument.loading ? (
+                  <LoadingSkeleton
+                    label="Loading Document…"
+                    lines={['h-4 w-40']}
+                  />
+                ) : (
+                  'Document details unavailable.'
+                )}
+              </div>
               <p className="text-sm text-muted-foreground">Chunk {chunk.data.seq}</p>
               {chunk.data.context_header && (
                 <p className="text-sm text-muted-foreground italic">
@@ -171,7 +187,10 @@ export function ChunkPanel({
                       ) : figure.status === 'missing' ? (
                         <p className="text-sm text-muted-foreground italic">Figure not available</p>
                       ) : (
-                        <p className="text-sm text-muted-foreground">Loading Figure…</p>
+                        <LoadingSkeleton
+                          label="Loading Figure…"
+                          lines={['h-24 w-40']}
+                        />
                       )}
                       {figure.alt && (
                         <figcaption className="mt-1 text-xs text-muted-foreground">
