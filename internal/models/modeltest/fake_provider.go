@@ -90,10 +90,12 @@ type rule struct {
 	reply Reply
 }
 
-// failure is n queued answers with status.
+// failure is n queued answers with status and the body to write. An empty
+// body uses the default scripted-failure message.
 type failure struct {
 	status int
 	n      int
+	body   string
 }
 
 // Request is one request an endpoint received.
@@ -156,9 +158,16 @@ func (p *FakeProvider) Script(match Match, replies ...Reply) {
 // order, so FailNext(e, 429, 1) then FailNext(e, 500, 1) fails with 429,
 // then 500, then answers.
 func (p *FakeProvider) FailNext(e Endpoint, status, n int) {
+	p.FailNextBody(e, status, n, "")
+}
+
+// FailNextBody is FailNext with a body a test chooses. A vendor error body
+// can echo the request, so a test puts a marker here and asserts no span or
+// log carries it.
+func (p *FakeProvider) FailNextBody(e Endpoint, status, n int, body string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.failures[e] = append(p.failures[e], failure{status: status, n: n})
+	p.failures[e] = append(p.failures[e], failure{status: status, n: n, body: body})
 }
 
 // Delay makes every request to e wait d before it is answered, so a test can
@@ -235,11 +244,14 @@ func (p *FakeProvider) serve(e Endpoint, h func(w http.ResponseWriter, body []by
 		}
 		p.mu.Lock()
 		p.requests[e] = append(p.requests[e], Request{Header: req.Header.Clone(), Body: body})
-		status := p.takeFailure(e)
+		status, failureBody := p.takeFailure(e)
 		delay := p.delays[e]
 		p.mu.Unlock()
 		if status != 0 {
-			writeError(w, status, fmt.Sprintf("modeltest: scripted failure %d", status))
+			if failureBody == "" {
+				failureBody = fmt.Sprintf("modeltest: scripted failure %d", status)
+			}
+			writeError(w, status, failureBody)
 			return
 		}
 		if delay > 0 {
@@ -259,18 +271,19 @@ func (p *FakeProvider) serve(e Endpoint, h func(w http.ResponseWriter, body []by
 	}
 }
 
-// takeFailure pops one queued failure for e, or returns 0. p.mu is held.
-func (p *FakeProvider) takeFailure(e Endpoint) int {
+// takeFailure pops one queued failure for e, or returns 0 and the empty body.
+// p.mu is held.
+func (p *FakeProvider) takeFailure(e Endpoint) (int, string) {
 	q := p.failures[e]
 	if len(q) == 0 {
-		return 0
+		return 0, ""
 	}
-	status := q[0].status
+	status, body := q[0].status, q[0].body
 	if q[0].n--; q[0].n <= 0 {
 		q = q[1:]
 	}
 	p.failures[e] = q
-	return status
+	return status, body
 }
 
 // generate takes the next reply of the first script that matches prompt,

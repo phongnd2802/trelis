@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -34,6 +35,7 @@ func authenticate(authn interfaces.AuthService) func(http.Handler) http.Handler 
 				return
 			}
 			recordPrincipal(r.Context(), p)
+			tracing.TagPrincipal(r.Context(), p.ID.String())
 			next.ServeHTTP(w, r.WithContext(types.WithPrincipal(r.Context(), p)))
 		})
 	}

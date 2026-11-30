@@ -222,6 +222,12 @@ type trelis struct {
 	taskQueue string
 	// logs is everything the process wrote to stdout and stderr.
 	logs *syncBuffer
+	// cmd is the running process; stop signals it and waits for exit.
+	cmd *exec.Cmd
+	// exited carries the process's Wait result once, so stop and the
+	// end-of-test cleanup cannot both wait on it.
+	exited   chan error
+	stopOnce sync.Once
 }
 
 // listeningAddr returns the addr field of the JSON record Trelis logs once it
@@ -284,6 +290,7 @@ func startWithConfig(t *testing.T, configPath string, extraEnv ...string) *treli
 
 	cmd := exec.Command(deps.binary, "-config", configPath)
 	cmd.Env = tr.env
+	tr.cmd = cmd
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +305,7 @@ func startWithConfig(t *testing.T, configPath string, extraEnv ...string) *treli
 		t.Fatalf("start trelis: %v", err)
 	}
 	exited := make(chan error, 1)
+	tr.exited = exited
 	addr := make(chan string, 1)
 	var readers sync.WaitGroup
 	readers.Add(2)
@@ -327,16 +335,7 @@ func startWithConfig(t *testing.T, configPath string, extraEnv ...string) *treli
 		exited <- cmd.Wait()
 	}()
 	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case err := <-exited:
-			if err != nil {
-				t.Errorf("trelis exited with %v", err)
-			}
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			t.Errorf("trelis did not stop on SIGTERM")
-		}
+		tr.stop(t)
 		if t.Failed() {
 			t.Logf("trelis output:\n%s", logs.String())
 		}
@@ -352,6 +351,29 @@ func startWithConfig(t *testing.T, configPath string, extraEnv ...string) *treli
 		t.Fatalf("trelis not listening after %v:\n%s", bootTimeout, logs.String())
 	}
 	return tr
+}
+
+// stop sends SIGTERM and waits for the process to flush and exit. It is
+// idempotent, so a test that needs the exit before it asserts (the tracing
+// test flushes its exporter this way) can call it; the end-of-test cleanup
+// then does nothing.
+func (tr *trelis) stop(t *testing.T) {
+	t.Helper()
+	tr.stopOnce.Do(func() {
+		if tr.cmd == nil || tr.cmd.Process == nil {
+			return
+		}
+		_ = tr.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case err := <-tr.exited:
+			if err != nil {
+				t.Errorf("trelis exited with %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			_ = tr.cmd.Process.Kill()
+			t.Errorf("trelis did not stop on SIGTERM")
+		}
+	})
 }
 
 // logContains reports whether this Trelis's output contains s.

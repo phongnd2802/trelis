@@ -49,7 +49,9 @@ func TestAnAgentTurnStopsWhenItsStreamEnds(t *testing.T) {
 	answerID := svc.streams.start(owner)
 	turn := &endlessAgentTurn{}
 
-	svc.generateAgent(ctx, answerID, owner, turn, nil, &types.AnswerRequest{})
+	if err := svc.generateAgent(ctx, answerID, owner, turn, nil, &types.AnswerRequest{}); err == nil {
+		t.Error("generateAgent = nil, want the failure that ended the stream")
+	}
 
 	if !turn.cancelled {
 		t.Fatalf("the turn emitted %d events and was never cancelled", turn.emitted)

@@ -28,6 +28,39 @@ func TestRetryDoRetriesWorthwhileFailures(t *testing.T) {
 	}
 }
 
+func TestRetryDoCallReportsOnlyRetries(t *testing.T) {
+	fail := &HTTPError{StatusCode: http.StatusInternalServerError}
+	r := Retry{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond}
+	var seen []int
+	sends := 0
+	attempts, err := r.DoCall(context.Background(), func(attempt int) {
+		seen = append(seen, attempt)
+	}, func(context.Context) error {
+		if sends++; sends < 3 {
+			return fail
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("DoCall: %v", err)
+	}
+	if attempts != 3 {
+		t.Errorf("attempts = %d, want 3", attempts)
+	}
+	if want := []int{2, 3}; len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] {
+		t.Errorf("onRetry saw %v, want %v", seen, want)
+	}
+
+	called := false
+	if _, err := r.DoCall(context.Background(), func(int) { called = true },
+		func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("DoCall on the first attempt: %v", err)
+	}
+	if called {
+		t.Error("onRetry ran before the first attempt, want retries only")
+	}
+}
+
 func TestRetryDoWithAttemptsCountsTheSends(t *testing.T) {
 	fail := &HTTPError{StatusCode: http.StatusInternalServerError}
 	r := Retry{MaxAttempts: 4, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond}

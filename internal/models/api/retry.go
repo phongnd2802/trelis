@@ -49,6 +49,13 @@ func (r Retry) Do(ctx context.Context, send func(context.Context) error) error {
 // one, and never more than MaxAttempts. One model call logs its retries from
 // this count instead of inferring them.
 func (r Retry) DoWithAttempts(ctx context.Context, send func(context.Context) error) (int, error) {
+	return r.DoCall(ctx, nil, send)
+}
+
+// DoCall is DoWithAttempts, calling onRetry before every retry, with the
+// attempt number the retry will be. It is not called before the first attempt.
+// onRetry may be nil.
+func (r Retry) DoCall(ctx context.Context, onRetry func(attempt int), send func(context.Context) error) (int, error) {
 	r = r.clamped()
 	var last error
 	for attempt := 1; attempt <= r.MaxAttempts; attempt++ {
@@ -62,6 +69,9 @@ func (r Retry) DoWithAttempts(ctx context.Context, send func(context.Context) er
 			if err := wait(ctx, d); err != nil {
 				return attempt - 1, err
 			}
+		}
+		if attempt > 1 && onRetry != nil {
+			onRetry(attempt)
 		}
 		err := send(ctx)
 		if err == nil {

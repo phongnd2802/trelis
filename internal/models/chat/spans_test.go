@@ -1,0 +1,306 @@
+package chat
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel/codes"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/phongnd2802/trelis/internal/config"
+	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/models/api"
+	"github.com/phongnd2802/trelis/internal/models/modeltest"
+	"github.com/phongnd2802/trelis/internal/tracing/spantest"
+	"github.com/phongnd2802/trelis/internal/types"
+)
+
+func spanRole(t *testing.T, provider *modeltest.FakeProvider) config.ChatRole {
+	t.Helper()
+	return config.ChatRole{
+		Protocol: api.APIOpenAICompletions,
+		Endpoint: config.Endpoint{
+			BaseURL: provider.URL(),
+			Model:   "test-chat",
+			Price: config.Price{
+				InputPerMillion:  float64Ptr(0.15),
+				OutputPerMillion: float64Ptr(0.6),
+			},
+		},
+	}
+}
+
+func float64Ptr(v float64) *float64 { return &v }
+
+func TestAChatCallIsOneSpanWithItsUsageAndCost(t *testing.T) {
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{
+		Text:  "answer",
+		Usage: modeltest.Usage{Input: 1000, Output: 500},
+	})
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "prompt-content-marker"}}, nil); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	ended := spans[0]
+	if ended.Name() != "chat test-chat" {
+		t.Errorf("span name = %q, want chat test-chat", ended.Name())
+	}
+	for key, want := range map[string]any{
+		"trelis.model.role":          "chat",
+		"gen_ai.request.model":       "test-chat",
+		"gen_ai.operation.name":      "chat",
+		"langfuse.observation.type":  "generation",
+		"gen_ai.usage.input_tokens":  int64(1000),
+		"gen_ai.usage.output_tokens": int64(500),
+		"gen_ai.usage.cost":          0.00045,
+		"trelis.model.attempts":      int64(1),
+	} {
+		value, ok := spantest.Attribute(ended, key)
+		if !ok {
+			t.Errorf("span has no %s", key)
+			continue
+		}
+		if got := value.AsInterface(); got != want {
+			t.Errorf("%s = %v, want %v", key, got, want)
+		}
+	}
+	spantest.AssertNoContent(t, spans, "prompt-content-marker")
+}
+
+func TestAChatStreamIsOneSpanThatEndsWithItsUsage(t *testing.T) {
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{
+		Text:  "streamed answer",
+		Usage: modeltest.Usage{Input: 12, Output: 7},
+	})
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "prompt-content-marker"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	for range stream {
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	ended := spans[0]
+	if ended.Status().Code.String() != "Unset" {
+		t.Errorf("status = %v, want unset for a healthy stream", ended.Status())
+	}
+	for key, want := range map[string]any{
+		"gen_ai.usage.input_tokens":  int64(12),
+		"gen_ai.usage.output_tokens": int64(7),
+	} {
+		value, ok := spantest.Attribute(ended, key)
+		if !ok || value.AsInterface() != want {
+			t.Errorf("%s = %v (present %v), want %v", key, value.AsInterface(), ok, want)
+		}
+	}
+}
+
+func TestAnAbandonedChatStreamEndsItsSpanInError(t *testing.T) {
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "streamed answer"})
+	release := make(chan struct{})
+	provider.StreamHold(release)
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := c.ChatStream(ctx, []Message{{Role: "user", Content: "prompt-content-marker"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	// Read the first text chunk the provider sends before its hold, then
+	// abandon the stream.
+	select {
+	case <-stream:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream produced no first chunk")
+	}
+	cancel()
+	close(release)
+	for range stream {
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	if got := spans[0].Status().Description; got != "canceled" {
+		t.Errorf("status description = %q, want canceled", got)
+	}
+	spantest.AssertNoContent(t, spans, "prompt-content-marker")
+}
+
+// controlledStreamChat serves a stream the test writes, so it can cancel the
+// context after the Done chunk was forwarded but before the inner channel
+// closes.
+type controlledStreamChat struct {
+	stream chan types.StreamResponse
+}
+
+func (c *controlledStreamChat) Chat(context.Context, []Message, *ChatOptions) (*types.ChatResponse, error) {
+	return nil, errors.New("controlledStreamChat: Chat is not used")
+}
+
+func (c *controlledStreamChat) ChatStream(context.Context, []Message, *ChatOptions) (<-chan types.StreamResponse, error) {
+	return c.stream, nil
+}
+
+func (c *controlledStreamChat) GetModelName() string { return "test-chat" }
+
+func TestAFinishedStreamIsNotRecordedAsCanceled(t *testing.T) {
+	recorder := spantest.Capture(t)
+	core, logs := observer.New(zap.InfoLevel)
+	ctx, cancel := context.WithCancel(logger.WithContext(context.Background(), zap.New(core)))
+	defer cancel()
+
+	inner := &controlledStreamChat{stream: make(chan types.StreamResponse)}
+	c := &loggingChat{
+		role:     "chat",
+		protocol: api.APIOpenAICompletions,
+		inner:    inner,
+	}
+	stream, err := c.ChatStream(ctx, []Message{{Role: "user", Content: "prompt-content-marker"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	usage := types.TokenUsage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}
+	inner.stream <- types.StreamResponse{
+		ResponseType: types.ResponseTypeAnswer,
+		Done:         true,
+		Usage:        &usage,
+		FinishReason: "stop",
+	}
+	select {
+	case chunk, ok := <-stream:
+		if !ok || !chunk.Done {
+			t.Fatalf("first chunk = %+v (open %v), want the Done chunk", chunk, ok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream produced no Done chunk")
+	}
+	// The answer service receives Done and cancels; the inner channel closes a
+	// moment later. That cancellation must not turn a finished call into a
+	// canceled one.
+	cancel()
+	close(inner.stream)
+	for range stream {
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	if got := spans[0].Status().Code; got != codes.Unset {
+		t.Errorf("span status = %v, want unset for a finished stream", got)
+	}
+	for key, want := range map[string]any{
+		"gen_ai.usage.input_tokens":  int64(3),
+		"gen_ai.usage.output_tokens": int64(4),
+	} {
+		value, ok := spantest.Attribute(spans[0], key)
+		if !ok || value.AsInterface() != want {
+			t.Errorf("%s = %v (present %v), want %v", key, value.AsInterface(), ok, want)
+		}
+	}
+
+	entries := logs.FilterMessage("model call").All()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d model-call lines, want 1", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["status"] != "ok" {
+		t.Errorf("log status = %v, want ok", fields["status"])
+	}
+	if fields["input_tokens"] != int64(3) || fields["output_tokens"] != int64(4) {
+		t.Errorf("log usage = %v/%v, want 3/4", fields["input_tokens"], fields["output_tokens"])
+	}
+}
+
+func TestAThinkingDoneMarkerDoesNotFinishTheStream(t *testing.T) {
+	recorder := spantest.Capture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	inner := &controlledStreamChat{stream: make(chan types.StreamResponse)}
+	c := &loggingChat{
+		role:     "chat",
+		protocol: api.APIOpenAICompletions,
+		inner:    inner,
+	}
+	stream, err := c.ChatStream(ctx, []Message{{Role: "user", Content: "prompt"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	inner.stream <- types.StreamResponse{ResponseType: types.ResponseTypeThinking, Done: true}
+	select {
+	case <-stream:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream produced no thinking-done chunk")
+	}
+	cancel()
+	close(inner.stream)
+	for range stream {
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	if got := spans[0].Status().Description; got != "canceled" {
+		t.Errorf("status description = %q, want canceled after a thinking-done marker", got)
+	}
+}
+
+func TestAChatFailureSpanCarriesNoContent(t *testing.T) {
+	provider := modeltest.NewFakeProvider(t)
+	provider.FailNextBody(modeltest.ChatCompletions, 500, 1, "vendor-body-marker")
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "prompt-content-marker"}}, nil); err == nil {
+		t.Fatal("Chat succeeded against a failing provider")
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	ended := spans[0]
+	if got := ended.Status().Description; got != "provider_error" {
+		t.Errorf("status description = %q, want provider_error", got)
+	}
+	if value, ok := spantest.Attribute(ended, "http.response.status_code"); !ok || value.AsInt64() != 500 {
+		t.Errorf("http.response.status_code = %v (present %v), want 500", value.AsInterface(), ok)
+	}
+	spantest.AssertNoContent(t, spans, "prompt-content-marker", "vendor-body-marker")
+}

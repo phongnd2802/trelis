@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -367,7 +369,7 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 // becomes the tool message; any other error ends the answer.
 func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	gate interfaces.ToolApprovalGate, observe func(types.AgentEvent),
-) error {
+) (runErr error) {
 	arguments := argumentsJSON(call.Function.Arguments)
 	notify(observe, types.AgentEvent{Type: types.AnswerEventToolCall, Data: types.AnswerToolCallEvent{
 		Step: t.step, CallID: call.ID, Tool: call.Function.Name, Arguments: arguments,
@@ -375,15 +377,46 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 
 	start := time.Now()
 	tool, ok := t.registry.Lookup(call.Function.Name)
+	// The span is named "tool", never the name the model emitted: an unknown
+	// tool's name is arbitrary completion text. A registered tool's name and
+	// the MCP server that offers it are config data, so they may be recorded;
+	// the arguments and the result never reach the span.
+	attributes := make([]attribute.KeyValue, 0, 3)
+	if ok {
+		toolKind := "built-in"
+		if requiresApproval(tool) {
+			toolKind = "external"
+		}
+		attributes = append(attributes,
+			attribute.String("trelis.tool.kind", toolKind),
+			attribute.String("trelis.tool.name", call.Function.Name),
+		)
+		if toolKind == "external" {
+			if server, _, found := strings.Cut(call.Function.Name, "__"); found {
+				attributes = append(attributes, attribute.String("trelis.tool.mcp_server", server))
+			}
+		}
+	}
+	ctx, span := tracing.Start(ctx, "tool", attributes...)
+	outcome := "ok"
 	var (
 		result        *types.AgentToolResult
 		callErr       error
 		blockedReason string
 	)
+	defer func() {
+		span.SetAttributes(attribute.String("trelis.tool.outcome", outcome))
+		if blockedReason != "" {
+			span.SetAttributes(attribute.String("trelis.tool.blocked_reason", blockedReason))
+		}
+		tracing.End(span, runErr)
+	}()
 	switch {
 	case !ok:
+		outcome = "unavailable"
 		callErr = &types.AgentToolError{Message: fmt.Sprintf("tool %q is not available", call.Function.Name)}
 	case requiresApproval(tool) && t.blocked:
+		outcome = "blocked"
 		blockedReason = types.TraceBlockedRestrictedDocument
 		logger.Ctx(ctx).Info("agent tool call blocked",
 			zap.String("tool", call.Function.Name),
@@ -394,6 +427,9 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 		result, callErr = t.approvedToolCall(ctx, tool, call, arguments, gate, observe)
 	default:
 		result, callErr = t.callTool(ctx, tool, arguments)
+	}
+	if callErr != nil && outcome == "ok" {
+		outcome = "error"
 	}
 	duration := time.Since(start)
 	t.trace = append(t.trace, types.TraceStep{

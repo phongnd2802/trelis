@@ -38,6 +38,36 @@ type Endpoint struct {
 	Model   string `mapstructure:"model"`
 	// APIKey is sent as a bearer token; empty sends none.
 	APIKey string `mapstructure:"api_key"`
+	// Price is the optional cost table a model-call span reports. Unset means
+	// no cost attribute; a backend may still infer one from the model name.
+	Price Price `mapstructure:"price"`
+}
+
+// Price is a role's cost in USD per one million tokens. Each side is
+// optional, so a role can price only what a provider bills (embeddings have
+// no output tokens). A nil pointer means that side is not configured, which
+// is different from a configured price of zero.
+type Price struct {
+	InputPerMillion  *float64 `mapstructure:"input_per_million"`
+	OutputPerMillion *float64 `mapstructure:"output_per_million"`
+}
+
+// Configured reports whether the role has any price to report.
+func (p Price) Configured() bool {
+	return p.InputPerMillion != nil || p.OutputPerMillion != nil
+}
+
+// Cost is the USD cost of input and output tokens at the configured prices.
+// A side without a price costs nothing, so a partial table still reports the
+// side it knows.
+func (p Price) Cost(inputTokens, outputTokens int) (input, output, total float64) {
+	if p.InputPerMillion != nil {
+		input = *p.InputPerMillion * float64(inputTokens) / 1_000_000
+	}
+	if p.OutputPerMillion != nil {
+		output = *p.OutputPerMillion * float64(outputTokens) / 1_000_000
+	}
+	return input, output, input + output
 }
 
 // ChatRole is a role served by a chat model.
@@ -101,11 +131,14 @@ func init() {
 }
 
 // registerEndpoint adds the endpoint keys under key to the defaults, so env
-// variables can set a role the YAML file leaves out.
+// variables can set a role the YAML file leaves out. The price keys default
+// to nil, so an absent price stays distinguishable from 0.
 func registerEndpoint(key string) {
 	for _, k := range []string{"base_url", "model", "api_key"} {
 		defaults[key+"."+k] = ""
 	}
+	defaults[key+".price.input_per_million"] = nil
+	defaults[key+".price.output_per_million"] = nil
 }
 
 // Configured reports whether the role names a provider. An api_key alone
@@ -150,12 +183,14 @@ func (m *Models) validate() []error {
 	return errs
 }
 
-// validate checks a configured endpoint under key.
+// validate checks a configured endpoint under key. A price is validated even
+// for an unconfigured role: it is a config value of its own and a negative one
+// is a mistake wherever it appears.
 func (e Endpoint) validate(key string) []error {
+	errs := e.Price.validate(key + ".price")
 	if !e.Configured() {
-		return nil
+		return errs
 	}
-	var errs []error
 	if strings.TrimSpace(e.BaseURL) == "" {
 		errs = append(errs, fmt.Errorf("%s.base_url is required when %s.model is set", key, key))
 	} else if u, err := url.Parse(e.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -163,6 +198,21 @@ func (e Endpoint) validate(key string) []error {
 	}
 	if strings.TrimSpace(e.Model) == "" {
 		errs = append(errs, fmt.Errorf("%s.model is required when %s.base_url is set", key, key))
+	}
+	return errs
+}
+
+// validate checks that each configured side of the price is non-negative.
+// Zero is a price (a free role); only a negative or NaN value is refused.
+func (p Price) validate(key string) []error {
+	var errs []error
+	for name, value := range map[string]*float64{
+		"input_per_million":  p.InputPerMillion,
+		"output_per_million": p.OutputPerMillion,
+	} {
+		if value != nil && !(*value >= 0) {
+			errs = append(errs, fmt.Errorf("%s.%s must be at least 0, got %v", key, name, *value))
+		}
 	}
 	return errs
 }

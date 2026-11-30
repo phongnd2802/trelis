@@ -31,7 +31,10 @@ import (
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
+	"go.opentelemetry.io/otel"
 	"go.temporal.io/sdk/client"
+	teltrace "go.temporal.io/sdk/contrib/opentelemetry"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -52,6 +55,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/parser"
 	"github.com/phongnd2802/trelis/internal/router"
 	"github.com/phongnd2802/trelis/internal/secrets"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
@@ -247,6 +251,31 @@ func run(configPath string, args []string) (err error) {
 		return admin(ctx, principals, args[1:], os.Stdout)
 	}
 
+	// Tracing is installed before the Temporal client and workers: both read
+	// the global provider and propagator when they are built. A disabled
+	// configuration installs a no-op provider and opens no connection. The
+	// deferred flush runs after the workers stop, so spans from activities
+	// that finished during shutdown are still exported.
+	shutdownTracing, err := tracing.Setup(ctx, cfg.Tracing, cfg.Env)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+		defer cancel()
+		if err := shutdownTracing(flushCtx); err != nil {
+			// The exporter's error can carry a response body; the warning
+			// names the failure and nothing else.
+			logger.Ctx(ctx).Warn("tracing: flush failed")
+		}
+	}()
+	temporalTracing, err := teltrace.NewTracingInterceptor(teltrace.TracerOptions{
+		TextMapPropagator: otel.GetTextMapPropagator(),
+	})
+	if err != nil {
+		return fmt.Errorf("temporal tracing interceptor: %w", err)
+	}
+
 	graph, err := neo4j.NewDriver(cfg.Neo4j.URI(), neo4j.BasicAuth(cfg.Neo4j.User, cfg.Neo4j.Password, ""))
 	if err != nil {
 		return fmt.Errorf("neo4j: %w", err)
@@ -254,9 +283,10 @@ func run(configPath string, args []string) (err error) {
 	defer func() { _ = graph.Close(context.Background()) }()
 
 	temporal, err := client.NewLazyClient(client.Options{
-		HostPort:  cfg.Temporal.HostPort(),
-		Namespace: cfg.Temporal.Namespace,
-		Logger:    logger.NewTemporal(l),
+		HostPort:     cfg.Temporal.HostPort(),
+		Namespace:    cfg.Temporal.Namespace,
+		Logger:       logger.NewTemporal(l),
+		Interceptors: []interceptor.ClientInterceptor{temporalTracing},
 	})
 	if err != nil {
 		return fmt.Errorf("temporal: %w", err)
@@ -338,12 +368,12 @@ func run(configPath string, args []string) (err error) {
 		})), documentService)
 	stopIngestWorker := startWorker(ctx, "ingest", cfg.Temporal.TaskQueue, func() worker.Worker {
 		return ingest.NewWorker(temporal, cfg.Temporal.TaskQueue, cfg.Temporal.ModelTaskQueue,
-			cfg.Models.Embedding.BatchSize, ingestActivities)
+			cfg.Models.Embedding.BatchSize, ingestActivities, temporalTracing)
 	})
 	defer stopIngestWorker()
 	stopModelWorker := startWorker(ctx, "models", cfg.Temporal.ModelTaskQueue, func() worker.Worker {
 		return ingest.NewModelWorker(temporal, cfg.Temporal.ModelTaskQueue,
-			cfg.Temporal.ModelActivitiesPerSecond, ingestActivities)
+			cfg.Temporal.ModelActivitiesPerSecond, ingestActivities, temporalTracing)
 	})
 	defer stopModelWorker()
 	stopReconciler := startReconciler(ctx,
