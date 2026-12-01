@@ -317,3 +317,54 @@ How they were produced (2026-11-29, Trelis `b010fec`, harness 0.1.0, run
 - **Probes:** `adversarial setup` recorded one Chunk for each of the 10
   Documents through a canary search as its uploader. No Figure was
   recorded, because Trelis has no Figures route yet (#106).
+
+## `merge-peers/`: merge_peers on vs off (#273)
+
+One `trelis-eval chunking-ablation` run with two Chunking Variants, `merge_on`
+and `merge_off` (`merge-peers/variants.yaml`). Every other chunking setting
+is at its default: `strategy=auto`, `chunk_size=512`, `chunk_overlap=80`,
+`min_chunk_size=128`. Each variant ingested all 609 Benchmark Corpus
+Documents into its own throwaway Trelis and was scored on the stratified 500
+(441 scored, 59 skipped as null queries):
+
+| Config | Variant | Recall@5 | Recall@10 | MRR | nDCG@10 |
+|---|---|---|---|---|---|
+| bm25+dense | merge_off | 0.664 [0.635, 0.693] | 0.804 [0.781, 0.827] | 0.831 [0.802, 0.858] | 0.713 [0.691, 0.735] |
+| bm25+dense | merge_on | 0.666 [0.637, 0.695] | 0.807 [0.784, 0.829] | 0.829 [0.801, 0.857] | 0.713 [0.691, 0.736] |
+| bm25+dense+rerank | merge_off | 0.734 [0.708, 0.759] | 0.835 [0.814, 0.855] | 0.890 [0.867, 0.911] | 0.770 [0.750, 0.790] |
+| bm25+dense+rerank | merge_on | 0.734 [0.708, 0.759] | 0.835 [0.815, 0.855] | 0.890 [0.867, 0.912] | 0.770 [0.750, 0.789] |
+
+On MultiHop-RAG, merge_peers makes no measurable difference: every interval
+overlaps, and the ingest embedded almost the same text (1,624,016 tokens on
+vs 1,624,590 off). That is expected for this Corpus. Its news articles have
+few headings, so the recursive tier packs paragraphs up to `chunk_size`
+before the post-pass runs, and undersized Chunks remain only at the end of a
+Document. merge_peers stays on by default: it costs nothing here, and it
+removes fragments on structured Documents (many short sections, code and
+tables), which this Corpus does not exercise. `ablation-matrix.md` holds the
+full matrix.
+
+How they were produced (2026-12-02, Trelis `a7610f8`, harness 0.1.0):
+
+- **Stack:** one isolated instance per variant (`IsolatedInstance`). Ingest
+  embeddings go through the proxy in passthrough; query embeddings and rerank
+  calls are recorded. The embedding role is the dev stack's OpenRouter model,
+  and rerank is `cohere/rerank-5-fast`.
+- **Command:**
+
+  ```sh
+  uv run --project eval trelis-eval chunking-ablation \
+    --variants eval/baselines/merge-peers/variants.yaml \
+    --golden-set eval/data/multihop-rag/strat500-golden.jsonl \
+    --config bm25+dense --config bm25+dense+rerank \
+    --model-mode record --rerank \
+    --out eval/baselines/merge-peers
+  uv run --project eval trelis-eval report \
+    eval/baselines/merge-peers/*/bm25+dense.jsonl \
+    eval/baselines/merge-peers/*/bm25+dense+rerank.jsonl \
+    --out-dir eval/baselines/merge-peers
+  ```
+
+- **Cost:** about 1.62M embedding tokens per variant for the ingest. The
+  embedding model has no entry in `eval/prices.toml`, so the command printed
+  `unpriced`.
