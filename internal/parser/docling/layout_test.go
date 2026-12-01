@@ -3,6 +3,8 @@ package docling
 import (
 	"strings"
 	"testing"
+
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 // alignMarkdown is the Markdown the layout tests align against. Every item
@@ -90,7 +92,7 @@ func TestAlignWalksTheDoclingBodyInReadingOrder(t *testing.T) {
 			t.Errorf("entry %d page = %d, want %d", i, entry.Page, w.page)
 		}
 	}
-	if entries[0].BBox != (BBox{L: 10, T: 20, R: 220, B: 52, CoordOrigin: "TOPLEFT"}) {
+	if entries[0].BBox != (types.LayoutBBox{L: 10, T: 20, R: 220, B: 52, CoordOrigin: "TOPLEFT"}) {
 		t.Errorf("title bbox = %+v, want the first prov's", entries[0].BBox)
 	}
 	for i := 1; i < len(entries); i++ {

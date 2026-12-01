@@ -1049,6 +1049,62 @@ const docTemplate = `{
                 }
             }
         },
+        "/documents/{id}/layout": {
+            "get": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Streams the layout map the Document's parsed Markdown was aligned to, served inline as application/json with nosniff, a sandbox CSP and no caching. Each entry names the rune range of the Markdown it covers, its 1-based Source File page and its bounding box on that page in PDF points, with coord_origin saying whether (l, t) is measured from the top-left or bottom-left. A caller who cannot read the Document gets 404, the same as for one that does not exist. A Document with no stored layout gets 404 with \"layout not stored\".",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "documents"
+                ],
+                "summary": "Get a Document's layout map",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Document ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "The layout map",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/types.LayoutEntry"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No readable Document with that ID, or no layout map is stored for it",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error; a failed API key check answers the router's error body instead",
+                        "schema": {
+                            "$ref": "#/definitions/handler.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/documents/{id}/markdown": {
             "get": {
                 "security": [
@@ -2605,6 +2661,51 @@ const docTemplate = `{
                 },
                 "name": {
                     "type": "string"
+                }
+            }
+        },
+        "types.LayoutBBox": {
+            "type": "object",
+            "properties": {
+                "b": {
+                    "type": "number"
+                },
+                "coord_origin": {
+                    "type": "string"
+                },
+                "l": {
+                    "type": "number"
+                },
+                "r": {
+                    "type": "number"
+                },
+                "t": {
+                    "type": "number"
+                }
+            }
+        },
+        "types.LayoutEntry": {
+            "type": "object",
+            "properties": {
+                "bbox": {
+                    "description": "BBox is the element's bounding box on that page.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/types.LayoutBBox"
+                        }
+                    ]
+                },
+                "end": {
+                    "description": "End is the rune just past the element's last one.",
+                    "type": "integer"
+                },
+                "page": {
+                    "description": "Page is the element's 1-based Source File page.",
+                    "type": "integer"
+                },
+                "start": {
+                    "description": "Start is the first rune of the Markdown the element covers.",
+                    "type": "integer"
                 }
             }
         },

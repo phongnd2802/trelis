@@ -10,30 +10,13 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
-// BBox is one element's bounding box on its page, in Docling's coordinate
-// space. CoordOrigin is TOPLEFT or BOTTOMLEFT.
-type BBox struct {
-	L           float64 `json:"l"`
-	T           float64 `json:"t"`
-	R           float64 `json:"r"`
-	B           float64 `json:"b"`
-	CoordOrigin string  `json:"coord_origin"`
-}
-
-// LayoutEntry is one DoclingDocument item aligned to the Markdown that became
-// the Document's parsed text: the rune range it covers, and where on the
-// original page it came from.
-type LayoutEntry struct {
-	// Start is the first rune of the Markdown the item covers.
-	Start int `json:"start"`
-	// End is the rune just past the item's last one.
-	End int `json:"end"`
-	// Page is the item's 1-based page number in the Source File.
-	Page int `json:"page"`
-	// BBox is the item's bounding box on that page.
-	BBox BBox `json:"bbox"`
+type provenance struct {
+	PageNo int              `json:"page_no"`
+	BBox   types.LayoutBBox `json:"bbox"`
 }
 
 // doclingDocument is the part of docling-core's DoclingDocument the layout
@@ -79,18 +62,13 @@ type groupItem struct {
 	Children []reference `json:"children"`
 }
 
-type provenance struct {
-	PageNo int  `json:"page_no"`
-	BBox   BBox `json:"bbox"`
-}
-
 // Align maps doclingJSON, a DoclingDocument, onto markdown. It walks the body
 // tree in reading order, matches every text item and table at or after the
 // cursor of the previous match, and returns the rune range, page and bounding
 // box of each match. Items that cannot be found, or that carry no provenance,
 // are left out and the cursor stays where it was. The result is therefore in
 // Markdown order and covers only what a reader can highlight.
-func Align(doclingJSON []byte, markdown string) ([]LayoutEntry, error) {
+func Align(doclingJSON []byte, markdown string) ([]types.LayoutEntry, error) {
 	decoded, err := unwrapDocument(doclingJSON)
 	if err != nil {
 		return nil, err
@@ -102,7 +80,7 @@ func Align(doclingJSON []byte, markdown string) ([]LayoutEntry, error) {
 
 	markdownRunes := []rune(markdown)
 	folded, starts, ends := fold(markdown)
-	entries := make([]LayoutEntry, 0, len(document.Texts)+len(document.Tables))
+	entries := make([]types.LayoutEntry, 0, len(document.Texts)+len(document.Tables))
 	cursor := 0
 
 	var walk func([]reference)
@@ -181,16 +159,16 @@ func unwrapDocument(raw []byte) ([]byte, error) {
 
 // newEntry builds a layout entry from an aligned rune range and the item's
 // first provenance record.
-func newEntry(start, end int, prov provenance) LayoutEntry {
+func newEntry(start, end int, prov provenance) types.LayoutEntry {
 	origin := prov.BBox.CoordOrigin
 	if origin == "" {
 		origin = "TOPLEFT"
 	}
-	return LayoutEntry{
+	return types.LayoutEntry{
 		Start: start,
 		End:   end,
 		Page:  prov.PageNo,
-		BBox: BBox{
+		BBox: types.LayoutBBox{
 			L: prov.BBox.L, T: prov.BBox.T, R: prov.BBox.R, B: prov.BBox.B,
 			CoordOrigin: origin,
 		},

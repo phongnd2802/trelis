@@ -381,6 +381,35 @@ definitions:
       name:
         type: string
     type: object
+  types.LayoutBBox:
+    properties:
+      b:
+        type: number
+      coord_origin:
+        type: string
+      l:
+        type: number
+      r:
+        type: number
+      t:
+        type: number
+    type: object
+  types.LayoutEntry:
+    properties:
+      bbox:
+        allOf:
+        - $ref: '#/definitions/types.LayoutBBox'
+        description: BBox is the element's bounding box on that page.
+      end:
+        description: End is the rune just past the element's last one.
+        type: integer
+      page:
+        description: Page is the element's 1-based Source File page.
+        type: integer
+      start:
+        description: Start is the first rune of the Markdown the element covers.
+        type: integer
+    type: object
   types.MCPFailure:
     properties:
       cause:
@@ -1786,6 +1815,50 @@ paths:
       security:
       - bearerAuth: []
       summary: Replace a Document's Source File
+      tags:
+      - documents
+  /documents/{id}/layout:
+    get:
+      description: Streams the layout map the Document's parsed Markdown was aligned
+        to, served inline as application/json with nosniff, a sandbox CSP and no caching.
+        Each entry names the rune range of the Markdown it covers, its 1-based Source
+        File page and its bounding box on that page in PDF points, with coord_origin
+        saying whether (l, t) is measured from the top-left or bottom-left. A caller
+        who cannot read the Document gets 404, the same as for one that does not exist.
+        A Document with no stored layout gets 404 with "layout not stored".
+      parameters:
+      - description: Document ID
+        format: uuid
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: The layout map
+          schema:
+            items:
+              $ref: '#/definitions/types.LayoutEntry'
+            type: array
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "404":
+          description: No readable Document with that ID, or no layout map is stored
+            for it
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+        "500":
+          description: Internal server error; a failed API key check answers the router's
+            error body instead
+          schema:
+            $ref: '#/definitions/handler.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Get a Document's layout map
       tags:
       - documents
   /documents/{id}/markdown:

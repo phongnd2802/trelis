@@ -12,6 +12,7 @@ import {
   stubFetch,
   type ControlledStream,
 } from '../test/http';
+import { getDocument, installPdfTestStubs, pdfDocument, pdfPage } from '../test/pdfjs';
 import type { PageChange } from '../hooks/useRoute';
 import type {
   DocumentRow,
@@ -19,6 +20,8 @@ import type {
   Principal,
 } from '../types';
 import { DocumentsPage } from './DocumentsPage';
+
+vi.mock('pdfjs-dist', () => import('../test/pdfjs'));
 
 const principal: Principal = {
   id: 'principal-1',
@@ -31,8 +34,10 @@ const createObjectURL = vi.fn();
 const revokeObjectURL = vi.fn();
 
 beforeEach(() => {
+  installPdfTestStubs();
   createObjectURL.mockReset();
   revokeObjectURL.mockReset();
+  getDocument.mockReset();
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     value: createObjectURL,
@@ -1059,10 +1064,20 @@ describe('DocumentsPage', () => {
     );
   });
 
-  it('revokes the first PDF URL when another Document is opened', async () => {
-    createObjectURL
-      .mockReturnValueOnce('blob:first')
-      .mockReturnValueOnce('blob:second');
+  it('destroys the first PDF document when another Document is opened', async () => {
+    const first = {
+      promise: Promise.resolve(
+        pdfDocument([pdfPage({ items: ['first page'] })]),
+      ),
+      destroy: vi.fn(async () => {}),
+    };
+    const second = {
+      promise: Promise.resolve(
+        pdfDocument([pdfPage({ items: ['second page'] })]),
+      ),
+      destroy: vi.fn(async () => {}),
+    };
+    getDocument.mockReturnValueOnce(first).mockReturnValueOnce(second);
     stubDocuments({
       page: [
         documentRow('doc-1', {
@@ -1084,18 +1099,17 @@ describe('DocumentsPage', () => {
     await user.click(
       await screen.findByRole('button', { name: 'Open First PDF' }),
     );
-    expect(await screen.findByTitle('First PDF PDF')).toHaveAttribute(
-      'src',
-      'blob:first',
-    );
+    expect(
+      await screen.findByRole('document', { name: 'First PDF PDF' }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Open Second PDF' }));
 
-    expect(await screen.findByTitle('Second PDF PDF')).toHaveAttribute(
-      'src',
-      'blob:second',
-    );
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:first');
+    expect(
+      await screen.findByRole('document', { name: 'Second PDF PDF' }),
+    ).toBeInTheDocument();
+    expect(first.destroy).toHaveBeenCalled();
+    expect(second.destroy).not.toHaveBeenCalled();
   });
 
   it('closes the preview sheet when the page goes inactive', async () => {

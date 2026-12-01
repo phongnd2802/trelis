@@ -3,17 +3,21 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { deferred } from '../test/http';
+import { getDocument, installPdfTestStubs, pdfPage, resolvePdf } from '../test/pdfjs';
 import { ApiError, UnauthorizedError } from '../api/client';
 import { PREVIEW_MAX_BYTES } from '../fileTypes';
 import type { ChunkHighlight, DocumentRow } from '../types';
 import { DocumentView } from './DocumentView';
 
 const getDocumentFile = vi.hoisted(() => vi.fn());
+const getDocumentLayout = vi.hoisted(() => vi.fn());
 const getDocumentMarkdown = vi.hoisted(() => vi.fn());
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
-  return { ...actual, getDocumentFile, getDocumentMarkdown };
+  return { ...actual, getDocumentFile, getDocumentLayout, getDocumentMarkdown };
 });
+
+vi.mock('pdfjs-dist', () => import('../test/pdfjs'));
 
 const parseCsv = vi.hoisted(() => vi.fn());
 vi.mock('papaparse', () => ({ default: { parse: parseCsv } }));
@@ -70,10 +74,15 @@ const revokeObjectURL = vi.fn();
 
 beforeEach(() => {
   urlCount = 0;
+  installPdfTestStubs();
   createObjectURL.mockClear();
   revokeObjectURL.mockClear();
   getDocumentFile.mockReset();
+  getDocumentLayout.mockReset();
   getDocumentMarkdown.mockReset();
+  getDocument.mockReset();
+  getDocumentLayout.mockResolvedValue(null);
+  resolvePdf([pdfPage({ items: ['PDF page text'] })]);
   parseCsv.mockReset();
   renderAsync.mockReset();
   readXlsxFile.mockReset();
@@ -200,9 +209,9 @@ describe('DocumentView', () => {
     expect(screen.queryByText('not HTML')).not.toBeInTheDocument();
   });
 
-  it('shows a PDF in an iframe on a blob URL typed as a PDF', async () => {
-    const file = fileBlob('<html>not a pdf</html>', 'text/html');
-    getDocumentFile.mockResolvedValue(file);
+  it('renders a PDF with pdf.js instead of an iframe', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    resolvePdf([pdfPage({ items: ['Report body'] })]);
     renderView({
       document: documentRow({
         title: 'The report',
@@ -211,10 +220,12 @@ describe('DocumentView', () => {
       }),
     });
 
-    const frame = await screen.findByTitle('The report PDF');
-    expect(frame).toHaveAttribute('src', 'blob:preview-1');
-    const typed = createObjectURL.mock.calls[0][0] as Blob;
-    expect(typed.type).toBe('application/pdf');
+    expect(
+      await screen.findByRole('document', { name: 'The report PDF' }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Report body')).toBeInTheDocument();
+    expect(screen.queryByTitle('The report PDF')).not.toBeInTheDocument();
+    expect(createObjectURL).not.toHaveBeenCalled();
   });
 
   it('shows a PNG as an image on a blob URL pinned to image/png', async () => {
@@ -655,6 +666,29 @@ describe('DocumentView', () => {
     expect(getDocumentFile).not.toHaveBeenCalled();
   });
 
+  it('opens a highlighted PDF over 20 MB on Parsed', async () => {
+    const markdown = '# Report\n\nThe cited paragraph.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderView({
+      document: documentRow({
+        file_name: 'huge.pdf',
+        file_type: 'pdf',
+        file_size: PREVIEW_MAX_BYTES + 1,
+        parser: 'docling',
+      }),
+      highlight: highlightIn(markdown, 'The cited paragraph.'),
+    });
+
+    expect(
+      await screen.findByRole('radio', { name: 'Parsed' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    expect(await screen.findByText('The cited paragraph.')).toHaveAttribute(
+      'data-chunk-highlight',
+    );
+    expect(getDocumentFile).not.toHaveBeenCalled();
+    expect(getDocumentLayout).not.toHaveBeenCalled();
+  });
+
   it('ignores a stale fetch when the Document changes before it lands', async () => {
     const first = deferred<Blob>();
     getDocumentFile.mockImplementation((_key: string, id: string) =>
@@ -688,7 +722,9 @@ describe('DocumentView', () => {
     expect(
       screen.getByRole('heading', { name: 'Later document' }),
     ).toBeInTheDocument();
-    expect(screen.queryByTitle('Tax Guide PDF')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('document', { name: 'Tax Guide PDF' }),
+    ).not.toBeInTheDocument();
     expect(createObjectURL).not.toHaveBeenCalled();
   });
 
@@ -1068,17 +1104,204 @@ describe('DocumentView', () => {
     expect(screen.getByText('Cited Chunk')).toBeInTheDocument();
   });
 
-  it('revokes the PDF object URL when the view unmounts', async () => {
+  it('destroys the pdf.js document when the view unmounts', async () => {
     getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    const { task } = resolvePdf([pdfPage({ items: ['PDF page text'] })]);
     const view = renderView({
       document: documentRow({ file_name: 'report.pdf', file_type: 'pdf' }),
     });
 
-    await screen.findByTitle('Tax Guide PDF');
-    const url = createObjectURL.mock.results[0].value as string;
-
+    await screen.findByRole('document', { name: 'Tax Guide PDF' });
     view.unmount();
 
-    expect(revokeObjectURL).toHaveBeenCalledWith(url);
+    expect(task.destroy).toHaveBeenCalled();
+  });
+
+  it('opens a Docling PDF on Original with the Chunk boxed on its page', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    resolvePdf([
+      pdfPage({ items: ['page one'] }),
+      pdfPage({ items: ['page two'] }),
+    ]);
+    getDocumentLayout.mockResolvedValue([
+      {
+        start: 0,
+        end: 12,
+        page: 2,
+        bbox: { l: 10, t: 20, r: 110, b: 40, coord_origin: 'TOPLEFT' },
+      },
+    ]);
+    renderView({
+      document: documentRow({
+        file_name: 'scan.pdf',
+        file_type: 'pdf',
+        parser: 'docling',
+      }),
+      highlight: { start: 0, end: 12, content: 'Cited words.', pages: [2] },
+    });
+
+    expect(
+      await screen.findByRole('radio', { name: 'Original' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    expect(getDocumentLayout).toHaveBeenCalledWith('secret', 'doc-1');
+    const page = await screen.findByRole('group', { name: 'Page 2' });
+    await waitFor(() =>
+      expect(
+        page.querySelector('[data-pdf-highlight="box"]'),
+      ).not.toBeNull(),
+    );
+    expect(
+      screen.queryByText(/Couldn't place this Chunk/),
+    ).not.toBeInTheDocument();
+  });
+
+  it('opens an anydoc PDF on Original and marks the matched text', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    resolvePdf([pdfPage({ items: ['Alpha bravo', 'charlie delta'] })]);
+    renderView({
+      document: documentRow({
+        file_name: 'text.pdf',
+        file_type: 'pdf',
+        parser: 'anydoc',
+      }),
+      highlight: { start: 0, end: 19, content: 'Alpha bravo charlie' },
+    });
+
+    expect(
+      await screen.findByRole('radio', { name: 'Original' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    await waitFor(() => {
+      const marks = document.querySelectorAll('[data-pdf-highlight="text"]');
+      expect(marks.length).toBeGreaterThan(0);
+    });
+    expect(getDocumentLayout).not.toHaveBeenCalled();
+  });
+
+  it('falls back to Parsed with a note when no PDF text matches', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    resolvePdf([pdfPage({ items: ['The weather is fine.'] })]);
+    const markdown = '# Report\n\nThe cited passage about taxes.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderView({
+      document: documentRow({
+        file_name: 'text.pdf',
+        file_type: 'pdf',
+        parser: 'anydoc',
+      }),
+      highlight: highlightIn(markdown, 'The cited passage about taxes.'),
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'Parsed' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      ),
+    );
+    expect(
+      await screen.findByText(/Couldn't place this Chunk/),
+    ).toBeInTheDocument();
+    expect(
+      (await screen.findByText('The cited passage about taxes.')).closest(
+        'mark',
+      ),
+    ).not.toBeNull();
+  });
+
+  it('keeps Original reachable after a text match fails', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    resolvePdf([pdfPage({ items: ['The weather is fine.'] })]);
+    const markdown = '# Report\n\nThe cited passage about taxes.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    const user = userEvent.setup();
+    renderView({
+      document: documentRow({
+        file_name: 'text.pdf',
+        file_type: 'pdf',
+        parser: 'anydoc',
+      }),
+      highlight: highlightIn(markdown, 'The cited passage about taxes.'),
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'Parsed' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      ),
+    );
+
+    await user.click(screen.getByRole('radio', { name: 'Original' }));
+
+    expect(
+      await screen.findByRole('document', { name: 'Tax Guide PDF' }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('The weather is fine.')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Original' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(
+      screen.queryByText(/Couldn't place this Chunk/),
+    ).not.toBeInTheDocument();
+  });
+
+  it('falls back to Parsed when no layout box overlaps the Chunk', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    getDocumentLayout.mockResolvedValue([
+      {
+        start: 100,
+        end: 110,
+        page: 1,
+        bbox: { l: 0, t: 0, r: 10, b: 10, coord_origin: 'TOPLEFT' },
+      },
+    ]);
+    const markdown = '# Report\n\nCited words.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderView({
+      document: documentRow({
+        file_name: 'scan.pdf',
+        file_type: 'pdf',
+        parser: 'docling',
+      }),
+      highlight: highlightIn(markdown, 'Cited words.'),
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'Parsed' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      ),
+    );
+    expect(
+      await screen.findByText(/Couldn't place this Chunk/),
+    ).toBeInTheDocument();
+  });
+
+  it('falls back to Parsed when a Docling layout is not stored', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    getDocumentLayout.mockResolvedValue(null);
+    const markdown = '# Report\n\nCited words.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderView({
+      document: documentRow({
+        file_name: 'scan.pdf',
+        file_type: 'pdf',
+        parser: 'docling',
+      }),
+      highlight: highlightIn(markdown, 'Cited words.'),
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('radio', { name: 'Parsed' })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      ),
+    );
+    expect(
+      await screen.findByText(/Couldn't place this Chunk/),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('Cited words.')).toHaveAttribute(
+      'data-chunk-highlight',
+    );
+    expect(getDocumentLayout).toHaveBeenCalledWith('secret', 'doc-1');
   });
 });

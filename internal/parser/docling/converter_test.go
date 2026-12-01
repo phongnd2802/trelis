@@ -40,7 +40,7 @@ func TestConverterAlignsTheResultAndNamesDocling(t *testing.T) {
 	if result.Markdown != "Hello world." {
 		t.Errorf("Markdown = %q, want the conversion's", result.Markdown)
 	}
-	var entries []LayoutEntry
+	var entries []types.LayoutEntry
 	if err := json.Unmarshal(result.Layout, &entries); err != nil {
 		t.Fatalf("layout %s: %v", result.Layout, err)
 	}
@@ -92,7 +92,7 @@ func TestConverterReturnsBlankMarkdownWithAnEmptyLayout(t *testing.T) {
 	if result.Markdown != "" {
 		t.Errorf("Markdown = %q, want empty", result.Markdown)
 	}
-	var entries []LayoutEntry
+	var entries []types.LayoutEntry
 	if err := json.Unmarshal(result.Layout, &entries); err != nil {
 		t.Fatalf("layout %s: %v", result.Layout, err)
 	}

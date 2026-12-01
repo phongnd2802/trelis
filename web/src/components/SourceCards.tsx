@@ -1,7 +1,9 @@
 import { citationSource } from '../citations';
+import { pageLabel } from '../pdfHighlight';
 import {
   documentLabel,
   sourceErrorText,
+  useSourceChunk,
   useSourceDocument,
   type SourceCache,
 } from '../sources';
@@ -20,9 +22,11 @@ interface SourceCardProps {
   onOpenSource: OpenSource;
 }
 
-/** SourceCard is one cited source: its marker, Document title and file type. */
+/** SourceCard is one cited source: its marker, Document title, file type and pages. */
 function SourceCard({ citation, sources, onOpenSource }: SourceCardProps) {
   const sourceDocument = useSourceDocument(sources, citation.document_id);
+  const sourceChunk = useSourceChunk(sources, citation.chunk_id);
+  const pages = pageLabel(sourceChunk.data?.pages);
   const title = sourceDocument.data
     ? documentLabel(sourceDocument.data) || 'Document unavailable'
     : sourceDocument.error
@@ -58,6 +62,7 @@ function SourceCard({ citation, sources, onOpenSource }: SourceCardProps) {
       {sourceDocument.data && (
         <span className="text-xs text-muted-foreground">
           {sourceDocument.data.file_type}
+          {pages ? ` · ${pages}` : ''}
         </span>
       )}
     </button>

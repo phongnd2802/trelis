@@ -433,6 +433,35 @@ func (s *documentService) GetDocumentFile(ctx context.Context, id uuid.UUID) (*t
 	return doc, body, nil
 }
 
+// openStoredObject opens one object under a readable Document's current
+// upload. A Document the caller cannot read is the same not-found error as a
+// missing one. A missing object answers notStored's 404, logged at DEBUG
+// because it is expected; any other failure is wrapped with what. The caller
+// closes the reader.
+func (s *documentService) openStoredObject(
+	ctx context.Context,
+	id uuid.UUID,
+	key func(doc *types.Document) string,
+	notStored func() *werrors.AppError,
+	what string,
+) (io.ReadCloser, error) {
+	_, doc, err := s.readableDocument(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	objectKey := key(doc)
+	body, err := s.fileSvc.GetFile(ctx, objectKey)
+	if errors.Is(err, interfaces.ErrFileNotFound) {
+		logger.Ctx(ctx).Debug(what+" not stored",
+			zap.Stringer("document", id), zap.String("key", objectKey))
+		return nil, notStored()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s of document %s: %w", what, id, err)
+	}
+	return body, nil
+}
+
 // GetDocumentMarkdown opens the parsed Markdown of a Document the caller can
 // read: the exact text the Chunks' offsets index into. A Document they cannot
 // read is the same not-found error as a missing one. A Document with no
@@ -440,21 +469,22 @@ func (s *documentService) GetDocumentFile(ctx context.Context, id uuid.UUID) (*t
 // ingest has not parsed it yet, answers NewMarkdownNotStoredError's 404; that
 // is expected, so it is logged at DEBUG. The caller closes the reader.
 func (s *documentService) GetDocumentMarkdown(ctx context.Context, id uuid.UUID) (io.ReadCloser, error) {
-	_, doc, err := s.readableDocument(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	key := file.MarkdownKey(doc.ID, doc.UploadID)
-	body, err := s.fileSvc.GetFile(ctx, key)
-	if errors.Is(err, interfaces.ErrFileNotFound) {
-		logger.Ctx(ctx).Debug("parsed Markdown not stored",
-			zap.Stringer("document", id), zap.String("key", key))
-		return nil, werrors.NewMarkdownNotStoredError()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("open parsed Markdown of document %s: %w", id, err)
-	}
-	return body, nil
+	return s.openStoredObject(ctx, id,
+		func(doc *types.Document) string { return file.MarkdownKey(doc.ID, doc.UploadID) },
+		werrors.NewMarkdownNotStoredError, "parsed Markdown")
+}
+
+// GetDocumentLayout opens the layout map of a Document the caller can read:
+// JSON entries aligning the parsed Markdown's rune ranges to Source File
+// pages and boxes. A Document they cannot read is the same not-found error as
+// a missing one. A Document with no stored layout, because it was parsed from
+// the Source File's own text rather than a Docling conversion, answers
+// NewLayoutNotStoredError's 404; that is expected, so it is logged at DEBUG.
+// The caller closes the reader.
+func (s *documentService) GetDocumentLayout(ctx context.Context, id uuid.UUID) (io.ReadCloser, error) {
+	return s.openStoredObject(ctx, id,
+		func(doc *types.Document) string { return file.LayoutKey(doc.ID, doc.UploadID) },
+		werrors.NewLayoutNotStoredError, "layout")
 }
 
 // GetFigure opens the bytes of one Figure of a Document the caller can read.
