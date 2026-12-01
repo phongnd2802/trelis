@@ -1,10 +1,13 @@
 // Package tracing instruments Trelis with OpenTelemetry. Spans carry metadata
-// only — IDs, roles, model names, protocols, registered tool names, counts,
-// sizes, durations, statuses and classified causes — never prompts, messages,
-// completions, tool arguments or results, Document or Chunk text, queries,
-// file names, API keys or vendor error bodies (ADR-0014). It exports over
-// OTLP/HTTP, which Langfuse accepts as one backend; when tracing is disabled
-// it installs a no-op provider and opens no connection.
+// — IDs, roles, model names, protocols, registered tool names, counts, sizes,
+// durations, statuses and classified causes — and, when tracing.capture_content
+// is on, the content of a step: a chat call's messages and completion, a Tool
+// span's arguments and result, the retrieval query and Chunk ids, and the
+// answer trace's question and final answer (ADR-0017). Content never goes to
+// logs, a failed span keeps a fixed status description, and Authorization
+// headers, API keys and cookies are never recorded. It exports over OTLP/HTTP,
+// which Langfuse accepts as one backend; when tracing is disabled it installs
+// a no-op provider and opens no connection.
 package tracing
 
 import (
@@ -49,6 +52,7 @@ func Tracer() trace.Tracer { return otel.Tracer(tracerName) }
 // processor and must run before the process exits. environment is the
 // deployment environment recorded on every span.
 func Setup(ctx context.Context, cfg config.Tracing, environment string) (func(context.Context) error, error) {
+	ConfigureContent(cfg.CaptureContent, cfg.MaxContentBytes)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 	if !cfg.Enabled {
 		otel.SetTracerProvider(noop.NewTracerProvider())

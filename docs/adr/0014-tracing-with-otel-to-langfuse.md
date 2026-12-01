@@ -1,6 +1,6 @@
 # Tracing is OpenTelemetry, exported over OTLP/HTTP to Langfuse or any collector
 
-Ticket #74 asks for one trace per ingest and per request, model-call spans with tokens and cost, and a flag that turns it off. This ADR records why the instrumentation is OpenTelemetry rather than Langfuse's own SDK, why spans carry metadata only, where cost comes from, and how one trace reaches a Temporal workflow and its activities.
+Ticket #74 asks for one trace per ingest and per request, model-call spans with tokens and cost, and a flag that turns it off. This ADR records why the instrumentation is OpenTelemetry rather than Langfuse's own SDK, why spans were originally limited to metadata (a rule ADR-0017 replaced for content), where cost comes from, and how one trace reaches a Temporal workflow and its activities.
 
 ## OpenTelemetry instruments; Langfuse is one OTLP/HTTP backend
 
@@ -9,6 +9,8 @@ Every span is created through the OpenTelemetry API (`internal/tracing`), and `S
 The keys come from `TRELIS_TRACING_PUBLIC_KEY` and `TRELIS_TRACING_SECRET_KEY` in the environment only, never the YAML file, as the MCP secret key does (ADR-0013). Enabling tracing without both fails startup with an error naming the variables, never their values. `TRELIS_TRACING_SECRET_KEY` is a distinct variable from `TRELIS_SECRET_KEY`.
 
 ## Spans carry metadata only
+
+> Superseded by [ADR-0017](0017-traces-carry-content.md) for content: with `tracing.capture_content` on, spans carry prompts, completions and tool input/output. The fixed status descriptions, route patterns, and the exclusion of Authorization headers, cookies, API keys and vendor bodies still hold.
 
 A span may carry IDs (Document, Principal, Conversation, answer, workflow, run, activity, Chunk, request), route patterns, roles, model names, protocols, statuses, counts, sizes, durations, attempts, HTTP status codes, token counts, cost, registered tool names and the MCP server names that offer them, and a classified failure cause. It may not carry prompts, messages, completions, tool arguments or results, embedding inputs, Document or Chunk text, file names, queries, rewritten queries, API keys, Authorization headers, cookies or a vendor's error body. This is the Logging rule from `CODING_STANDARDS.md` applied to a second sink: whoever reads a trace is not on a Restricted Document's Access List. A failure sets the span status to Error with a fixed description (`provider_error`, `timeout`, `canceled`, `stream_error`, `error`); `span.RecordError` and `err.Error()` attributes are never used because a wrapped provider error can echo the request. The HTTP middleware overwrites otelhttp's `url.path` with the chi route pattern, so a path naming a Document does not leave the process; query strings, Authorization and bodies are not recorded, and otelhttp's peer-address and user-agent attributes are dropped. An Agent Tool span is named `tool`; a registered tool's name and its MCP server are attributes, while an unknown tool's name is arbitrary model output and is never recorded.
 
@@ -31,7 +33,7 @@ A streamed answer's generation is detached from the request (`context.WithoutCan
 ## Considered Options
 
 - **Use the Langfuse SDK directly.** Rejected: it ties every call site to one vendor and duplicates what the OpenTelemetry API already provides; OTLP/HTTP keeps the backend replaceable.
-- **Record prompts and completions behind a flag.** Rejected: a flag that turns content on is one config mistake away from leaking a Restricted Document, and the trace sink is read by people outside that Document's Access List. Metadata-only is the contract, not a default.
+- **Record prompts and completions behind a flag.** Superseded by [ADR-0017](0017-traces-carry-content.md): the flag exists as `tracing.capture_content`, with the trust assumption stated as operator-level access to the trace sink.
 - **No Temporal propagation, one trace per activity.** Rejected: the acceptance criterion is one trace per ingest, and without the header a workflow and its activities are separate traces with no link to the upload.
 - **OTLP/gRPC.** Rejected: Langfuse supports OTLP over HTTP only.
 - **Compute cost in the tracing backend.** Kept as a fallback when no price is configured, but a config table gives deterministic numbers for arbitrary providers and works for a self-hosted collector.

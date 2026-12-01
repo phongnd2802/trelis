@@ -208,11 +208,18 @@ reconciler:
 # and opens no connection. The endpoint is the OTLP/HTTP base; /v1/traces is
 # appended. Langfuse keys come from TRELIS_TRACING_PUBLIC_KEY and
 # TRELIS_TRACING_SECRET_KEY in the environment only, never this file.
+# capture_content writes prompts, completions and tool input/output on spans
+# (ADR-0017): whoever can read the tracing backend can then read every
+# Document, Restricted ones included, so keep Langfuse operator-only.
 tracing:
   enabled: false
   # endpoint: https://cloud.langfuse.com/api/public/otel
   # service_name: trelis
   # sample_ratio: 1
+  # capture_content: true
+  # The most bytes kept of one content attribute; the rest is cut at a UTF-8
+  # boundary and ends with "…[truncated N bytes]". At least 1024.
+  # max_content_bytes: 262144
 
 # Model roles. Each role points at its own OpenAI-compatible provider
 # (base_url, model, api_key); a role left empty is unconfigured. Keep keys

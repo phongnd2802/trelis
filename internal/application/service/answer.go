@@ -450,6 +450,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 	}
 	ctx, span := startAnswerSpan(ctx, types.AnswerModePipeline, req.ConversationID)
 	defer func() { tracing.End(span, err) }()
+	tracing.TraceInput(span, req.Query)
 	principal, retrieved, err := s.prepare(ctx, req)
 	if err != nil {
 		return nil, err
@@ -491,6 +492,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 	if err := s.recordPipelineTurn(ctx, principal.ID, req, retrieved, answer); err != nil {
 		return nil, err
 	}
+	tracing.TraceOutput(span, answer)
 
 	result = &types.AnswerResult{
 		Answer:       answer,
@@ -516,6 +518,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerRequest) (result *types.AnswerResult, err error) {
 	ctx, span := startAnswerSpan(ctx, types.AnswerModeAgent, req.ConversationID)
 	defer func() { tracing.End(span, err) }()
+	tracing.TraceInput(span, req.Query)
 	principal, history, err := s.prepareAgent(ctx, req)
 	if err != nil {
 		return nil, err
@@ -535,6 +538,7 @@ func (s *answerService) answerAgent(ctx context.Context, req *types.AnswerReques
 		agentTurnSourceDocumentIDs(agentResult.Sources, req.History), nil, result.Answer); err != nil {
 		return nil, err
 	}
+	tracing.TraceOutput(span, result.Answer)
 	return result, nil
 }
 

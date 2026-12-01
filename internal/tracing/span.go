@@ -9,7 +9,8 @@ import (
 )
 
 // Start opens one named span for a Trelis step, such as an answer, an agent
-// tool call or a reconciler start. attrs must be metadata only.
+// tool call or a reconciler start. attrs must be metadata only; content is
+// set separately and only when tracing.capture_content is on (ADR-0017).
 func Start(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
 	return Tracer().Start(ctx, name, trace.WithAttributes(attrs...))
 }

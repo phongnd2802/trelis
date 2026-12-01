@@ -30,6 +30,48 @@ func TestTracingIsOffByDefault(t *testing.T) {
 	if cfg.Tracing.SampleRatio != 1 {
 		t.Errorf("Tracing.SampleRatio = %v, want 1", cfg.Tracing.SampleRatio)
 	}
+	if !cfg.Tracing.CaptureContent {
+		t.Error("Tracing.CaptureContent = false, want true by default")
+	}
+	if cfg.Tracing.MaxContentBytes != 262144 {
+		t.Errorf("Tracing.MaxContentBytes = %d, want 262144", cfg.Tracing.MaxContentBytes)
+	}
+}
+
+func TestTracingReadsItsContentSettings(t *testing.T) {
+	path := writeConfig(t, validTracingYAML+`
+  capture_content: false
+  max_content_bytes: 8192
+`)
+	t.Setenv("TRELIS_TRACING_PUBLIC_KEY", "pk-lf-public")
+	t.Setenv("TRELIS_TRACING_SECRET_KEY", "sk-lf-secret")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tracing.CaptureContent {
+		t.Error("Tracing.CaptureContent = true, want the YAML value false")
+	}
+	if cfg.Tracing.MaxContentBytes != 8192 {
+		t.Errorf("Tracing.MaxContentBytes = %d, want the YAML value 8192", cfg.Tracing.MaxContentBytes)
+	}
+}
+
+func TestTracingContentSettingsEnvOverride(t *testing.T) {
+	t.Setenv("TRELIS_TRACING_CAPTURE_CONTENT", "false")
+	t.Setenv("TRELIS_TRACING_MAX_CONTENT_BYTES", "4096")
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tracing.CaptureContent {
+		t.Error("Tracing.CaptureContent = true, want the env value false")
+	}
+	if cfg.Tracing.MaxContentBytes != 4096 {
+		t.Errorf("Tracing.MaxContentBytes = %d, want the env value 4096", cfg.Tracing.MaxContentBytes)
+	}
 }
 
 func TestTracingReadsItsKeysFromTheEnvironmentOnly(t *testing.T) {
@@ -107,6 +149,16 @@ func TestTracingRejectsInvalidSettings(t *testing.T) {
 			name:   "blank service name",
 			body:   validTracingYAML + "  service_name: \" \"\n",
 			errKey: "tracing.service_name",
+		},
+		{
+			name:   "max content bytes below the floor",
+			body:   validYAML + "\ntracing:\n  max_content_bytes: 1023\n",
+			errKey: "tracing.max_content_bytes",
+		},
+		{
+			name:   "negative max content bytes",
+			body:   validYAML + "\ntracing:\n  max_content_bytes: -1\n",
+			errKey: "tracing.max_content_bytes",
 		},
 	}
 	for _, tc := range cases {

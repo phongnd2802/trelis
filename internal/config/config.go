@@ -125,10 +125,12 @@ var defaults = map[string]any{
 	"log.file.max_backups":  7,
 	"log.file.max_age_days": 28,
 
-	"tracing.enabled":      false,
-	"tracing.endpoint":     "",
-	"tracing.service_name": "trelis",
-	"tracing.sample_ratio": 1.0,
+	"tracing.enabled":           false,
+	"tracing.endpoint":          "",
+	"tracing.service_name":      "trelis",
+	"tracing.sample_ratio":      1.0,
+	"tracing.capture_content":   true,
+	"tracing.max_content_bytes": 262144,
 }
 
 var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}

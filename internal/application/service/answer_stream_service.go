@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
@@ -59,6 +60,7 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 	// request, and OpenTelemetry allows a child to end after its parent has
 	// ended; Langfuse then renders the detached generation inside its request.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModePipeline, req.ConversationID)
+	tracing.TraceInput(span, req.Query)
 	stopWatching := watchShutdown(genCtx, cancel)
 	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	s.generations.Add(1)
@@ -156,6 +158,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 	// outlives the request, and the trace keeps the detached generation under
 	// the request that started it.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModeAgent, req.ConversationID)
+	tracing.TraceInput(span, req.Query)
 	stopWatching := watchShutdown(genCtx, cancel)
 	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	var gate interfaces.ToolApprovalGate
@@ -233,6 +236,7 @@ func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.
 		return cause
 	}
 	answer, markers := parseCitations(result.Answer, len(result.Sources))
+	traceAnswer(ctx, answer)
 	if err := s.recordTurn(ctx, principalID, req,
 		agentTurnSourceDocumentIDs(result.Sources, req.History), nil, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
@@ -264,6 +268,7 @@ func (s *answerService) finishNoSources(ctx context.Context, id, owner uuid.UUID
 	retrieved *types.RetrievalResult,
 ) error {
 	answer := noSourcesReply(req.Query)
+	traceAnswer(ctx, answer)
 	if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: answer}) {
 		return errAnswerStreamEnded
 	}
@@ -316,6 +321,13 @@ type answerReply struct {
 	duration      time.Duration
 }
 
+// traceAnswer records text as the answer trace's output. Every streamed path
+// runs with the answer span active in ctx, so the helper reads that span; a
+// context without one makes it a no-op.
+func traceAnswer(ctx context.Context, text string) {
+	tracing.TraceOutput(trace.SpanFromContext(ctx), text)
+}
+
 // generate drains one open chat stream into the hub. It reports generate as
 // started before the call and finished once the stream drains, emits token
 // events as the chat role produces text, one citation event per cited source
@@ -338,7 +350,19 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 		finishReason  string
 		responseModel string
 		usage         types.TokenUsage
+		finished      bool
 	)
+	// A stream that did not finish normally still produced the text read
+	// before it ended, so the answer's trace keeps that partial answer on
+	// every path that leaves this loop early.
+	defer func() {
+		if finished {
+			return
+		}
+		if partial := text.String(); partial != "" {
+			traceAnswer(ctx, partial)
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -369,6 +393,7 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 				}
 				finishReason = chunk.FinishReason
 				responseModel = chunk.ResponseModel
+				finished = true
 				progress.Finish(nil)
 				return s.finishAnswer(ctx, id, principalID, retrieved, answerReply{
 					text:          text.String(),
@@ -390,6 +415,7 @@ func (s *answerService) finishAnswer(ctx context.Context, id, principalID uuid.U
 	retrieved *types.RetrievalResult, reply answerReply, req *types.AnswerRequest,
 ) error {
 	answer, markers := parseCitations(reply.text, len(retrieved.Results))
+	traceAnswer(ctx, answer)
 	if err := s.recordPipelineTurn(ctx, principalID, req, retrieved, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
 		return err

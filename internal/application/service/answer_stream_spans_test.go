@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/codes"
@@ -35,20 +36,24 @@ func TestStreamedPipelineAnswerSpanEndsOnce(t *testing.T) {
 	cases := []struct {
 		name       string
 		chunks     []types.StreamResponse
+		maxEvents  int
 		wantCode   codes.Code
 		wantStatus string
+		wantOutput string
 		marker     string
 	}{
 		{
-			name:     "done",
-			chunks:   []types.StreamResponse{answerToken("Answer."), answerClose(nil, "stop")},
-			wantCode: codes.Unset,
+			name:       "done",
+			chunks:     []types.StreamResponse{answerToken("Answer."), answerClose(nil, "stop")},
+			wantCode:   codes.Unset,
+			wantOutput: "Answer.",
 		},
 		{
 			name:       "error event",
 			chunks:     []types.StreamResponse{answerToken("partial"), answerErrorChunk("provider-content-marker")},
 			wantCode:   codes.Error,
 			wantStatus: "error",
+			wantOutput: "partial",
 			marker:     "provider-content-marker",
 		},
 		{
@@ -56,6 +61,17 @@ func TestStreamedPipelineAnswerSpanEndsOnce(t *testing.T) {
 			chunks:     []types.StreamResponse{answerToken("partial")},
 			wantCode:   codes.Error,
 			wantStatus: "error",
+			wantOutput: "partial",
+		},
+		{
+			// The progress event and one token fit; the second token hits the
+			// cap, which is how a stopped client leaves the append failing.
+			name:       "client stopped mid-answer",
+			chunks:     []types.StreamResponse{answerToken("Answer."), answerToken(" more")},
+			maxEvents:  4,
+			wantCode:   codes.Error,
+			wantStatus: "error",
+			wantOutput: "Answer. more",
 		},
 	}
 	for _, tc := range cases {
@@ -65,6 +81,13 @@ func TestStreamedPipelineAnswerSpanEndsOnce(t *testing.T) {
 			svc := NewAnswerService(
 				&stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}},
 				gen, nil, &fakeReadableDocuments{})
+			if tc.maxEvents > 0 {
+				answerSvc, ok := svc.(*answerService)
+				if !ok {
+					t.Fatalf("NewAnswerService returned %T, want *answerService", svc)
+				}
+				answerSvc.streams = newAnswerStreamHub(time.Minute, tc.maxEvents)
+			}
 			ctx := callerContext(uuid.New())
 
 			answerID, err := svc.StartAnswerStream(ctx, answerRequest("question", false))
@@ -83,6 +106,12 @@ func TestStreamedPipelineAnswerSpanEndsOnce(t *testing.T) {
 			if got := span.Status().Description; got != tc.wantStatus {
 				t.Errorf("status description = %q, want %q", got, tc.wantStatus)
 			}
+			if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question" {
+				t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
+			}
+			if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != tc.wantOutput {
+				t.Errorf("trace output = %q (present %v), want %q", value.AsString(), ok, tc.wantOutput)
+			}
 			if tc.marker != "" {
 				spantest.AssertNoContent(t, recorder.Ended(), tc.marker)
 			}
@@ -96,13 +125,15 @@ func TestStreamedAgentAnswerSpanEndsOnce(t *testing.T) {
 		engine     *scriptedAgentEngine
 		wantCode   codes.Code
 		wantStatus string
+		wantOutput string
 	}{
 		{
 			name: "done",
 			engine: &scriptedAgentEngine{result: &types.AgentResult{
 				Answer: "Answer.", FinishReason: "stop",
 			}},
-			wantCode: codes.Unset,
+			wantCode:   codes.Unset,
+			wantOutput: "Answer.",
 		},
 		{
 			name:       "error event",
@@ -139,6 +170,16 @@ func TestStreamedAgentAnswerSpanEndsOnce(t *testing.T) {
 			}
 			if got := span.Status().Description; got != tc.wantStatus {
 				t.Errorf("status description = %q, want %q", got, tc.wantStatus)
+			}
+			if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question" {
+				t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
+			}
+			if tc.wantOutput == "" {
+				if value, ok := spantest.Attribute(span, "langfuse.trace.output"); ok {
+					t.Errorf("a failed agent answer carries trace output = %q", value.AsString())
+				}
+			} else if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != tc.wantOutput {
+				t.Errorf("trace output = %q (present %v), want %q", value.AsString(), ok, tc.wantOutput)
 			}
 			spantest.AssertNoContent(t, recorder.Ended(), "run-content-marker")
 		})
