@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/phongnd2802/trelis/internal/config"
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 const (
@@ -41,6 +42,21 @@ const (
 	// deleteObjectsAttempts is how often the delete-objects activity is
 	// retried before the cleanup workflow fails.
 	deleteObjectsAttempts = 5
+	// doclingActivityAttempts is how often a retryable conversion failure is
+	// retried before the Document fails with "OCR service unavailable". A
+	// rejection does not retry at all.
+	doclingActivityAttempts = 3
+	// defaultDoclingTimeout bounds one conversion when the workflow def names
+	// no timeout, matching parsing.docling.timeout's default.
+	defaultDoclingTimeout = 30 * time.Minute
+	// defaultDoclingHeartbeatTimeout is the heartbeat interval assumed when
+	// the workflow def names none; the worker passes max(1m, 5*poll interval).
+	defaultDoclingHeartbeatTimeout = time.Minute
+	// ocrUnavailableReason is what a Document records when the conversion
+	// fails in a way no typed application error explains, such as exhausted
+	// network retries or a heartbeat or start-to-close timeout. It names no
+	// endpoint, body or file.
+	ocrUnavailableReason = "OCR service unavailable"
 	// maxReasonLength keeps a stored failure reason short enough to show
 	// beside the Document.
 	maxReasonLength = 500
@@ -57,6 +73,30 @@ type IngestWorkflow struct {
 	// EmbedBatchSize is how many Chunks one embed-batch activity sends to the
 	// provider. Zero falls back to config.DefaultEmbeddingBatchSize.
 	EmbedBatchSize int
+	// DoclingTimeout bounds one Docling conversion, from the submit through
+	// the last poll. Zero uses defaultDoclingTimeout.
+	DoclingTimeout time.Duration
+	// DoclingHeartbeatTimeout is how long a conversion may go without a poll
+	// before Temporal times the attempt out. The worker passes
+	// max(1m, 5*poll interval); zero uses defaultDoclingHeartbeatTimeout.
+	DoclingHeartbeatTimeout time.Duration
+}
+
+// doclingTimeout is the configured conversion bound, or its default.
+func (w *IngestWorkflow) doclingTimeout() time.Duration {
+	if w.DoclingTimeout > 0 {
+		return w.DoclingTimeout
+	}
+	return defaultDoclingTimeout
+}
+
+// doclingHeartbeatTimeout is the configured conversion heartbeat timeout, or
+// its default.
+func (w *IngestWorkflow) doclingHeartbeatTimeout() time.Duration {
+	if w.DoclingHeartbeatTimeout > 0 {
+		return w.DoclingHeartbeatTimeout
+	}
+	return defaultDoclingHeartbeatTimeout
 }
 
 // Run parses and chunks one upload of a Document, removes the objects of
@@ -64,21 +104,29 @@ type IngestWorkflow struct {
 // batches on ModelTaskQueue, then marks the Document completed once no
 // embedding is missing. Parse-and-chunk runs with retries; when it still
 // fails, the workflow marks the Document failed with a short reason and ends.
-// Each batch is scheduled up front and retried alone, so one transient model
-// failure neither re-parses the Document nor repeats the batches that
-// succeeded. A failed batch, or a complete step that still sees an unembedded
-// Chunk, marks the Document failed exactly as a failed parse does. A Document
-// that no longer exists, or whose upload a re-upload superseded, is the
-// exception: there is no row of this upload to mark, so the workflow just
-// ends. A failure removing the earlier uploads is logged and does not fail
-// the Document: the #26 reconciler deletes the prefix once the Document
-// completes. The input is only the Document and upload IDs and the batches
-// pass only seq ranges (ADR-0005). The workflow does no I/O and reads no
-// clock, so it stays deterministic.
+// A Source File the parser reports as needing conversion (a scan, or a file
+// anydoc could not read) is converted with docling-serve first, on its own
+// activity with a heartbeat and DoclingTimeout, and the converted Markdown is
+// then parsed and chunked as usual. A rejected conversion fails the Document
+// with the converter's safe reason; exhausted network retries, a heartbeat
+// timeout or a start-to-close timeout fail it with "OCR service unavailable"
+// (ADR-0019). Each batch is scheduled up front and retried alone, so one
+// transient model failure neither re-parses the Document nor repeats the
+// batches that succeeded. A failed batch, or a complete step that still sees
+// an unembedded Chunk, marks the Document failed exactly as a failed parse
+// does. A Document that no longer exists, or whose upload a re-upload
+// superseded, is the exception: there is no row of this upload to mark, so the
+// workflow just ends. A failure removing the earlier uploads is logged and
+// does not fail the Document: the #26 reconciler deletes the prefix once the
+// Document completes. The input is only the Document and upload IDs and the
+// batches pass only seq ranges (ADR-0005). The workflow does no I/O and reads
+// no clock, so it stays deterministic.
 //
 // The input and the workflow ID changed for #25 (from the Document ID alone to
-// the Document and upload IDs). Trelis has no production deployment, so no
-// run in flight at deploy can replay against this code.
+// the Document and upload IDs), and the parse activity gained the optional
+// converted input for #76. Trelis has no production deployment, so no run in
+// flight at deploy can replay against this code and no workflow.GetVersion is
+// needed.
 func (w *IngestWorkflow) Run(ctx workflow.Context, documentID, uploadID string) error {
 	log := workflow.GetLogger(ctx)
 	// No workflow.GetVersion is needed for the Ingest Events (#23): they are
@@ -90,10 +138,28 @@ func (w *IngestWorkflow) Run(ctx workflow.Context, documentID, uploadID string) 
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: activityAttempts},
 	})
 
-	var chunks int
-	if err := workflow.ExecuteActivity(ctx, ParseAndChunkActivity, documentID, uploadID).Get(ctx, &chunks); err != nil {
+	var outcome types.ParseOutcome
+	if err := workflow.ExecuteActivity(ctx, ParseAndChunkActivity, documentID, uploadID,
+		(*types.ConvertedSource)(nil)).Get(ctx, &outcome); err != nil {
 		return w.fail(ctx, documentID, uploadID, err)
 	}
+	if outcome.NeedsConversion != "" {
+		var converted types.ConvertedSource
+		convertCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout: w.doclingTimeout(),
+			HeartbeatTimeout:    w.doclingHeartbeatTimeout(),
+			RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: doclingActivityAttempts},
+		})
+		if err := workflow.ExecuteActivity(convertCtx, ConvertWithDoclingActivity,
+			documentID, uploadID, outcome.NeedsConversion).Get(convertCtx, &converted); err != nil {
+			return w.failConversion(ctx, documentID, uploadID, err)
+		}
+		if err := workflow.ExecuteActivity(ctx, ParseAndChunkActivity, documentID, uploadID,
+			&converted).Get(ctx, &outcome); err != nil {
+			return w.fail(ctx, documentID, uploadID, err)
+		}
+	}
+	chunks := outcome.Chunks
 
 	// The new upload's Chunks are committed, so the previous upload's
 	// objects are no longer needed (ADR-0006). A failure here is not the
@@ -190,21 +256,8 @@ func (w *DeleteDocumentWorkflow) Run(ctx workflow.Context, documentID, uploadID 
 // runs on the ingest queue rather than the model queue.
 func (w *IngestWorkflow) fail(ctx workflow.Context, documentID, uploadID string, cause error) error {
 	log := workflow.GetLogger(ctx)
-	// A cancellation means the Document was deleted: its row is gone, and a
-	// MarkFailed run with the cancelled context would fail anyway. Return the
-	// cancellation without marking anything. The context is checked as well as
-	// the cause: a batch that failed for real before the cancel arrived still
-	// calls fail with its own error, and that run must close cancelled too. No
-	// workflow.GetVersion is needed: nothing before #24 cancelled an ingest, so
-	// no run in flight has a cancellation in its history to replay against this
-	// branch.
-	if err := ctx.Err(); errors.Is(err, workflow.ErrCanceled) {
-		log.Info("ingest cancelled; the Document is gone", "document", documentID)
+	if err := w.cancellation(ctx, documentID, cause); err != nil {
 		return err
-	}
-	if temporal.IsCanceledError(cause) {
-		log.Info("ingest cancelled; the Document is gone", "document", documentID)
-		return cause
 	}
 	switch applicationErrorType(cause) {
 	case documentNotFoundType:
@@ -215,7 +268,52 @@ func (w *IngestWorkflow) fail(ctx workflow.Context, documentID, uploadID string,
 			"document", documentID, "upload", uploadID)
 		return fmt.Errorf("ingest document %s: %w", documentID, cause)
 	}
-	reason := failureReason(cause)
+	return w.markFailed(ctx, documentID, uploadID, failureReason(cause), cause)
+}
+
+// failConversion is fail for a failed Docling conversion. A typed application
+// error keeps its meaning: a rejected Source File fails with the converter's
+// safe reason, and a gone Document or superseded upload leaves nothing to
+// mark. Anything else (exhausted network retries, a heartbeat timeout, a
+// start-to-close timeout) records exactly "OCR service unavailable", never
+// the raw transport error.
+func (w *IngestWorkflow) failConversion(ctx workflow.Context, documentID, uploadID string, cause error) error {
+	if err := w.cancellation(ctx, documentID, cause); err != nil {
+		return err
+	}
+	switch applicationErrorType(cause) {
+	case documentNotFoundType, supersededUploadType, unparseableDocumentType,
+		invalidDocumentIDType, invalidUploadIDType:
+		return w.fail(ctx, documentID, uploadID, cause)
+	}
+	return w.markFailed(ctx, documentID, uploadID, ocrUnavailableReason, cause)
+}
+
+// cancellation returns the error a run being cancelled must end with, or nil
+// when it is not cancelled. A cancellation means the Document was deleted: its
+// row is gone, and a MarkFailed run with the cancelled context would fail
+// anyway, so nothing is marked and no conversion reason is recorded. Both the
+// context and the cause are checked: an activity that failed for real before
+// the cancel arrived still reaches fail with its own error, and that run must
+// close cancelled too. No workflow.GetVersion is needed: nothing before #24
+// cancelled an ingest, so no run in flight has a cancellation in its history
+// to replay against this branch.
+func (w *IngestWorkflow) cancellation(ctx workflow.Context, documentID string, cause error) error {
+	if err := ctx.Err(); errors.Is(err, workflow.ErrCanceled) {
+		workflow.GetLogger(ctx).Info("ingest cancelled; the Document is gone", "document", documentID)
+		return err
+	}
+	if temporal.IsCanceledError(cause) {
+		workflow.GetLogger(ctx).Info("ingest cancelled; the Document is gone", "document", documentID)
+		return cause
+	}
+	return nil
+}
+
+// markFailed records reason on the Document and returns cause wrapped with
+// the Document ID. ctx carries the workflow's default activity options.
+func (w *IngestWorkflow) markFailed(ctx workflow.Context, documentID, uploadID, reason string, cause error) error {
+	log := workflow.GetLogger(ctx)
 	log.Warn("ingest failed; marking the Document failed",
 		"document", documentID, "upload", uploadID, "reason", reason)
 	failCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{

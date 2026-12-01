@@ -24,7 +24,7 @@ func TestFormatRouterReadsPlainTextAsMarkdown(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := NewFormatRouter(false).Parse(context.Background(), &types.ParseRequest{
+			got, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
 				FileContent: []byte(content),
 				FileName:    tc.fileName,
 				FileType:    tc.fileType,
@@ -43,7 +43,7 @@ func TestFormatRouterReadsPlainTextAsMarkdown(t *testing.T) {
 }
 
 func TestFormatRouterRoutesOtherFileTypesToAnydoc(t *testing.T) {
-	_, err := NewFormatRouter(false).Parse(context.Background(), &types.ParseRequest{
+	_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
 		FileContent: []byte("not a zip"),
 		FileName:    "broken.docx",
 		FileType:    "docx",
@@ -95,7 +95,7 @@ func TestEveryUploadableFileTypeHasAParser(t *testing.T) {
 			if !SupportsFileType(ext) {
 				t.Errorf("SupportsFileType(%q) = false for a listed type", ext)
 			}
-			_, err := NewFormatRouter(false).Parse(context.Background(), &types.ParseRequest{
+			_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
 				FileContent: []byte("not a real document"),
 				FileName:    "upload." + ext,
 				FileType:    ext,
@@ -111,7 +111,7 @@ func TestFormatRouterRejectsAnUnsupportedFileType(t *testing.T) {
 	if SupportsFileType("exe") {
 		t.Fatal(`SupportsFileType("exe") = true`)
 	}
-	_, err := NewFormatRouter(false).Parse(context.Background(), &types.ParseRequest{
+	_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
 		FileContent: []byte("MZ"), FileName: "tool.exe", FileType: "exe",
 	})
 	if !errors.Is(err, ErrUnsupportedFileType) {

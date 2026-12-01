@@ -26,6 +26,10 @@ type Chunk struct {
 	StartOffset int `json:"start_offset"`
 	// EndOffset is the rune just past the last one in Content
 	EndOffset int `json:"end_offset"`
+	// Pages lists the Source File pages the Chunk covers, sorted and
+	// distinct, when its Document was parsed from a Docling conversion. It is
+	// nil for a Chunk parsed from the Source File's own text.
+	Pages []int `json:"pages"`
 	// Creation time of the Chunk
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -79,6 +83,9 @@ type ChunkingResult struct {
 	TierChain []string
 	// Rejected holds the tiers whose output the validator rejected, with why.
 	Rejected []ChunkingRejection
+	// NeedsConversion is the reason the Source File needs the fallback
+	// converter; empty once Chunks were stored, and Chunks is then 0.
+	NeedsConversion ConversionReason
 }
 
 // ChunkingRejection is one rejected chunking tier and the validator's reason.

@@ -181,7 +181,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Returns the Chunk, without its embedding, when the caller can read its Document. A Chunk that does not exist and one whose Document the caller cannot read answer the same 404, so a Restricted Document's existence is not revealed.",
+                "description": "Returns the Chunk, without its embedding, when the caller can read its Document. pages lists the Source File pages a Docling-converted Chunk covers, sorted and distinct; it is null for a Chunk parsed from the Source File's own text. A Chunk that does not exist and one whose Document the caller cannot read answer the same 404, so a Restricted Document's existence is not revealed.",
                 "produces": [
                     "application/json"
                 ],
@@ -553,7 +553,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List. owned is true when the caller is the Document's owner.",
+                "description": "Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List. owned is true when the caller is the Document's owner. parser names what produced its parsed Markdown (plaintext, anydoc or docling), or is null for a Document ingested before it was recorded.",
                 "produces": [
                     "application/json"
                 ],
@@ -2387,6 +2387,13 @@ const docTemplate = `{
                     "description": "Unique identifier of the Chunk",
                     "type": "string"
                 },
+                "pages": {
+                    "description": "Pages lists the Source File pages the Chunk covers, sorted and\ndistinct, when its Document was parsed from a Docling conversion. It is\nnil for a Chunk parsed from the Source File's own text.",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
                 "seq": {
                     "description": "Seq orders the Chunks of one Document, starting at 0",
                     "type": "integer"
@@ -2510,6 +2517,14 @@ const docTemplate = `{
                     "description": "Parse status of the Document",
                     "type": "string"
                 },
+                "parser": {
+                    "description": "Parser is the recorded name of whatever produced the Document's parsed\nMarkdown (plaintext, anydoc or docling), or nil for a Document ingested\nbefore it was recorded.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/types.DocumentParser"
+                        }
+                    ]
+                },
                 "title": {
                     "description": "Title of the Document; the file name at upload",
                     "type": "string"
@@ -2519,6 +2534,19 @@ const docTemplate = `{
                     "type": "string"
                 }
             }
+        },
+        "types.DocumentParser": {
+            "type": "string",
+            "enum": [
+                "plaintext",
+                "anydoc",
+                "docling"
+            ],
+            "x-enum-varnames": [
+                "DocumentParserPlaintext",
+                "DocumentParserAnydoc",
+                "DocumentParserDocling"
+            ]
         },
         "types.Group": {
             "type": "object",

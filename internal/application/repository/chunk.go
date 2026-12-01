@@ -59,6 +59,7 @@ func (r *chunkRepository) GetReadableChunk(ctx context.Context, principalID, id 
 		ContextHeader: row.ContextHeader,
 		StartOffset:   int(row.StartOffset),
 		EndOffset:     int(row.EndOffset),
+		Pages:         convertPages[int](row.Pages),
 		CreatedAt:     row.CreatedAt,
 	}, nil
 }
@@ -100,6 +101,7 @@ func (r *chunkRepository) ListReadableDocumentChunks(ctx context.Context, princi
 			ContextHeader: row.ContextHeader,
 			StartOffset:   int(row.StartOffset),
 			EndOffset:     int(row.EndOffset),
+			Pages:         convertPages[int](row.Pages),
 			CreatedAt:     row.CreatedAt,
 		})
 	}
@@ -176,6 +178,7 @@ func (r *chunkRepository) ReplaceChunks(ctx context.Context, documentID uuid.UUI
 			ContextHeader: c.ContextHeader,
 			StartOffset:   int32(c.StartOffset),
 			EndOffset:     int32(c.EndOffset),
+			Pages:         convertPages[int32](c.Pages),
 		}
 		if len(set.ParentOf) != 0 {
 			params.ParentID = pgtype.UUID{Bytes: parentIDs[set.ParentOf[i]], Valid: true}
@@ -352,6 +355,20 @@ func newChunkMatch(id, documentID uuid.UUID, seq int32, content, contextHeader s
 		ParentID: parent,
 		Score:    score,
 	}
+}
+
+// convertPages narrows or widens the int[] column for a Chunk's page
+// numbers. An empty list stays nil, so a Chunk not parsed by Docling reads
+// back as JSON null rather than [].
+func convertPages[To ~int | ~int32, From ~int | ~int32](pages []From) []To {
+	if len(pages) == 0 {
+		return nil
+	}
+	out := make([]To, len(pages))
+	for i, page := range pages {
+		out[i] = To(page)
+	}
+	return out
 }
 
 // vectorText renders vector in pgvector's text form, [0.1,0.2], which the

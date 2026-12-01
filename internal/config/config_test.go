@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1318,6 +1319,161 @@ func TestValidateMCPHTTPConnectChecksOnlyTheEndpoint(t *testing.T) {
 				t.Errorf("error %q does not mention %q", errs[0], tc.want)
 			}
 		})
+	}
+}
+
+func TestDoclingDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Docling{
+		BaseURL:         "http://localhost:5001",
+		OCREngine:       "easyocr",
+		OCRLang:         []string{"en", "vi"},
+		MinCharsPerPage: 50,
+		Timeout:         30 * time.Minute,
+		PollInterval:    2 * time.Second,
+	}
+	if !slices.Equal(cfg.Parsing.Docling.OCRLang, want.OCRLang) {
+		t.Errorf("Docling.OCRLang = %v, want %v", cfg.Parsing.Docling.OCRLang, want.OCRLang)
+	}
+	got := cfg.Parsing.Docling
+	if got.BaseURL != want.BaseURL || got.OCREngine != want.OCREngine ||
+		got.MinCharsPerPage != want.MinCharsPerPage || got.Timeout != want.Timeout ||
+		got.PollInterval != want.PollInterval {
+		t.Errorf("Docling = %+v, want %+v with ocr_lang %v", got, want, want.OCRLang)
+	}
+	if !cfg.Parsing.Docling.Enabled() {
+		t.Error("Docling.Enabled() = false, want the default base URL to enable the fallback")
+	}
+}
+
+func TestDoclingIsReadFromEnv(t *testing.T) {
+	for key, value := range map[string]string{
+		"TRELIS_PARSING_DOCLING_BASE_URL":           "http://docling:5001",
+		"TRELIS_PARSING_DOCLING_OCR_ENGINE":         "tesseract",
+		"TRELIS_PARSING_DOCLING_OCR_LANG":           "en,vi,fr",
+		"TRELIS_PARSING_DOCLING_MIN_CHARS_PER_PAGE": "12",
+		"TRELIS_PARSING_DOCLING_TIMEOUT":            "45m",
+		"TRELIS_PARSING_DOCLING_POLL_INTERVAL":      "500ms",
+	} {
+		t.Setenv(key, value)
+	}
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	docling := cfg.Parsing.Docling
+	if docling.BaseURL != "http://docling:5001" || docling.OCREngine != "tesseract" ||
+		docling.MinCharsPerPage != 12 || docling.Timeout != 45*time.Minute ||
+		docling.PollInterval != 500*time.Millisecond {
+		t.Errorf("Docling = %+v, want the env values", docling)
+	}
+	if want := []string{"en", "vi", "fr"}; !slices.Equal(docling.OCRLang, want) {
+		t.Errorf("Docling.OCRLang = %v, want the env list %v", docling.OCRLang, want)
+	}
+}
+
+func TestAnEmptyDoclingBaseURLDisablesTheFallback(t *testing.T) {
+	t.Setenv("TRELIS_PARSING_DOCLING_BASE_URL", "")
+
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Parsing.Docling.Enabled() {
+		t.Error("Docling.Enabled() = true with an empty base_url, want it disabled")
+	}
+	// The other keys keep their values; disabling is one empty URL.
+	if cfg.Parsing.Docling.OCREngine == "" || len(cfg.Parsing.Docling.OCRLang) == 0 {
+		t.Errorf("Docling = %+v, want the other settings kept while disabled", cfg.Parsing.Docling)
+	}
+}
+
+func TestDoclingIsReadFromYAML(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML+`
+parsing:
+  docling:
+    base_url: http://docling:5001
+    ocr_engine: tesseract
+    ocr_lang: [vi, en]
+    min_chars_per_page: 0
+    timeout: 10m
+    poll_interval: 1s
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	docling := cfg.Parsing.Docling
+	want := Docling{
+		BaseURL:         "http://docling:5001",
+		OCREngine:       "tesseract",
+		OCRLang:         []string{"vi", "en"},
+		MinCharsPerPage: 0,
+		Timeout:         10 * time.Minute,
+		PollInterval:    time.Second,
+	}
+	if docling.BaseURL != want.BaseURL || docling.OCREngine != want.OCREngine ||
+		docling.MinCharsPerPage != want.MinCharsPerPage || docling.Timeout != want.Timeout ||
+		docling.PollInterval != want.PollInterval {
+		t.Errorf("Docling = %+v, want %+v", docling, want)
+	}
+	if !slices.Equal(docling.OCRLang, want.OCRLang) {
+		t.Errorf("Docling.OCRLang = %v, want %v", docling.OCRLang, want.OCRLang)
+	}
+}
+
+func TestLoadRejectsInvalidDocling(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     map[string]string
+		wantMsg string
+	}{
+		{"base url without a scheme", map[string]string{
+			"TRELIS_PARSING_DOCLING_BASE_URL": "docling:5001"}, "parsing.docling.base_url"},
+		{"base url not http", map[string]string{
+			"TRELIS_PARSING_DOCLING_BASE_URL": "ftp://docling:5001"}, "parsing.docling.base_url"},
+		{"empty ocr engine while enabled", map[string]string{
+			"TRELIS_PARSING_DOCLING_OCR_ENGINE": " "}, "parsing.docling.ocr_engine"},
+		{"empty ocr languages while enabled", map[string]string{
+			"TRELIS_PARSING_DOCLING_OCR_LANG": " "}, "parsing.docling.ocr_lang"},
+		{"negative min chars per page", map[string]string{
+			"TRELIS_PARSING_DOCLING_MIN_CHARS_PER_PAGE": "-1"}, "parsing.docling.min_chars_per_page"},
+		{"zero timeout", map[string]string{
+			"TRELIS_PARSING_DOCLING_TIMEOUT": "0s"}, "parsing.docling.timeout"},
+		{"negative timeout", map[string]string{
+			"TRELIS_PARSING_DOCLING_TIMEOUT": "-1s"}, "parsing.docling.timeout"},
+		{"zero poll interval", map[string]string{
+			"TRELIS_PARSING_DOCLING_POLL_INTERVAL": "0s"}, "parsing.docling.poll_interval"},
+		{"poll interval at the timeout", map[string]string{
+			"TRELIS_PARSING_DOCLING_TIMEOUT":       "10s",
+			"TRELIS_PARSING_DOCLING_POLL_INTERVAL": "10s"}, "parsing.docling.poll_interval"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := Load(writeConfig(t, validYAML))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error %q does not mention %q", err, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestDoclingEngineAndLanguagesMayBeEmptyWhileDisabled(t *testing.T) {
+	t.Setenv("TRELIS_PARSING_DOCLING_BASE_URL", "")
+	t.Setenv("TRELIS_PARSING_DOCLING_OCR_ENGINE", "")
+	t.Setenv("TRELIS_PARSING_DOCLING_OCR_LANG", "")
+
+	if _, err := Load(writeConfig(t, validYAML)); err != nil {
+		t.Errorf("Load = %v, want an empty engine and language list accepted while Docling is off", err)
 	}
 }
 

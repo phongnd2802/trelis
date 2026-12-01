@@ -294,14 +294,15 @@ func (c *server) documentUploadID(t *testing.T, id string) uuid.UUID {
 }
 
 type documentBody struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	FileName    string `json:"file_name"`
-	FileType    string `json:"file_type"`
-	FileSize    int64  `json:"file_size"`
-	FileHash    string `json:"file_hash"`
-	ParseStatus string `json:"parse_status"`
-	Owned       bool   `json:"owned"`
+	ID          string  `json:"id"`
+	Title       string  `json:"title"`
+	FileName    string  `json:"file_name"`
+	FileType    string  `json:"file_type"`
+	FileSize    int64   `json:"file_size"`
+	FileHash    string  `json:"file_hash"`
+	ParseStatus string  `json:"parse_status"`
+	Parser      *string `json:"parser"`
+	Owned       bool    `json:"owned"`
 	AccessList  *struct {
 		Principals []string `json:"principals"`
 		Groups     []string `json:"groups"`
@@ -1051,5 +1052,32 @@ func TestADeleteSucceedsWhenTheCleanupWorkflowWillNotStart(t *testing.T) {
 	}
 	if got := c.ingest.deletedIDs(); len(got) != 1 {
 		t.Errorf("StartDocumentDelete called %d times, want once even though it failed", len(got))
+	}
+}
+
+func TestADocumentJSONCarriesItsParserAndNullForAnOldOne(t *testing.T) {
+	c := newServer(t, "alice")
+	id := c.uploaded("alice", upFile("luat-thue.txt", "Điều 1. Phạm vi điều chỉnh"))
+
+	rec := get(t, c.h, "/documents/"+id, c.key("alice"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /documents/%s = %d %s, want 200", id, rec.Code, rec.Body)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(decode(t, rec).Data, &raw); err != nil {
+		t.Fatalf("data in %s is not an object: %v", rec.Body, err)
+	}
+	if value, ok := raw["parser"]; !ok || value != nil {
+		t.Errorf(`parser = %v (present %t), want null for a Document ingested before it was recorded`, value, ok)
+	}
+
+	documentID := uuid.MustParse(id)
+	if err := repository.NewDocumentRepository(c.store).SetParser(c.ctx, documentID,
+		types.DocumentParserAnydoc); err != nil {
+		t.Fatalf("SetParser: %v", err)
+	}
+	doc := decodeDoc(t, get(t, c.h, "/documents/"+id, c.key("alice")))
+	if doc.Parser == nil || *doc.Parser != string(types.DocumentParserAnydoc) {
+		t.Errorf("parser = %v, want %q", doc.Parser, types.DocumentParserAnydoc)
 	}
 }

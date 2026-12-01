@@ -156,6 +156,10 @@ type DocumentRepository interface {
 	// reason shown with it; any other status clears the reason. It returns
 	// ErrDocumentNotFound when no row matches.
 	SetParseStatus(ctx context.Context, id uuid.UUID, status, parseError string) error
+	// SetParser records the parser that produced the Document's parsed
+	// Markdown. It starts no transaction: the caller runs it in the one that
+	// commits the Chunks. It returns ErrDocumentNotFound when no row matches.
+	SetParser(ctx context.Context, id uuid.UUID, parser types.DocumentParser) error
 	// DeleteDocument removes the Document row and everything derived from it,
 	// returning the upload ID the row had when it was deleted so the cleanup
 	// cancels that upload's ingest. It returns ErrDocumentNotFound when no row

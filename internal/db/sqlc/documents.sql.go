@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const anyRestrictedDocument = `-- name: AnyRestrictedDocument :one
@@ -45,7 +46,7 @@ func (q *Queries) CountReadableDocuments(ctx context.Context, principalID uuid.U
 const createDocument = `-- name: CreateDocument :one
 INSERT INTO documents (id, owner_id, title, file_name, file_type, file_size, file_hash, upload_id, object_key, everyone)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone
+RETURNING id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser
 `
 
 type CreateDocumentParams struct {
@@ -91,6 +92,7 @@ func (q *Queries) CreateDocument(ctx context.Context, arg CreateDocumentParams) 
 		&i.ParseError,
 		&i.IngestEventSeq,
 		&i.Everyone,
+		&i.Parser,
 	)
 	return i, err
 }
@@ -131,7 +133,7 @@ func (q *Queries) DeleteDocumentPrincipalGrants(ctx context.Context, documentID 
 }
 
 const getDocumentByID = `-- name: GetDocumentByID :one
-SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone FROM documents WHERE id = $1
+SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser FROM documents WHERE id = $1
 `
 
 // The system view of one Document, with no access check: the ingest
@@ -155,12 +157,13 @@ func (q *Queries) GetDocumentByID(ctx context.Context, id uuid.UUID) (Document, 
 		&i.ParseError,
 		&i.IngestEventSeq,
 		&i.Everyone,
+		&i.Parser,
 	)
 	return i, err
 }
 
 const getDocumentByOwnerAndHash = `-- name: GetDocumentByOwnerAndHash :one
-SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone FROM documents WHERE owner_id = $1 AND file_hash = $2
+SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser FROM documents WHERE owner_id = $1 AND file_hash = $2
 `
 
 type GetDocumentByOwnerAndHashParams struct {
@@ -187,6 +190,7 @@ func (q *Queries) GetDocumentByOwnerAndHash(ctx context.Context, arg GetDocument
 		&i.ParseError,
 		&i.IngestEventSeq,
 		&i.Everyone,
+		&i.Parser,
 	)
 	return i, err
 }
@@ -219,7 +223,7 @@ func (q *Queries) GetDocumentUploadID(ctx context.Context, id uuid.UUID) (uuid.U
 }
 
 const getReadableDocument = `-- name: GetReadableDocument :one
-SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone FROM documents
+SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser FROM documents
 WHERE id = $1 AND can_read_document(id, $2::uuid)
 `
 
@@ -249,6 +253,7 @@ func (q *Queries) GetReadableDocument(ctx context.Context, arg GetReadableDocume
 		&i.ParseError,
 		&i.IngestEventSeq,
 		&i.Everyone,
+		&i.Parser,
 	)
 	return i, err
 }
@@ -437,7 +442,7 @@ func (q *Queries) ListReadableDocumentIDs(ctx context.Context, principalID uuid.
 }
 
 const listReadableDocuments = `-- name: ListReadableDocuments :many
-SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone FROM documents
+SELECT id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser FROM documents
 WHERE can_read_document(id, $1::uuid)
 ORDER BY created_at DESC, id
 LIMIT $3 OFFSET $2
@@ -475,6 +480,7 @@ func (q *Queries) ListReadableDocuments(ctx context.Context, arg ListReadableDoc
 			&i.ParseError,
 			&i.IngestEventSeq,
 			&i.Everyone,
+			&i.Parser,
 		); err != nil {
 			return nil, err
 		}
@@ -526,9 +532,10 @@ SET upload_id = $1,
     title = $7,
     parse_status = 'pending',
     parse_error = NULL,
+    parser = NULL,
     updated_at = now()
 WHERE id = $8 AND upload_id = $9
-RETURNING id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone
+RETURNING id, owner_id, title, file_name, file_type, file_size, file_hash, object_key, parse_status, created_at, updated_at, upload_id, parse_error, ingest_event_seq, everyone, parser
 `
 
 type ReplaceDocumentUploadParams struct {
@@ -579,6 +586,7 @@ func (q *Queries) ReplaceDocumentUpload(ctx context.Context, arg ReplaceDocument
 		&i.ParseError,
 		&i.IngestEventSeq,
 		&i.Everyone,
+		&i.Parser,
 	)
 	return i, err
 }
@@ -624,6 +632,28 @@ type SetDocumentParseStatusParams struct {
 // Document that did not fail. execrows lets the caller notice a missing row.
 func (q *Queries) SetDocumentParseStatus(ctx context.Context, arg SetDocumentParseStatusParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setDocumentParseStatus, arg.ParseStatus, arg.ParseError, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setDocumentParser = `-- name: SetDocumentParser :execrows
+UPDATE documents
+SET parser = $1,
+    updated_at = now()
+WHERE id = $2
+`
+
+type SetDocumentParserParams struct {
+	Parser pgtype.Text
+	ID     uuid.UUID
+}
+
+// Records the parser that produced the parsed Markdown, in the transaction
+// that commits the Chunks. execrows lets the caller notice a missing row.
+func (q *Queries) SetDocumentParser(ctx context.Context, arg SetDocumentParserParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setDocumentParser, arg.Parser, arg.ID)
 	if err != nil {
 		return 0, err
 	}

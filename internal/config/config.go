@@ -44,6 +44,7 @@ type Config struct {
 	Models       Models       `mapstructure:"models"`
 	Chunking     Chunking     `mapstructure:"chunking"`
 	Figures      Figures      `mapstructure:"figures"`
+	Parsing      Parsing      `mapstructure:"parsing"`
 	Conversation Conversation `mapstructure:"conversation"`
 	Agent        Agent        `mapstructure:"agent"`
 	MCP          MCP          `mapstructure:"mcp"`
@@ -156,6 +157,12 @@ func Load(path string) (*Config, error) {
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	// Viper ignores an empty environment value by default, so an operator
+	// could not disable Docling by exporting an empty base URL. Setting it
+	// explicitly keeps that one documented switch working.
+	if value, ok := os.LookupEnv(envName("parsing.docling.base_url")); ok && strings.TrimSpace(value) == "" {
+		v.Set("parsing.docling.base_url", "")
 	}
 
 	var cfg Config
@@ -282,6 +289,7 @@ func (c *Config) validate() error {
 	errs = append(errs, c.Models.validate()...)
 	errs = append(errs, c.Chunking.validate()...)
 	errs = append(errs, c.Figures.validate()...)
+	errs = append(errs, c.Parsing.Docling.validate()...)
 	errs = append(errs, c.Conversation.validate()...)
 	errs = append(errs, c.Agent.validate()...)
 	errs = append(errs, c.MCP.validate()...)

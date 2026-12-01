@@ -325,7 +325,7 @@ func (h *DocumentHandler) handleDuplicateDocumentError(ctx context.Context, w ht
 // existence is not revealed. Only the owner sees its Access List.
 //
 //	@Summary		Get a Document
-//	@Description	Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List. owned is true when the caller is the Document's owner.
+//	@Description	Returns the Document, or 404 when it does not exist or the caller cannot read it, so a Restricted Document's existence is not revealed. Only the owner sees its Access List. owned is true when the caller is the Document's owner. parser names what produced its parsed Markdown (plaintext, anydoc or docling), or is null for a Document ingested before it was recorded.
 //	@Tags			documents
 //	@Produce		json
 //	@Security		bearerAuth

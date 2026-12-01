@@ -26,7 +26,7 @@ func NewChunkHandler(service interfaces.ChunkService) *ChunkHandler {
 // so a Restricted Document's existence is not revealed.
 //
 //	@Summary		Get a Chunk
-//	@Description	Returns the Chunk, without its embedding, when the caller can read its Document. A Chunk that does not exist and one whose Document the caller cannot read answer the same 404, so a Restricted Document's existence is not revealed.
+//	@Description	Returns the Chunk, without its embedding, when the caller can read its Document. pages lists the Source File pages a Docling-converted Chunk covers, sorted and distinct; it is null for a Chunk parsed from the Source File's own text. A Chunk that does not exist and one whose Document the caller cannot read answer the same 404, so a Restricted Document's existence is not revealed.
 //	@Tags			chunks
 //	@Produce		json
 //	@Security		bearerAuth

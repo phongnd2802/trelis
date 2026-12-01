@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,10 +41,25 @@ type ingestService struct {
 	// says whether a parse selects Figures at all and with which limits.
 	figures        interfaces.FigureRepository
 	figureSettings FigureSettings
+	// converter turns a Source File the parser cannot index into Markdown and
+	// a page layout. A nil converter disables the fallback, so an unreadable
+	// Source File fails with "OCR not configured" instead of waiting for a
+	// converter that is not configured.
+	converter interfaces.SourceConverter
 }
 
 // IngestOption configures the ingest service.
 type IngestOption func(*ingestService)
+
+// WithSourceConverter sets the fallback converter ingest runs for a Source
+// File the parser cannot index. It is generic, so a second converter such as
+// a VLM step needs no new service code. Setting one enables the fallback;
+// leaving it unset disables it.
+func WithSourceConverter(converter interfaces.SourceConverter) IngestOption {
+	return func(s *ingestService) {
+		s.converter = converter
+	}
+}
 
 // WithFigures makes the parse activity store the images it keeps as Figures
 // and replace the Document's Figure rows in the transaction that commits its
@@ -75,17 +91,24 @@ func NewIngestService(store db.Store, documents interfaces.DocumentRepository,
 
 // ParseAndChunk parses one upload of a Document's Source File, splits the
 // Markdown into Chunks and, in one transaction, replaces the Document's
-// Chunks and Parent Chunks. It stores the parsed Markdown at
-// file.MarkdownKey, so a reader can map a Chunk's offsets back onto the exact
-// text they index; the bytes are written only once the split has Chunks, and
-// a retry overwrites the same key. It leaves the Document processing for the
-// embed batches; Complete marks it completed once every Chunk has a vector.
-// It reports what it stored and how the tier chain chose it, and records
-// parse_started for attempt before it starts and parse_finished in the
-// transaction that commits the Chunks; each event is committed only while
-// uploadID is still the Document's current upload. With parent-child mode off
-// only the Chunks are stored; with it on the Parent Chunks are stored as well
-// but never embedded. A *types.UnparseableError means the Source File cannot
+// Chunks and Parent Chunks, records the parser that produced the Markdown and
+// leaves it processing. It stores the parsed Markdown at file.MarkdownKey, so
+// a reader can map a Chunk's offsets back onto the exact text they index; the
+// bytes are written only once the split has Chunks, and a retry overwrites
+// the same key. It leaves the Document processing for the embed batches;
+// Complete marks it completed once every Chunk has a vector. It returns the
+// full chunking report — counts and the tier chain the splitter chose — or
+// the reason the Source File needs the fallback converter, storing nothing in
+// that case, and records parse_started for attempt before it starts and
+// parse_finished in the transaction that commits the Chunks; each event is
+// committed only while uploadID is still the Document's current upload. With
+// parent-child mode off only the Chunks are stored; with it on the Parent
+// Chunks are stored as well but never embedded.
+//
+// converted, when set, names the Markdown a fallback converter stored under
+// this upload; it is read instead of parsing the Source File and then takes
+// exactly the same path, with each Chunk's Pages set from the layout object
+// the converter wrote. A *types.UnparseableError means the Source File cannot
 // be turned into text, a *types.DocumentNotFoundError means the row is gone
 // and a *types.SupersededUploadError means a newer upload owns it; none can
 // be fixed by retrying. A storage or database failure is not, so the activity
@@ -98,7 +121,9 @@ func NewIngestService(store db.Store, documents interfaces.DocumentRepository,
 // workflow.GetVersion is needed. A retry rebuilds the same keys and IDs and
 // overwrites them, and a replaced upload's objects go with its prefix, in
 // DeleteSupersededUploads and the Document delete cleanup alike.
-func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID uuid.UUID, attempt int) (types.ChunkingResult, error) {
+func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID uuid.UUID,
+	attempt int, converted *types.ConvertedSource,
+) (types.ChunkingResult, error) {
 	doc, err := s.documents.GetDocumentByID(ctx, documentID)
 	if err != nil {
 		return types.ChunkingResult{}, ingestDocumentError(err)
@@ -120,27 +145,18 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 		return types.ChunkingResult{}, ingestDocumentError(err)
 	}
 
-	body, err := s.files.GetFile(ctx, doc.ObjectKey)
+	result, err := s.parseSource(ctx, doc, converted)
 	if err != nil {
-		return types.ChunkingResult{}, fmt.Errorf("open Source File of document %s: %w", documentID, err)
-	}
-	fileContent, readErr := io.ReadAll(body)
-	closeErr := body.Close()
-	if readErr != nil {
-		return types.ChunkingResult{}, fmt.Errorf("read Source File of document %s: %w", documentID, readErr)
-	}
-	if closeErr != nil {
-		return types.ChunkingResult{}, fmt.Errorf("close Source File of document %s: %w", documentID, closeErr)
-	}
-
-	result, err := s.parser.Parse(ctx, &types.ParseRequest{
-		FileContent: fileContent,
-		FileName:    doc.FileName,
-		FileType:    doc.FileType,
-		Title:       doc.Title,
-	})
-	if err != nil {
-		return types.ChunkingResult{}, types.NewUnparseableError("the Source File could not be parsed", err)
+		var needs *types.NeedsConversionError
+		if errors.As(err, &needs) {
+			if s.converter == nil {
+				return types.ChunkingResult{}, types.NewUnparseableError("OCR not configured", err)
+			}
+			// The parse_started event was committed, which is the progress a
+			// client sees until the converted parse starts.
+			return types.ChunkingResult{NeedsConversion: needs.Reason}, nil
+		}
+		return types.ChunkingResult{}, err
 	}
 	figures := s.selectFiguresForParse(documentID, uploadID, result)
 	split, diag := chunker.SplitParentChildWithDiagnostics(result.MarkdownContent, s.splitter)
@@ -148,6 +164,13 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 		// The splitter has no Chunks only when the Markdown is blank, which no
 		// retry can change.
 		return types.ChunkingResult{}, types.NewUnparseableError("the Source File has no extractable text", nil)
+	}
+	withParents := s.splitter.ParentChunkSize > 0
+	set := chunkSet(documentID, split, withParents)
+	if converted != nil {
+		if err := s.applyLayout(ctx, documentID, uploadID, set.Chunks); err != nil {
+			return types.ChunkingResult{}, err
+		}
 	}
 	// Write the objects only once the split has Chunks: a parse that stores
 	// nothing must not leave objects under the upload, where no reconcile
@@ -161,8 +184,6 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 		[]byte(result.MarkdownContent), file.MarkdownContentType); err != nil {
 		return types.ChunkingResult{}, fmt.Errorf("store parsed Markdown of document %s: %w", documentID, err)
 	}
-	withParents := s.splitter.ParentChunkSize > 0
-	set := chunkSet(documentID, split, withParents)
 
 	err = s.store.ExecTx(ctx, func(ctx context.Context) error {
 		if err := s.appendEvent(ctx, documentID, uploadID, types.IngestEventParseFinished,
@@ -172,12 +193,173 @@ func (s *ingestService) ParseAndChunk(ctx context.Context, documentID, uploadID 
 		if err := s.replaceFigures(ctx, documentID, uploadID, figures); err != nil {
 			return err
 		}
+		if err := s.documents.SetParser(ctx, documentID, result.Parser); err != nil {
+			return ingestDocumentError(err)
+		}
 		return s.chunks.ReplaceChunks(ctx, documentID, set)
 	})
 	if err != nil {
 		return types.ChunkingResult{}, err
 	}
 	return chunkingResult(split, diag, withParents), nil
+}
+
+// parseSource turns one upload into Markdown: from the converter's stored
+// text when converted names one, else by parsing the Source File. A
+// *types.NeedsConversionError from the parser is returned unchanged so the
+// caller can ask for the fallback.
+func (s *ingestService) parseSource(ctx context.Context, doc *types.Document,
+	converted *types.ConvertedSource,
+) (*types.ParseResult, error) {
+	if converted != nil {
+		if converted.Converter == "" || converted.Key == "" {
+			return nil, fmt.Errorf("document %s: converted Source File names no converter or key", doc.ID)
+		}
+		markdown, err := s.readObject(ctx, converted.Key, "converted Markdown", doc.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &types.ParseResult{
+			MarkdownContent: string(markdown),
+			Parser:          converted.Converter,
+		}, nil
+	}
+
+	fileContent, err := s.readObject(ctx, doc.ObjectKey, "Source File", doc.ID)
+	if err != nil {
+		return nil, err
+	}
+	result, err := s.parser.Parse(ctx, &types.ParseRequest{
+		FileContent: fileContent,
+		FileName:    doc.FileName,
+		FileType:    doc.FileType,
+		Title:       doc.Title,
+	})
+	if err != nil {
+		var needs *types.NeedsConversionError
+		if errors.As(err, &needs) {
+			return nil, err
+		}
+		return nil, types.NewUnparseableError("the Source File could not be parsed", err)
+	}
+	if result.Parser == "" {
+		return nil, fmt.Errorf("document %s: the parser named no parser", doc.ID)
+	}
+	return result, nil
+}
+
+// readObject reads one whole object under an upload. A missing object is an
+// error: the caller's retry is what covers a transient store failure.
+func (s *ingestService) readObject(ctx context.Context, key, what string, documentID uuid.UUID) ([]byte, error) {
+	body, err := s.files.GetFile(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("open %s of document %s: %w", what, documentID, err)
+	}
+	data, readErr := io.ReadAll(body)
+	closeErr := body.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s of document %s: %w", what, documentID, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close %s of document %s: %w", what, documentID, closeErr)
+	}
+	return data, nil
+}
+
+// applyLayout sets each Chunk's Pages from the layout entries its
+// [StartOffset, EndOffset) overlaps, sorted and distinct. An empty overlap
+// leaves Pages nil, so a Chunk the layout does not cover is not reported as
+// covering page 0 or an empty list.
+func (s *ingestService) applyLayout(ctx context.Context, documentID, uploadID uuid.UUID,
+	chunks []*types.Chunk,
+) error {
+	data, err := s.readObject(ctx, file.LayoutKey(documentID, uploadID), "layout", documentID)
+	if err != nil {
+		return err
+	}
+	var entries []types.LayoutEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return fmt.Errorf("decode layout of document %s: %w", documentID, err)
+	}
+	for _, chunk := range chunks {
+		pages := make([]int, 0)
+		for _, entry := range entries {
+			if entry.Page > 0 && entry.Start < chunk.EndOffset && entry.End > chunk.StartOffset {
+				pages = append(pages, entry.Page)
+			}
+		}
+		slices.Sort(pages)
+		pages = slices.Compact(pages)
+		if len(pages) > 0 {
+			chunk.Pages = pages
+		}
+	}
+	return nil
+}
+
+// ConvertSource reads one upload's Source File and converts it with the
+// configured fallback converter, heartbeating through heartbeat on every
+// poll while it works. It stores the converted Markdown and the layout map
+// under the upload prefix, next to parsed.md, so delete, superseded-upload
+// cleanup and the reconciler remove them with the prefix. A
+// *types.UnparseableError means the converter rejected the file; any other
+// error is retryable.
+func (s *ingestService) ConvertSource(ctx context.Context, documentID, uploadID uuid.UUID,
+	reason types.ConversionReason, heartbeat func(),
+) (types.ConvertedSource, error) {
+	if s.converter == nil {
+		return types.ConvertedSource{}, fmt.Errorf("convert document %s: no Source converter configured", documentID)
+	}
+	doc, err := s.documents.GetDocumentByID(ctx, documentID)
+	if err != nil {
+		return types.ConvertedSource{}, ingestDocumentError(err)
+	}
+	if err := currentUploadError(doc.UploadID, uploadID); err != nil {
+		return types.ConvertedSource{}, err
+	}
+	fileContent, err := s.readObject(ctx, doc.ObjectKey, "Source File", documentID)
+	if err != nil {
+		return types.ConvertedSource{}, err
+	}
+	result, err := s.converter.Convert(ctx, types.ConversionRequest{
+		FileName: doc.FileName,
+		Content:  fileContent,
+		ForceOCR: reason == types.ConversionReasonScanned,
+	}, heartbeat)
+	if err != nil {
+		return types.ConvertedSource{}, err
+	}
+	convertedKey := file.ConvertedMarkdownKey(documentID, uploadID)
+	if err := s.files.PutObject(ctx, convertedKey, []byte(result.Markdown), file.MarkdownContentType); err != nil {
+		return types.ConvertedSource{}, fmt.Errorf("store converted Markdown of document %s: %w", documentID, err)
+	}
+	if err := s.files.PutObject(ctx, file.LayoutKey(documentID, uploadID), result.Layout, file.LayoutContentType); err != nil {
+		return types.ConvertedSource{}, fmt.Errorf("store layout of document %s: %w", documentID, err)
+	}
+	return types.ConvertedSource{Converter: s.converter.Name(), Key: convertedKey}, nil
+}
+
+// chunkingResult is the activity-facing report of a split: the stored counts,
+// the tier whose output was used and every tier the chain tried or the
+// validator rejected. The reasons mention sizes and offsets, never Document
+// text.
+func chunkingResult(split chunker.ParentChildResult, diag *chunker.Diagnostics, parents bool) types.ChunkingResult {
+	result := types.ChunkingResult{
+		Chunks:    len(split.Children),
+		Tier:      string(diag.SelectedTier),
+		TierChain: make([]string, len(diag.TierChain)),
+		Rejected:  make([]types.ChunkingRejection, len(diag.Rejected)),
+	}
+	if parents {
+		result.ParentChunks = len(split.Parents)
+	}
+	for i, tier := range diag.TierChain {
+		result.TierChain[i] = string(tier)
+	}
+	for i, rejection := range diag.Rejected {
+		result.Rejected[i] = types.ChunkingRejection{Tier: string(rejection.Tier), Reason: rejection.Reason}
+	}
+	return result
 }
 
 // selectFiguresForParse selects the Figures of one parse and rewrites their
@@ -263,28 +445,6 @@ func chunkSet(documentID uuid.UUID, split chunker.ParentChildResult, parents boo
 		set.ParentOf[i] = child.Parent
 	}
 	return set
-}
-
-// chunkingResult is the activity-facing report of a split: the stored
-// counts and the tier chain's diagnostics as strings. ParentChunks counts
-// only Parent Chunks that were stored, so it is 0 with parent-child mode off.
-func chunkingResult(split chunker.ParentChildResult, diag *chunker.Diagnostics, parents bool) types.ChunkingResult {
-	result := types.ChunkingResult{
-		Chunks:    len(split.Children),
-		Tier:      string(diag.SelectedTier),
-		TierChain: make([]string, len(diag.TierChain)),
-		Rejected:  make([]types.ChunkingRejection, len(diag.Rejected)),
-	}
-	if parents {
-		result.ParentChunks = len(split.Parents)
-	}
-	for i, tier := range diag.TierChain {
-		result.TierChain[i] = string(tier)
-	}
-	for i, rejection := range diag.Rejected {
-		result.Rejected[i] = types.ChunkingRejection{Tier: string(rejection.Tier), Reason: rejection.Reason}
-	}
-	return result
 }
 
 // EmbedBatch embeds the Chunks of one upload of a Document whose Seq is in

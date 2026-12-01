@@ -1233,3 +1233,41 @@ func TestListReadableDocumentChunksOrdersBySeqAndHonorsFromSeqAndLimit(t *testin
 		t.Errorf("ListReadableDocumentChunks(unknown document) = %v, want ErrDocumentNotFound", err)
 	}
 }
+
+func TestReplaceChunksStoresPageNumbersAndReadsThemBack(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	doc := document(t, s, ids["alice"])
+	set := types.ChunkSet{Chunks: []*types.Chunk{
+		{DocumentID: doc.ID, Seq: 0, Content: "first", StartOffset: 0, EndOffset: 5, Pages: []int{2, 1, 2}},
+		{DocumentID: doc.ID, Seq: 1, Content: "second", StartOffset: 5, EndOffset: 11},
+	}}
+	if err := s.ExecTx(ctx, func(ctx context.Context) error {
+		return NewChunkRepository(s).ReplaceChunks(ctx, doc.ID, set)
+	}); err != nil {
+		t.Fatalf("ReplaceChunks: %v", err)
+	}
+
+	reader := NewChunkReader(s)
+	chunks, err := reader.ListReadableDocumentChunks(ctx, ids["alice"], doc.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("ListReadableDocumentChunks: %v", err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("chunks = %d, want two", len(chunks))
+	}
+	if want := []int{2, 1, 2}; !slices.Equal(chunks[0].Pages, want) {
+		t.Errorf("first Chunk pages = %v, want the stored %v", chunks[0].Pages, want)
+	}
+	if chunks[1].Pages != nil {
+		t.Errorf("second Chunk pages = %v, want nil for a Chunk not parsed by Docling", chunks[1].Pages)
+	}
+
+	got, err := reader.GetReadableChunk(ctx, ids["alice"], chunks[0].ID)
+	if err != nil {
+		t.Fatalf("GetReadableChunk: %v", err)
+	}
+	if want := []int{2, 1, 2}; !slices.Equal(got.Pages, want) {
+		t.Errorf("GetReadableChunk pages = %v, want %v", got.Pages, want)
+	}
+}

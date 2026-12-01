@@ -54,6 +54,38 @@ func TestMarkdownKeyNamesTheParsedFileUnderTheUpload(t *testing.T) {
 	}
 }
 
+func TestConvertedMarkdownKeyNamesTheConverterOutputUnderTheUpload(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+
+	key := ConvertedMarkdownKey(documentID, uploadID)
+	if want := DocumentPrefix(documentID) + uploadID.String() + "/converted.md"; key != want {
+		t.Errorf("ConvertedMarkdownKey = %q, want %q", key, want)
+	}
+	gotDocument, gotUpload, err := ParseKey(key)
+	if err != nil {
+		t.Fatalf("ParseKey(%q): %v", key, err)
+	}
+	if gotDocument != documentID || gotUpload != uploadID {
+		t.Errorf("ParseKey = %s/%s, want %s/%s", gotDocument, gotUpload, documentID, uploadID)
+	}
+}
+
+func TestLayoutKeyNamesTheLayoutUnderTheUpload(t *testing.T) {
+	documentID, uploadID := uuid.New(), uuid.New()
+
+	key := LayoutKey(documentID, uploadID)
+	if want := DocumentPrefix(documentID) + uploadID.String() + "/layout.json"; key != want {
+		t.Errorf("LayoutKey = %q, want %q", key, want)
+	}
+	gotDocument, gotUpload, err := ParseKey(key)
+	if err != nil {
+		t.Fatalf("ParseKey(%q): %v", key, err)
+	}
+	if gotDocument != documentID || gotUpload != uploadID {
+		t.Errorf("ParseKey = %s/%s, want %s/%s", gotDocument, gotUpload, documentID, uploadID)
+	}
+}
+
 func TestParseKeyRejectsKeysOutsideTheLayout(t *testing.T) {
 	for _, key := range []string{
 		"figures/1.png",

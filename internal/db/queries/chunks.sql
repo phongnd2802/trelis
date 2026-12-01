@@ -12,9 +12,11 @@ RETURNING id;
 -- parent_id is NULL when the Document was ingested without parent-child
 -- mode, or before it was enabled, and the ID of the Parent Chunk the Chunk
 -- belongs to otherwise. A NULL means a reader falls back to the Chunk itself.
+-- pages is set only for a Chunk parsed from a Docling conversion, where the
+-- layout maps its rune range onto Source File pages.
 -- name: InsertChunk :exec
-INSERT INTO chunks (document_id, seq, content, context_header, start_offset, end_offset, parent_id)
-VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg(parent_id));
+INSERT INTO chunks (document_id, seq, content, context_header, start_offset, end_offset, parent_id, pages)
+VALUES ($1, $2, $3, $4, $5, $6, sqlc.narg(parent_id), sqlc.narg(pages)::int[]);
 
 -- One batch of embedding work: the Chunks of a seq range that the embed
 -- activity has not written a vector for yet. Re-running a range, as a retry
@@ -46,7 +48,7 @@ SELECT count(*) FROM chunks WHERE document_id = $1 AND embedding IS NULL;
 -- embedding is left out: no read path serves it.
 -- name: GetReadableChunk :one
 SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
-       c.start_offset, c.end_offset, c.created_at
+       c.start_offset, c.end_offset, c.created_at, c.pages
 FROM chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.id = @id AND can_read_document(d.id, @principal_id::uuid);
@@ -58,7 +60,7 @@ WHERE c.id = @id AND can_read_document(d.id, @principal_id::uuid);
 -- Document the caller cannot read can never be returned.
 -- name: ListReadableDocumentChunks :many
 SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
-       c.start_offset, c.end_offset, c.created_at
+       c.start_offset, c.end_offset, c.created_at, c.pages
 FROM chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.document_id = @document_id

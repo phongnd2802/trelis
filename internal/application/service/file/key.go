@@ -37,6 +37,24 @@ func MarkdownKey(documentID, uploadID uuid.UUID) string {
 	return UploadPrefix(documentID, uploadID) + "parsed.md"
 }
 
+// ConvertedMarkdownKey is the object key of the Markdown a fallback converter
+// produced for one upload, before it becomes the parsed Markdown. It lives
+// next to parsed.md so every cleanup path that removes the upload removes it,
+// and a retried conversion overwrites it.
+func ConvertedMarkdownKey(documentID, uploadID uuid.UUID) string {
+	return UploadPrefix(documentID, uploadID) + "converted.md"
+}
+
+// LayoutContentType is the media type the layout map is stored with.
+const LayoutContentType = "application/json"
+
+// LayoutKey is the object key of the layout map of one upload: the JSON
+// entries aligning the converted Markdown's rune ranges to Source File pages.
+// It shares the upload's lifecycle and is removed with its prefix.
+func LayoutKey(documentID, uploadID uuid.UUID) string {
+	return UploadPrefix(documentID, uploadID) + "layout.json"
+}
+
 // DocumentPrefix is the object key prefix of every upload of a Document.
 func DocumentPrefix(documentID uuid.UUID) string {
 	return fmt.Sprintf("%s%s/", DocumentsPrefix, documentID)

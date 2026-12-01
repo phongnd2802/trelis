@@ -87,9 +87,10 @@ func (tr *trelis) uploadBytesWithFields(t *testing.T, key, name string, content 
 
 // documentView is the part of a Document the ingest tests read.
 type documentView struct {
-	ID          string `json:"id"`
-	ParseStatus string `json:"parse_status"`
-	ParseError  string `json:"parse_error"`
+	ID          string  `json:"id"`
+	ParseStatus string  `json:"parse_status"`
+	ParseError  string  `json:"parse_error"`
+	Parser      *string `json:"parser"`
 }
 
 // waitForIngest polls GET /documents/{id} until ingest reaches a final

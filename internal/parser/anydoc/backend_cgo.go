@@ -32,6 +32,14 @@ func backendPDFInvalidStructure(err error) (malformed, typed bool) {
 	return convertErr != nil && convertErr.Kind == "malformed", true
 }
 
+func backendErrorKind(err error) (string, bool) {
+	var convertErr *upstream.ConvertError
+	if !errors.As(err, &convertErr) || convertErr == nil {
+		return "", false
+	}
+	return convertErr.Kind, true
+}
+
 func backendConvert(data []byte, opts Options) (*Result, error) {
 	format, err := upstreamFormat(opts.Format)
 	if err != nil {

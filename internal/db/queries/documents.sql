@@ -24,6 +24,7 @@ SET upload_id = @upload_id,
     title = @title,
     parse_status = 'pending',
     parse_error = NULL,
+    parser = NULL,
     updated_at = now()
 WHERE id = @id AND upload_id = @previous_upload_id
 RETURNING *;
@@ -50,6 +51,14 @@ SET parse_status = @parse_status,
         WHEN @parse_status = 'failed' THEN NULLIF(@parse_error::text, '')
         ELSE NULL
     END,
+    updated_at = now()
+WHERE id = @id;
+
+-- Records the parser that produced the parsed Markdown, in the transaction
+-- that commits the Chunks. execrows lets the caller notice a missing row.
+-- name: SetDocumentParser :execrows
+UPDATE documents
+SET parser = @parser,
     updated_at = now()
 WHERE id = @id;
 

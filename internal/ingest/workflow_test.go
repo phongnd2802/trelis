@@ -11,6 +11,8 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 const testModelTaskQueue = "trelis-models-test"
@@ -34,8 +36,26 @@ type uploadRef struct {
 type stubActivities struct {
 	mu sync.Mutex
 	// chunks is what ParseAndChunk reports and therefore what Run fans out.
-	chunks     int
-	parseCalls int
+	// needsConversion, when set, is what the first parse reports instead; the
+	// parse after the conversion reports chunks.
+	chunks          int
+	needsConversion types.ConversionReason
+	parseCalls      int
+	// convertedCalls records every converted input ParseAndChunk received;
+	// the first call's nil input is not recorded.
+	convertedCalls []*types.ConvertedSource
+	// convertCalls records every converter attempt's reason, and
+	// convertHeartbeatTimeout and convertTimeout what the activity options
+	// carried.
+	convertCalls            []types.ConversionReason
+	convertHeartbeatTimeout time.Duration
+	convertTimeout          time.Duration
+	// convertFailures is how many converter attempts fail before succeeding.
+	convertFailures int
+	// convertErr, when set, fails every converter attempt with it.
+	convertErr error
+	// convertGate, when non-nil, holds the converter until it is closed.
+	convertGate chan struct{}
 	// parseErr, when set, fails ParseAndChunk with it.
 	parseErr error
 	// parseGate, when non-nil, holds ParseAndChunk until it is closed, so a
@@ -79,16 +99,50 @@ type stubActivities struct {
 	events []string
 }
 
-func (s *stubActivities) parseAndChunk(context.Context, string, string) (int, error) {
+func (s *stubActivities) parseAndChunk(_ context.Context, _ string, _ string,
+	converted *types.ConvertedSource,
+) (types.ParseOutcome, error) {
 	s.mu.Lock()
 	s.parseCalls++
 	s.events = append(s.events, "parse")
-	gate, chunks, err := s.parseGate, s.chunks, s.parseErr
+	if converted != nil {
+		s.convertedCalls = append(s.convertedCalls, converted)
+	}
+	gate, chunks, needs, err := s.parseGate, s.chunks, s.needsConversion, s.parseErr
+	if converted != nil {
+		needs = ""
+	}
 	s.mu.Unlock()
 	if gate != nil {
 		<-gate
 	}
-	return chunks, err
+	return types.ParseOutcome{Chunks: chunks, NeedsConversion: needs}, err
+}
+
+func (s *stubActivities) convertWithDocling(ctx context.Context, _, _, reason types.ConversionReason) (types.ConvertedSource, error) {
+	s.mu.Lock()
+	s.convertCalls = append(s.convertCalls, reason)
+	s.events = append(s.events, "convert")
+	info := activity.GetInfo(ctx)
+	s.convertHeartbeatTimeout = info.HeartbeatTimeout
+	if !info.StartedTime.IsZero() {
+		s.convertTimeout = info.Deadline.Sub(info.StartedTime)
+	}
+	gate, failures, failure := s.convertGate, s.convertFailures, s.convertErr
+	if failures > 0 {
+		s.convertFailures--
+	}
+	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	if failure != nil {
+		return types.ConvertedSource{}, failure
+	}
+	if failures > 0 {
+		return types.ConvertedSource{}, errors.New("docling: service unavailable: status 503")
+	}
+	return types.ConvertedSource{Converter: types.DocumentParserDocling, Key: "converted.md"}, nil
 }
 
 func (s *stubActivities) embedBatch(ctx context.Context, _, _ string, from, to int) (int, error) {
@@ -203,6 +257,7 @@ func newWorkflowEnv(t *testing.T, stubs *stubActivities) *testsuite.TestWorkflow
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterActivityWithOptions(stubs.parseAndChunk, activity.RegisterOptions{Name: ParseAndChunkActivity})
+	env.RegisterActivityWithOptions(stubs.convertWithDocling, activity.RegisterOptions{Name: ConvertWithDoclingActivity})
 	env.RegisterActivityWithOptions(stubs.embedBatch, activity.RegisterOptions{Name: EmbedBatchActivity})
 	env.RegisterActivityWithOptions(stubs.complete, activity.RegisterOptions{Name: CompleteActivity})
 	env.RegisterActivityWithOptions(stubs.markFailed, activity.RegisterOptions{Name: MarkFailedActivity})
@@ -218,8 +273,17 @@ const testUploadID = "b1c2d3e4-0000-0000-0000-00000000aaaa"
 // size.
 func runWorkflow(t *testing.T, stubs *stubActivities, documentID string) *testsuite.TestWorkflowEnvironment {
 	t.Helper()
+	return runWorkflowWith(t, stubs, &IngestWorkflow{
+		ModelTaskQueue: testModelTaskQueue, EmbedBatchSize: 3,
+	}, documentID)
+}
+
+// runWorkflowWith executes the workflow definition def for documentID.
+func runWorkflowWith(t *testing.T, stubs *stubActivities,
+	workflowDef *IngestWorkflow, documentID string,
+) *testsuite.TestWorkflowEnvironment {
+	t.Helper()
 	env := newWorkflowEnv(t, stubs)
-	workflowDef := &IngestWorkflow{ModelTaskQueue: testModelTaskQueue, EmbedBatchSize: 3}
 	env.ExecuteWorkflow(workflowDef.Run, documentID, testUploadID)
 	return env
 }
@@ -613,5 +677,169 @@ func TestIngestWorkflowCancelledAfterABatchFailureEndsWithoutMarkingFailed(t *te
 	}
 	if len(failed) != 0 {
 		t.Errorf("MarkFailed called with %q, want nothing marked when the workflow is cancelled", failed)
+	}
+}
+
+func TestIngestWorkflowConvertsAFallbackSourceThenParsesIt(t *testing.T) {
+	stubs := &stubActivities{chunks: 7, needsConversion: types.ConversionReasonScanned}
+	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000011")
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error = %v, want success", err)
+	}
+
+	parse, complete, batches, failed, events := stubs.snapshot()
+	if parse != 2 {
+		t.Errorf("ParseAndChunk ran %d times, want once before and once after the conversion", parse)
+	}
+	if complete != 1 || len(batches) != 3 {
+		t.Errorf("complete and batch calls = %d and %d, want one and three", complete, len(batches))
+	}
+	if len(failed) != 0 {
+		t.Errorf("MarkFailed called with %q, want never on success", failed)
+	}
+	if len(stubs.convertCalls) != 1 || stubs.convertCalls[0] != types.ConversionReasonScanned {
+		t.Errorf("converter ran with %v, want once with the scanned reason", stubs.convertCalls)
+	}
+	want := []*types.ConvertedSource{{Converter: types.DocumentParserDocling, Key: "converted.md"}}
+	if len(stubs.convertedCalls) != 1 || *stubs.convertedCalls[0] != *want[0] {
+		t.Errorf("converted parse input = %+v, want %+v", stubs.convertedCalls, want)
+	}
+	wantEvents := []string{"parse", "convert", "parse", "delete_superseded"}
+	if len(events) < len(wantEvents) || !slices.Equal(events[:len(wantEvents)], wantEvents) {
+		t.Errorf("activity events = %v, want %v then the batches and complete", events, wantEvents)
+	}
+}
+
+func TestIngestWorkflowDoesNotRetryARejectedConversion(t *testing.T) {
+	stubs := &stubActivities{
+		chunks:          7,
+		needsConversion: types.ConversionReasonAnydocError,
+		convertErr: temporal.NewNonRetryableApplicationError(
+			"the Source File could not be parsed", unparseableDocumentType, nil),
+	}
+	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000012")
+	if err := env.GetWorkflowError(); err == nil {
+		t.Fatal("workflow succeeded, want the rejected conversion to fail it")
+	}
+
+	parse, _, _, failed, _ := stubs.snapshot()
+	if parse != 1 {
+		t.Errorf("ParseAndChunk ran %d times, want no converted parse after a rejection", parse)
+	}
+	if len(stubs.convertCalls) != 1 {
+		t.Errorf("converter ran %d times, want one; a rejection must not retry", len(stubs.convertCalls))
+	}
+	if len(failed) != 1 || failed[0] != "the Source File could not be parsed" {
+		t.Errorf("MarkFailed reasons = %q, want the converter's safe reason", failed)
+	}
+}
+
+func TestIngestWorkflowRetriesARetryableConversionAlone(t *testing.T) {
+	stubs := &stubActivities{
+		chunks:          7,
+		needsConversion: types.ConversionReasonScanned,
+		convertFailures: 1,
+	}
+	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000013")
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error = %v, want the retried conversion to succeed", err)
+	}
+
+	parse, complete, _, failed, _ := stubs.snapshot()
+	if parse != 2 {
+		t.Errorf("ParseAndChunk ran %d times, want the two of the successful conversion path", parse)
+	}
+	if len(stubs.convertCalls) != 2 {
+		t.Errorf("converter ran %d times, want an attempt and its retry", len(stubs.convertCalls))
+	}
+	if complete != 1 || len(failed) != 0 {
+		t.Errorf("complete = %d and failed = %q, want one complete and nothing failed", complete, failed)
+	}
+}
+
+func TestIngestWorkflowCancelledDuringTheConversionEndsWithoutMarkingFailed(t *testing.T) {
+	stubs := &stubActivities{
+		chunks:          7,
+		needsConversion: types.ConversionReasonScanned,
+		convertGate:     make(chan struct{}),
+	}
+	env := newWorkflowEnv(t, stubs)
+	env.RegisterDelayedCallback(env.CancelWorkflow, 50*time.Millisecond)
+	defer close(stubs.convertGate)
+
+	env.ExecuteWorkflow((&IngestWorkflow{ModelTaskQueue: testModelTaskQueue, EmbedBatchSize: 3}).Run,
+		"b1c2d3e4-0000-0000-0000-000000000017", testUploadID)
+	err := env.GetWorkflowError()
+	if err == nil || !temporal.IsCanceledError(err) {
+		t.Fatalf("workflow error = %v, want the cancelled workflow", err)
+	}
+	parse, _, _, failed, _ := stubs.snapshot()
+	if parse != 1 {
+		t.Errorf("ParseAndChunk ran %d times, want the cancellation to arrive with conversion in flight", parse)
+	}
+	if len(stubs.convertCalls) != 1 {
+		t.Errorf("converter ran %d times, want one cancelled attempt", len(stubs.convertCalls))
+	}
+	if len(failed) != 0 {
+		t.Errorf("MarkFailed called with %q, want nothing marked, especially not OCR unavailable", failed)
+	}
+}
+
+func TestIngestWorkflowMarksOcrUnavailableWhenConversionRetriesRunOut(t *testing.T) {
+	stubs := &stubActivities{
+		chunks:          7,
+		needsConversion: types.ConversionReasonScanned,
+		convertFailures: doclingActivityAttempts,
+	}
+	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000014")
+	if err := env.GetWorkflowError(); err == nil {
+		t.Fatal("workflow succeeded, want exhausted conversion retries to fail it")
+	}
+
+	parse, _, _, failed, _ := stubs.snapshot()
+	if parse != 1 {
+		t.Errorf("ParseAndChunk ran %d times, want no converted parse when conversion never succeeded", parse)
+	}
+	if len(stubs.convertCalls) != doclingActivityAttempts {
+		t.Errorf("converter ran %d times, want its %d attempts", len(stubs.convertCalls), doclingActivityAttempts)
+	}
+	if len(failed) != 1 || failed[0] != ocrUnavailableReason {
+		t.Errorf("MarkFailed reasons = %q, want exactly [%q]", failed, ocrUnavailableReason)
+	}
+}
+
+func TestIngestWorkflowSetsTheConversionTimeouts(t *testing.T) {
+	stubs := &stubActivities{chunks: 1, needsConversion: types.ConversionReasonScanned}
+	env := runWorkflowWith(t, stubs, &IngestWorkflow{
+		ModelTaskQueue:          testModelTaskQueue,
+		EmbedBatchSize:          3,
+		DoclingTimeout:          45 * time.Minute,
+		DoclingHeartbeatTimeout: 2 * time.Minute,
+	}, "b1c2d3e4-0000-0000-0000-000000000015")
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error = %v, want success", err)
+	}
+	if stubs.convertHeartbeatTimeout != 2*time.Minute {
+		t.Errorf("HeartbeatTimeout = %v, want 2m", stubs.convertHeartbeatTimeout)
+	}
+	if stubs.convertTimeout < 45*time.Minute || stubs.convertTimeout > 45*time.Minute+time.Second {
+		t.Errorf("StartToCloseTimeout = %v, want 45m", stubs.convertTimeout)
+	}
+}
+
+func TestIngestWorkflowDoesNotMarkFailedWhenTheConversionFindTheDocumentGone(t *testing.T) {
+	stubs := &stubActivities{
+		chunks:          7,
+		needsConversion: types.ConversionReasonScanned,
+		convertErr: temporal.NewNonRetryableApplicationError(
+			"the Document does not exist", documentNotFoundType, nil),
+	}
+	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000016")
+	if err := env.GetWorkflowError(); err == nil {
+		t.Fatal("workflow succeeded, want the missing Document to end it")
+	}
+	_, _, _, failed, _ := stubs.snapshot()
+	if len(failed) != 0 {
+		t.Errorf("MarkFailed called with %q, want nothing marked when the Document is gone", failed)
 	}
 }

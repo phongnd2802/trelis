@@ -238,6 +238,19 @@ func PDFInvalidStructure(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "invalid pdf structure")
 }
 
+// Encrypted reports whether err is anydoc's rejection of a password-protected
+// document. Another engine cannot read it either without the password, so it
+// is not a fallback.
+func Encrypted(err error) bool {
+	if err == nil {
+		return false
+	}
+	if kind, typed := backendErrorKind(err); typed {
+		return kind == "encrypted"
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "encrypted")
+}
+
 func normalizeExt(s string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "."))
 }
