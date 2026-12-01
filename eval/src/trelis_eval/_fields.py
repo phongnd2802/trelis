@@ -93,6 +93,18 @@ def optional_float_field(value: dict[str, Any], name: str, where: str = "") -> f
     return float(field)
 
 
+def non_negative_int(value: Any) -> int | None:
+    """Return a non-negative integer, or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def is_scalar_setting(value: Any) -> bool:
+    """Say whether a setting is a string, number or boolean, not a collection."""
+    return isinstance(value, (str, int, float, bool))
+
+
 def string_list_field(value: dict[str, Any], name: str, where: str = "") -> tuple[str, ...]:
     """Return a required list of strings."""
     field = value.get(name)

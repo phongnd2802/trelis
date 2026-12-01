@@ -8,6 +8,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/models/api"
 	"github.com/phongnd2802/trelis/internal/prompts"
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 // floatPtr builds a configured price, so the test can assert it
@@ -37,7 +38,13 @@ func TestDescribeNamesTheRevisionEveryPromptAndEachConfiguredModel(t *testing.T)
 			Model:   "text-embedding-3-small",
 			APIKey:  "api-key-sentinel",
 		}},
-	}, registry)
+	}, registry, config.Chunking{
+		Strategy:        "recursive",
+		ChunkSize:       512,
+		ChunkOverlap:    80,
+		ParentChild:     true,
+		ParentChunkSize: 2048,
+	})
 
 	if info.Revision != Revision {
 		t.Errorf("revision = %q, want %q", info.Revision, Revision)
@@ -73,6 +80,17 @@ func TestDescribeNamesTheRevisionEveryPromptAndEachConfiguredModel(t *testing.T)
 		if model, ok := info.Models[role]; ok {
 			t.Errorf("models[%q] = %+v, want an unconfigured role left out", role, model)
 		}
+	}
+
+	wantChunking := types.ChunkingInfo{
+		Strategy:        "recursive",
+		ChunkSize:       512,
+		ChunkOverlap:    80,
+		ParentChild:     true,
+		ParentChunkSize: 2048,
+	}
+	if info.Chunking != wantChunking {
+		t.Errorf("chunking = %+v, want the loaded configuration %+v", info.Chunking, wantChunking)
 	}
 
 	raw, err := json.Marshal(info)

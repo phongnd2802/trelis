@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from typing import Any, cast
@@ -150,6 +150,10 @@ class MatrixRow:
     estimates: dict[str, MetricEstimate | None]
     cost: CostObservations = CostObservations()
     has_leakage: bool = False
+    # The chunking variant this run measured and the effective chunking
+    # config GET /version reported for it; both None for an ordinary run.
+    variant: str | None = None
+    chunking: Mapping[str, Any] | None = None
     # The server identity recorded by a schema-3 run; None in an older file.
     server: ServerVersion | None = None
     # Role to sorted distinct response model values seen in the run's traces.
@@ -168,6 +172,8 @@ class SliceRow:
     grader_outcomes: dict[str, GradeOutcomes]
     estimates: dict[str, MetricEstimate | None]
     has_leakage: bool = False
+    variant: str | None = None
+    chunking: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +297,8 @@ def build_matrix(
     for run_file in run_files:
         run = run_file.run
         config = run.config.name
+        variant = run.variant
+        chunking = None if run.server is None else run.server.chunking
         run_graders = _graders_in_run(run)
         metric_names = AGENT_METRIC_NAMES if run.mode is AnswerMode.AGENT else METRIC_NAMES
         metric_values, latencies, grader_outcomes = _observations(
@@ -318,7 +326,7 @@ def build_matrix(
         estimates = _row_estimates(
             series,
             grader_names,
-            key_parts=(str(seed), config),
+            key_parts=(str(seed), config) if variant is None else (str(seed), variant, config),
             resamples=resamples,
             confidence=confidence,
         )
@@ -340,6 +348,8 @@ def build_matrix(
                 estimates=estimates,
                 cost=cost,
                 has_leakage=has_leakage,
+                variant=variant,
+                chunking=chunking,
                 server=run.server,
                 response_models=dict(run.response_models),
             )
@@ -366,16 +376,27 @@ def build_matrix(
                     estimates=_row_estimates(
                         slice_series,
                         grader_names,
-                        key_parts=(str(seed), config, name),
+                        key_parts=(
+                            (str(seed), config, name)
+                            if variant is None
+                            else (str(seed), variant, config, name)
+                        ),
                         resamples=resamples,
                         confidence=confidence,
                     ),
                     has_leakage=slice_has_leakage,
+                    variant=variant,
+                    chunking=chunking,
                 )
             )
 
         if run.kind is RunKind.ANSWER:
             attribution_tables.append(_attribution_table(config, run.questions, slice_names))
+
+    if any(row.variant is not None for row in rows):
+        rows.sort(key=_variant_order)
+        for name in slice_names:
+            slice_rows[name].sort(key=_variant_order)
 
     calibration_tables = tuple(
         _calibration_table(
@@ -1021,28 +1042,41 @@ def _check_valid(run_files: Sequence[AblationRunFile]) -> None:
 
 
 def _check_comparable(run_files: Sequence[AblationRunFile]) -> None:
-    """Reject files whose Golden Set, top_k or config name cannot be compared."""
+    """Reject files whose Golden Set, top_k or (variant, config) cannot be compared."""
     first = run_files[0]
-    seen: set[str] = set()
+    seen: set[tuple[str | None, str]] = set()
     for run_file in run_files:
         config = run_file.run.config.name
-        if config in seen:
-            raise ValueError(
-                f"results file for retrieval config {config!r} was given more than once"
-            )
-        seen.add(config)
+        key = (run_file.run.variant, config)
+        if key in seen:
+            raise ValueError(f"results file for {_run_ref(run_file.run)} was given more than once")
+        seen.add(key)
         if run_file.golden_set.sha256 != first.golden_set.sha256:
             raise ValueError(
                 "results files were scored against different Golden Sets "
-                f"(sha256 {first.golden_set.sha256} for {first.run.config.name!r} and "
-                f"{run_file.golden_set.sha256} for {config!r}); their metrics do not compare"
+                f"(sha256 {first.golden_set.sha256} for {_run_ref(first.run)} and "
+                f"{run_file.golden_set.sha256} for {_run_ref(run_file.run)}); "
+                "their metrics do not compare"
             )
         if run_file.run.top_k != first.run.top_k:
             raise ValueError(
                 "results files use different top_k values "
-                f"({first.run.top_k} for {first.run.config.name!r} and "
-                f"{run_file.run.top_k} for {config!r}); their metrics do not compare"
+                f"({first.run.top_k} for {_run_ref(first.run)} and "
+                f"{run_file.run.top_k} for {_run_ref(run_file.run)}); "
+                "their metrics do not compare"
             )
+
+
+def _run_ref(run: AblationRun) -> str:
+    """Name a run's variant and config, or just its config for an ordinary run."""
+    if run.variant is None:
+        return f"retrieval config {run.config.name!r}"
+    return f"variant {run.variant!r} retrieval config {run.config.name!r}"
+
+
+def _variant_order(row: MatrixRow | SliceRow) -> tuple[str, str]:
+    """Order rows by variant, then config, so a variant's rows stay together."""
+    return (row.variant or "", row.config)
 
 
 def _preamble(matrix: AblationMatrix) -> str:
@@ -1340,11 +1374,64 @@ def _unpriced_note(row: MatrixRow) -> str:
         noun = "answer has" if missing == 1 else "answers have"
         step = TRACE_STEP_AGENT_STEP if row.mode is AnswerMode.AGENT else "generate"
         reasons.append(f"{missing} {noun} no {step} step")
-    return f"Cost per Correct Answer is — for {row.config}: " + "; ".join(reasons) + "."
+    return f"Cost per Correct Answer is — for {_row_label(row)}: " + "; ".join(reasons) + "."
 
 
 _UNKNOWN = "unknown"
-_MATRIX_TEXT_COLUMNS = frozenset({"Revision", "Prompt Set Version", "Chat model"})
+_MATRIX_TEXT_COLUMNS = frozenset({"Variant", "Revision", "Prompt Set Version", "Chat model"})
+
+_CHUNKING_ORDER = (
+    "strategy",
+    "chunk_size",
+    "chunk_overlap",
+    "parent_child",
+    "parent_chunk_size",
+)
+
+
+def _chunking_setting(value: Any) -> str:
+    """Render one chunking setting: JSON booleans lowercase, numbers as written."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _format_chunking(chunking: Mapping[str, Any]) -> str:
+    """Render a chunking config as ``key=value`` pairs in a stable order."""
+    names = [name for name in _CHUNKING_ORDER if name in chunking]
+    names += sorted(set(chunking) - set(names))
+    return ", ".join(f"{name}={_chunking_setting(chunking[name])}" for name in names)
+
+
+def _chunking_signature(chunking: Mapping[str, Any] | None) -> tuple[tuple[str, str], ...] | None:
+    """Return a hashable form of a chunking config for comparison."""
+    if chunking is None:
+        return None
+    return tuple(sorted((name, _chunking_setting(value)) for name, value in chunking.items()))
+
+
+def _chunking_configs_differ(rows: Sequence[MatrixRow | SliceRow]) -> bool:
+    """Say whether the rows report different effective chunking configs."""
+    return len({_chunking_signature(row.chunking) for row in rows}) > 1
+
+
+def _variant_column(rows: Sequence[MatrixRow | SliceRow]) -> bool:
+    """Say whether the rows need a Variant column, by name or by chunking config."""
+    return len({row.variant for row in rows}) > 1 or _chunking_configs_differ(rows)
+
+
+def _variant_cell(row: MatrixRow | SliceRow, *, show_config: bool) -> str:
+    """Render a row's variant, and its effective config only when configs differ."""
+    if row.variant is None:
+        if show_config and row.chunking is not None:
+            return _format_chunking(row.chunking) or "—"
+        return "—"
+    if not show_config:
+        return row.variant
+    if row.chunking is None:
+        return f"{row.variant} (chunking unknown)"
+    config = _format_chunking(row.chunking)
+    return f"{row.variant} ({config})" if config else row.variant
 
 
 def _revision_cell(row: MatrixRow) -> str:
@@ -1370,6 +1457,11 @@ def _columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[MatrixRow], s
     agent_rows = _has_agent_rows(matrix.rows)
     columns: list[tuple[str, Callable[[MatrixRow], str]]] = [
         ("Retrieval Config", lambda row: row.config),
+    ]
+    if _variant_column(matrix.rows):
+        show_config = _chunking_configs_differ(matrix.rows)
+        columns.append(("Variant", lambda row: _variant_cell(row, show_config=show_config)))
+    columns += [
         ("Revision", _revision_cell),
         ("Prompt Set Version", _prompt_set_cell),
         ("Chat model", _chat_model_cell),
@@ -1420,6 +1512,11 @@ def _slice_columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[SliceRo
     """Return a Slice table's columns: metrics, Graders and the scored count."""
     columns: list[tuple[str, Callable[[SliceRow], str]]] = [
         ("Retrieval Config", lambda row: row.config),
+    ]
+    if _variant_column(matrix.rows):
+        show_config = _chunking_configs_differ(matrix.rows)
+        columns.append(("Variant", lambda row: _variant_cell(row, show_config=show_config)))
+    columns += [
         *(
             (
                 METRIC_LABELS[name],
@@ -1528,7 +1625,7 @@ def _html_slice_tables(matrix: AblationMatrix) -> list[str]:
         lines += [
             f"<h3>{escape(table.name)}</h3>",
             f'<p class="note">{_questions_phrase(table.questions)}</p>',
-            *_html_table(columns, table.rows),
+            *_html_table(columns, table.rows, text_columns=_MATRIX_TEXT_COLUMNS),
         ]
     return lines
 
@@ -1791,8 +1888,17 @@ def _differs(values: Sequence[str]) -> bool:
 
 
 def _per_config(rows: Sequence[MatrixRow], values: Sequence[str]) -> str:
-    """Render one value per config, in row order."""
-    return ", ".join(f"{value} ({row.config})" for row, value in zip(rows, values, strict=True))
+    """Render one value per row, in row order, named by variant when it has one."""
+    return ", ".join(
+        f"{value} ({_row_label(row)})" for row, value in zip(rows, values, strict=True)
+    )
+
+
+def _row_label(row: MatrixRow) -> str:
+    """Name a row's config, prefixing its variant when the run measured one."""
+    if row.variant is None:
+        return row.config
+    return f"{row.variant}/{row.config}"
 
 
 def _prompt_differences(rows: Sequence[MatrixRow]) -> list[str]:

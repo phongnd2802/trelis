@@ -1,13 +1,25 @@
 package types
 
 // VersionInfo is what GET /version answers: the code revision this build
-// carries, the Prompt Set Version, every prompt's Prompt Version and the model
-// each configured role calls. It never carries a base URL, key or price.
+// carries, the Prompt Set Version, every prompt's Prompt Version, the model
+// each configured role calls and the effective chunking configuration. It
+// never carries a base URL, key or price.
 type VersionInfo struct {
 	Revision  string               `json:"revision"`
 	PromptSet string               `json:"prompt_set"`
 	Prompts   map[string]string    `json:"prompts"`
 	Models    map[string]ModelInfo `json:"models"`
+	Chunking  ChunkingInfo         `json:"chunking"`
+}
+
+// ChunkingInfo is the chunking configuration the server loaded, so a reader
+// can tell which settings an ingest actually ran with.
+type ChunkingInfo struct {
+	Strategy        string `json:"strategy"`
+	ChunkSize       int    `json:"chunk_size"`
+	ChunkOverlap    int    `json:"chunk_overlap"`
+	ParentChild     bool   `json:"parent_child"`
+	ParentChunkSize int    `json:"parent_chunk_size"`
 }
 
 // ModelInfo is one configured model role in VersionInfo: the model it calls

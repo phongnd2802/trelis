@@ -1,10 +1,11 @@
-"""The price table that prices an answer's generate call.
+"""The price table that prices an answer's generate call and an ingest's embeddings.
 
 Prices are configuration, not code: ``eval/prices.toml`` holds the provider's
-per-million-token prices for the models Trelis reports in a question's
-``generate`` (Pipeline Answer) or ``agent_step`` (Agent Answer) trace step,
-each with its source and the date it was read. ``eval/docs/metrics.md``
-defines Cost per Correct Answer.
+per-million-token prices for every model a run can call — the models Trelis
+reports in a question's ``generate`` (Pipeline Answer) or ``agent_step`` (Agent
+Answer) trace step, and the embedding model a chunking ablation embeds its
+ingest with — each with its source and the date it was read.
+``eval/docs/metrics.md`` defines Cost per Correct Answer.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ class ModelPrice:
 
 @dataclass(frozen=True)
 class PriceTable:
-    """A currency and the price of each model that can generate an answer."""
+    """A currency and the price of each model that can generate an answer or embed a Chunk."""
 
     currency: str
     models: Mapping[str, ModelPrice]

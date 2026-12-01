@@ -1075,6 +1075,128 @@ def test_the_leakage_matrix_render_is_golden():
     assert_golden("leakage-matrix-report.html", render_html(matrix))
 
 
+def chunking_run(config, variant, chunking):
+    """Attach a chunking variant and the server's effective config to a run."""
+    file = versioned_run(run_file(config), server=running_server(chunking=chunking))
+    return replace(file, run=replace(file.run, variant=variant))
+
+
+def test_two_variants_with_the_same_config_names_group_by_variant():
+    files = [
+        chunking_run("dense", "tok512", {"chunk_size": 512, "chunk_overlap": 80}),
+        chunking_run("dense", "tok128", {"chunk_size": 128, "chunk_overlap": 20}),
+        chunking_run("bm25", "tok512", {"chunk_size": 512, "chunk_overlap": 80}),
+        chunking_run("bm25", "tok128", {"chunk_size": 128, "chunk_overlap": 20}),
+    ]
+
+    matrix = build_matrix(files, seed=1, resamples=20)
+
+    assert [(row.variant, row.config) for row in matrix.rows] == [
+        ("tok128", "bm25"),
+        ("tok128", "dense"),
+        ("tok512", "bm25"),
+        ("tok512", "dense"),
+    ]
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    assert table_cells(header)[:3] == ["Retrieval Config", "Variant", "Revision"]
+    row = next(line for line in markdown.splitlines() if line.startswith("| dense |"))
+    assert table_cells(row)[1] == "tok128 (chunk_size=128, chunk_overlap=20)"
+    assert "<th>Variant</th>" in render_html(matrix)
+    assert '<th class="num">Variant</th>' not in render_html(matrix)
+
+
+def test_a_single_variant_renders_without_a_variant_column():
+    matrix = build_matrix(
+        [chunking_run("dense", "tok512", {"chunk_size": 512, "chunk_overlap": 80})],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    assert table_cells(header)[:2] == ["Retrieval Config", "Revision"]
+    assert "Variant" not in markdown
+
+
+def test_two_variants_with_the_same_chunking_show_their_names():
+    same = {"chunk_size": 512, "chunk_overlap": 80}
+    matrix = build_matrix(
+        [
+            chunking_run("dense", "a", same),
+            chunking_run("dense", "b", same),
+        ],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    main = markdown.split("\n### ", 1)[0]
+    header = next(line for line in main.splitlines() if line.startswith("| Retrieval Config"))
+    width = len(table_cells(header))
+    assert table_cells(header)[:3] == ["Retrieval Config", "Variant", "Revision"]
+    rows = [
+        line
+        for line in main.splitlines()
+        if line.startswith("| dense |") and len(table_cells(line)) == width
+    ]
+    assert [table_cells(row)[1] for row in rows] == ["a", "b"]
+    assert "chunk_size=512" not in main
+
+
+def test_an_ordinary_run_beside_a_variant_shows_its_known_config():
+    ordinary = versioned_run(
+        run_file("dense"), server=running_server(chunking={"chunk_size": 1024})
+    )
+    matrix = build_matrix(
+        [ordinary, chunking_run("dense", "tok512", {"chunk_size": 512})],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix).split("\n### ", 1)[0]
+    header = next(line for line in markdown.splitlines() if line.startswith("| Retrieval Config"))
+    width = len(table_cells(header))
+    rows = [
+        line
+        for line in markdown.splitlines()
+        if line.startswith("| dense |") and len(table_cells(line)) == width
+    ]
+    assert [table_cells(row)[1] for row in rows] == [
+        "chunk_size=1024",
+        "tok512 (chunk_size=512)",
+    ]
+
+
+def test_the_slice_tables_carry_the_variant_column_too():
+    matrix = build_matrix(
+        [
+            chunking_run("dense", "tok512", {"chunk_size": 512}),
+            chunking_run("dense", "tok128", {"chunk_size": 128}),
+        ],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    slices = markdown.split("### inference_query", 1)[1]
+    slice_header = next(
+        line for line in slices.splitlines() if line.startswith("| Retrieval Config")
+    )
+    assert table_cells(slice_header)[1] == "Variant"
+
+
+def test_a_duplicate_variant_and_config_pair_is_refused_but_a_config_may_repeat():
+    duplicate = chunking_run("dense", "tok512", {"chunk_size": 512})
+    other_variant = chunking_run("dense", "tok128", {"chunk_size": 128})
+
+    with pytest.raises(ValueError, match="variant 'tok512'.*given more than once"):
+        build_matrix([duplicate, duplicate], seed=1, resamples=20)
+
+    matrix = build_matrix([duplicate, other_variant], seed=1, resamples=20)
+    assert len(matrix.rows) == 2
+
+
 def test_a_versioned_row_shows_the_revision_prompt_set_and_chat_model():
     matrix = build_matrix([versioned_run(run_file("dense"))], seed=1, resamples=20)
 

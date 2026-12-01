@@ -17,6 +17,7 @@ from ._fields import (
     float_field,
     float_map_field,
     int_field,
+    is_scalar_setting,
     optional_int_field,
     optional_string_field,
     string_field,
@@ -222,6 +223,8 @@ class ServerVersion:
 
     ``raw`` keeps the data object exactly as returned, so a results file can
     store it without the harness losing a field a later Trelis adds.
+    ``chunking`` is the effective chunking configuration the server loaded,
+    when the server reports one; a server from before the field answers None.
     """
 
     revision: str
@@ -229,6 +232,7 @@ class ServerVersion:
     prompts: Mapping[str, str]
     models: Mapping[str, ServerModel]
     raw: dict[str, Any]
+    chunking: Mapping[str, Any] | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> ServerVersion:
@@ -252,13 +256,29 @@ class ServerVersion:
                 models[role] = ServerModel.from_json(entry)
             except ValueError as exc:
                 raise ValueError(f"field 'models'[{role!r}]: {exc}") from exc
+        chunking = _parse_chunking(value.get("chunking")) if "chunking" in value else None
         return cls(
             revision=string_field(value, "revision"),
             prompt_set=string_field(value, "prompt_set"),
             prompts=dict(raw_prompts),
             models=models,
             raw=dict(value),
+            chunking=chunking,
         )
+
+
+def _parse_chunking(value: Any) -> Mapping[str, Any] | None:
+    """Read an optional chunking mapping, rejecting a non-scalar setting."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("field 'chunking' must map setting names to scalar values")
+    for name, setting in value.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("field 'chunking' must map non-empty setting names")
+        if not is_scalar_setting(setting):
+            raise ValueError(f"field 'chunking'[{name!r}] must be a string, number or boolean")
+    return dict(value)
 
 
 @dataclass(frozen=True)

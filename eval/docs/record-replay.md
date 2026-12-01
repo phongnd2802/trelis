@@ -96,9 +96,10 @@ uv run --project eval trelis-eval proxy --mode record \
 ```
 
 Set `TRELIS_EVAL_JUDGE_BASE_URL=http://127.0.0.1:4100/judge` for the harness
-in both modes. `scripts/eval-stack.sh up record|replay --judge` starts the proxy
-with that route and prints the line; `--chat` does the same for Trelis's
-chat role. The proxy's startup hint prints
+in both modes. `scripts/eval-stack.sh up record|replay|passthrough --judge`
+starts the proxy with that route and prints the line; `--chat` does the same
+for Trelis's chat role, and `scripts/eval-stack.sh proxy-restart <mode>`
+restarts only the proxy in another mode. The proxy's startup hint prints
 `TRELIS_MODELS_<ROLE>_BASE_URL` lines for Trelis's own roles, including a
 `TRELIS_MODELS_JUDGE_BASE_URL` for the service's judge role; the harness's
 judge is not that role, so set `TRELIS_EVAL_JUDGE_BASE_URL` to the same URL
@@ -270,7 +271,11 @@ path is appended to it; a query is also a place for a key to leak). `--mode`
 is required and is one of `record`, `replay`, `passthrough`. `--fake embedding`
 answers the embedding role locally; any other role is rejected, and
 `--fake-dimensions N` sets the vector length. `--fixtures` defaults to
-`eval/fixtures/models` and `--listen` to `127.0.0.1:4100`.
+`eval/fixtures/models` and `--listen` to `127.0.0.1:4100`. `--usage-log PATH`
+appends one JSON line per answered call — `role`, `model`, `prompt_tokens`,
+`total_tokens` — from the response's `usage`; upstream, replayed and fake
+calls all count, and a response without usage writes nulls. It is how the
+chunking ablation prices each variant's ingest embeddings.
 
 After binding, the command prints the listen address and one
 `TRELIS_MODELS_<ROLE>_BASE_URL=...` line per role to copy into the shell that
