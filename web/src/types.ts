@@ -134,6 +134,18 @@ export type ResolvedToolApproval = ToolApproval & {
   status: Exclude<ToolApprovalStatus, 'pending'>;
 };
 
+/**
+ * ProgressEvent is a `progress` Answer Event: one step of a streamed answer
+ * as it starts, finishes or fails.
+ */
+export interface ProgressEvent {
+  /** step is the step's fixed name, such as search or generate. */
+  step: string;
+  status: 'started' | 'finished' | 'failed';
+  /** detail is the small metadata the step reports, never Document text. */
+  detail?: Record<string, unknown>;
+}
+
 /** ToolCallEvent is one tool call of an Agent Answer as it starts. */
 export interface ToolCallEvent {
   step: number;
@@ -168,8 +180,11 @@ export interface ToolResultEvent {
   error?: string;
 }
 
-/** AgentStepStatus is where one tool call of an Agent Answer stands. */
-export type AgentStepStatus = 'running' | 'done' | 'error';
+/**
+ * AgentStepStatus is where one tool call of an Agent Answer stands; ended
+ * means the answer settled before the call returned a result.
+ */
+export type AgentStepStatus = 'running' | 'done' | 'error' | 'ended';
 
 /** ToolApprovalPrompt is the state of one Tool Approval card. */
 export type ToolApprovalPrompt =

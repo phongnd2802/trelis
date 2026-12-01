@@ -8,7 +8,7 @@ import {
   stubFetch,
   textResponse,
 } from '../test/http';
-import type { IngestEvent } from '../types';
+import type { IngestEvent, ProgressEvent } from '../types';
 import {
   ApiError,
   connectMcpServer,
@@ -446,13 +446,15 @@ describe('streamAnswer', () => {
     expect(approvals).toEqual([]);
   });
 
-  it('ignores a progress Answer Event without ending the stream', async () => {
+  it('parses a progress Answer Event with its step, status and detail', async () => {
     const fetchMock = stubFetch();
     const stream = sseResponse();
     fetchMock.mockResolvedValue(stream.response);
+    const events: ProgressEvent[] = [];
     const tokens: string[] = [];
 
     const done = streamAnswer('What changed?', 'secret', {
+      onProgress: (event) => events.push(event),
       onToken: (text) => tokens.push(text),
     });
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
@@ -464,11 +466,50 @@ describe('streamAnswer', () => {
         2,
       ),
     );
-    stream.send(sseFrame('token', { text: 'Alpha' }, 3));
-    stream.send(sseFrame('done', { answer: 'Alpha', finish_reason: 'stop' }, 4));
+    stream.send(
+      sseFrame(
+        'progress',
+        { step: 'search', status: 'finished', detail: { sources: 3 } },
+        3,
+      ),
+    );
+    stream.send(
+      sseFrame(
+        'progress',
+        { step: 'generate', status: 'failed', detail: 'not-an-object' },
+        4,
+      ),
+    );
+    stream.send(sseFrame('token', { text: 'Alpha' }, 5));
+    stream.send(sseFrame('done', { answer: 'Alpha', finish_reason: 'stop' }, 6));
     await done;
 
+    expect(events).toEqual([
+      { step: 'search', status: 'started', detail: { technique: 'bm25' } },
+      { step: 'search', status: 'finished', detail: { sources: 3 } },
+      { step: 'generate', status: 'failed', detail: undefined },
+    ]);
     expect(tokens).toEqual(['Alpha']);
+  });
+
+  it('drops a malformed progress Answer Event', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const events: ProgressEvent[] = [];
+
+    const done = streamAnswer('What changed?', 'secret', {
+      onProgress: (event) => events.push(event),
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    stream.send(sseFrame('progress', { status: 'started' }, 2));
+    stream.send(sseFrame('progress', { step: 'search', status: 'done' }, 3));
+    stream.send(sseFrame('progress', { step: 4, status: 'started' }, 4));
+    stream.send(sseFrame('done', { answer: '', finish_reason: 'stop' }, 5));
+    await done;
+
+    expect(events).toEqual([]);
   });
 
   it('dispatches each tool event with its parsed fields', async () => {

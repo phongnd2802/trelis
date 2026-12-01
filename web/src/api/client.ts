@@ -15,6 +15,7 @@ import type {
   MCPServerTestResult,
   MCPServerUpdate,
   Principal,
+  ProgressEvent,
   ResolvedToolApproval,
   RetrievalConfig,
   ToolApprovalDecision,
@@ -409,6 +410,8 @@ export interface AnswerOptions {
 
 /** AnswerHandlers receives the Answer Events of one streamed answer. */
 export interface AnswerHandlers {
+  /** onProgress receives one step of the answer as it starts, ends or fails. */
+  onProgress?: (event: ProgressEvent) => void;
   /** onToolCall receives one tool call as it starts. */
   onToolCall?: (call: ToolCallEvent) => void;
   /** onToolApproval receives one External Tool call waiting for an approval. */
@@ -438,6 +441,20 @@ function citationFrom(value: unknown): Citation | undefined {
     return undefined;
   }
   return { marker, chunk_id, document_id };
+}
+
+function progressFrom(value: unknown): ProgressEvent | undefined {
+  if (!isRecord(value)) return undefined;
+  const { step, status, detail } = value;
+  if (typeof step !== 'string') return undefined;
+  if (status !== 'started' && status !== 'finished' && status !== 'failed') {
+    return undefined;
+  }
+  return {
+    step,
+    status,
+    detail: isRecord(detail) ? detail : undefined,
+  };
 }
 
 interface ToolEventBase {
@@ -628,9 +645,11 @@ export async function streamAnswer(
         if (result) handlers.onToolResult?.(result);
         break;
       }
-      case 'progress':
-        // A step timeline is #259; the event carries no answer text yet.
+      case 'progress': {
+        const progress = progressFrom(payload);
+        if (progress) handlers.onProgress?.(progress);
         break;
+      }
       case 'token':
         if (isRecord(payload) && typeof payload.text === 'string') {
           handlers.onToken?.(payload.text);

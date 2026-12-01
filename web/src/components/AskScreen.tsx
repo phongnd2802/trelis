@@ -21,6 +21,17 @@ import {
   resolveToolApproval,
   streamAnswer,
 } from '../api/client';
+import {
+  applyProgress,
+  applyToolApproval,
+  applyToolApprovalResolved,
+  applyToolCall,
+  applyToolResult,
+  currentLabel,
+  endActivity,
+  updateApproval as updateActivityApproval,
+  type ActivityRow,
+} from '../activity';
 import { CONVERSATION_GONE_NOTICE } from '../conversations';
 import { citationSelection } from '../citations';
 import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
@@ -33,6 +44,7 @@ import type {
   Citation,
   Conversation,
   OpenSource,
+  ProgressEvent,
   RetrievalConfig,
   SelectedSource,
   ToolApprovalDecision,
@@ -42,7 +54,7 @@ import type {
   ToolCallEvent,
   ToolResultEvent,
 } from '../types';
-import { AgentSteps } from './AgentSteps';
+import { AnswerActivity } from './AnswerActivity';
 import { Markdown } from './Markdown';
 import { SourceCards } from './SourceCards';
 import { Button } from './ui/button';
@@ -88,8 +100,10 @@ interface Turn {
   error: string;
   conversationId?: string;
   mode?: AnswerMode;
-  steps: AgentStep[];
-  stepsOpen: boolean;
+  activity: ActivityRow[];
+  activityOpen: boolean;
+  startedAt: number;
+  endedAt?: number;
   withheld?: boolean;
   rewrittenQuery?: string;
   rewriteOpen?: boolean;
@@ -110,41 +124,25 @@ function isAnswerMode(value: string): value is AnswerMode {
   return value === 'pipeline' || value === 'agent';
 }
 
-function newStep(
-  step: number,
-  callId: string,
-  tool: string,
-  args: unknown,
-): AgentStep {
-  return {
-    step,
-    callId,
-    tool,
-    arguments: args,
-    status: 'running',
-    sources: [],
-  };
-}
-
-/** latestRunningStep is the last step with callId that has no result yet. */
-function latestRunningStep(steps: AgentStep[], callId: string): number {
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    const step = steps[index];
-    if (step.callId === callId && step.status === 'running') return index;
-  }
-  return -1;
+function activityRevision(rows: readonly ActivityRow[]): string {
+  return rows
+    .map((row) =>
+      row.kind === 'tool'
+        ? `t:${row.step.status}:${row.step.sources.length}:${
+            row.step.approval?.kind ?? ''
+          }:${row.endedAt ?? ''}:${activityRevision(row.children ?? [])}`
+        : `p:${row.step}:${row.status}:${row.endedAt ?? ''}`,
+    )
+    .join(',');
 }
 
 function turnScrollRevision(turns: Turn[]): string {
   return turns
     .map(
       (turn) =>
-        `${turn.status}:${turn.answer.length}:${turn.citations.length}:${turn.steps
-          .map(
-            (step) =>
-              `${step.status}:${step.sources.length}:${step.approval?.kind ?? ''}`,
-          )
-          .join(',')}`,
+        `${turn.status}:${turn.answer.length}:${turn.citations.length}:${activityRevision(
+          turn.activity,
+        )}`,
     )
     .join('|');
 }
@@ -277,16 +275,15 @@ export function AskScreen({
   ) {
     updateTurn(turnId, (turn) => ({
       ...turn,
-      steps: turn.steps.map((step) =>
-        step.approval?.id === approvalId
-          ? { ...step, approval: update(step.approval) }
-          : step,
-      ),
+      activity: updateActivityApproval(turn.activity, approvalId, update),
     }));
   }
 
-  function toggleSteps(id: string) {
-    updateTurn(id, (turn) => ({ ...turn, stepsOpen: !turn.stepsOpen }));
+  function toggleActivity(id: string) {
+    updateTurn(id, (turn) => ({
+      ...turn,
+      activityOpen: !turn.activityOpen,
+    }));
   }
 
   async function resolveApproval(
@@ -386,30 +383,14 @@ export function AskScreen({
   ): boolean {
     if (settledTurns.current.has(id)) return false;
     settledTurns.current.add(id);
+    const now = Date.now();
     updateTurn(id, (turn) => ({
       ...turn,
       status,
       error: status === 'error' ? message : '',
-      stepsOpen: status === 'done' ? false : turn.stepsOpen,
-      steps: turn.steps.map((step) => {
-        const approval = step.approval;
-        if (
-          !approval ||
-          approval.kind === 'settled' ||
-          approval.kind === 'unavailable' ||
-          approval.kind === 'ended'
-        ) {
-          return step;
-        }
-        return {
-          ...step,
-          approval: {
-            kind: 'ended',
-            id: approval.id,
-            reason: status === 'stopped' ? 'stopped' : 'answer-ended',
-          },
-        };
-      }),
+      endedAt: now,
+      activityOpen: status === 'done' ? false : turn.activityOpen,
+      activity: endActivity(turn.activity, now, status),
     }));
 
     if (status === 'done') {
@@ -494,8 +475,9 @@ export function AskScreen({
         status: 'streaming',
         error: '',
         mode: askedMode,
-        steps: [],
-        stepsOpen: true,
+        activity: [],
+        activityOpen: true,
+        startedAt: Date.now(),
       },
     ]);
     setQuestion('');
@@ -522,67 +504,44 @@ export function AskScreen({
         trimmed,
         apiKey,
         {
+          onProgress: (event: ProgressEvent) => {
+            if (settledTurns.current.has(id)) return;
+            updateTurn(id, (turn) => ({
+              ...turn,
+              activity: applyProgress(turn.activity, event, Date.now()),
+            }));
+          },
           onToolCall: (call: ToolCallEvent) => {
             if (settledTurns.current.has(id)) return;
             updateTurn(id, (turn) => ({
               ...turn,
-              stepsOpen: true,
-              steps: [
-                ...turn.steps,
-                newStep(call.step, call.call_id, call.tool, call.arguments),
-              ],
+              activityOpen: true,
+              activity: applyToolCall(turn.activity, call, Date.now()),
             }));
             onAnnounce(`Calling ${call.tool}`);
           },
           onToolApproval: (approval: ToolApprovalEvent) => {
             if (settledTurns.current.has(id)) return;
-            updateTurn(id, (turn) => {
-              const index = latestRunningStep(turn.steps, approval.call_id);
-              if (index === -1) return turn;
-              return {
-                ...turn,
-                stepsOpen: true,
-                steps: turn.steps.map((step, at) => {
-                  if (at !== index) return step;
-                  const pending: ToolApprovalPrompt = {
-                    kind: 'pending',
-                    id: approval.approval_id,
-                    expiresAt: approval.expires_at,
-                    timed: Date.parse(approval.expires_at) > Date.now(),
-                  };
-                  return { ...step, approval: pending };
-                }),
-              };
-            });
+            updateTurn(id, (turn) => ({
+              ...turn,
+              activityOpen: true,
+              activity: applyToolApproval(turn.activity, approval, Date.now()),
+            }));
             onAnnounce(`Tool approval needed: ${approval.tool}`);
           },
           onToolApprovalResolved: (resolved: ToolApprovalResolvedEvent) => {
             if (settledTurns.current.has(id)) return;
-            updateApproval(id, resolved.approval_id, (approval) => ({
-              kind: 'settled',
-              id: approval.id,
-              status: resolved.status,
+            updateTurn(id, (turn) => ({
+              ...turn,
+              activity: applyToolApprovalResolved(turn.activity, resolved),
             }));
           },
           onToolResult: (result: ToolResultEvent) => {
             if (settledTurns.current.has(id)) return;
-            updateTurn(id, (turn) => {
-              const index = latestRunningStep(turn.steps, result.call_id);
-              if (index === -1) return turn;
-              return {
-                ...turn,
-                steps: turn.steps.map((step, at) =>
-                  at === index
-                    ? {
-                        ...step,
-                        status: result.error ? 'error' : 'done',
-                        sources: result.sources,
-                        error: result.error,
-                      }
-                    : step,
-                ),
-              };
-            });
+            updateTurn(id, (turn) => ({
+              ...turn,
+              activity: applyToolResult(turn.activity, result, Date.now()),
+            }));
           },
           onToken: (delta) => {
             if (settledTurns.current.has(id)) return;
@@ -661,8 +620,9 @@ export function AskScreen({
           citations: [],
           status: 'done',
           error: '',
-          steps: [],
-          stepsOpen: false,
+          activity: [],
+          activityOpen: false,
+          startedAt: 0,
           withheld: turn.withheld,
           rewrittenQuery: turn.rewritten_query,
           rewriteOpen: false,
@@ -733,6 +693,8 @@ export function AskScreen({
         )}
         {turns.map((turn) => {
           const openTurnSource = openerFor(turn);
+          const current = currentLabel(turn.activity);
+          const totalMs = (turn.endedAt ?? Date.now()) - turn.startedAt;
           return (
             <article
               className="space-y-4 border-b pb-6 last:border-b-0"
@@ -758,12 +720,23 @@ export function AskScreen({
                   T
                 </span>
                 <div className="min-w-0 flex-1 space-y-3">
-                  {turn.steps.length > 0 && (
-                    <AgentSteps
-                      steps={turn.steps}
-                      open={turn.stepsOpen}
+                  {turn.status === 'streaming' && current && (
+                    <p
+                      data-slot="answer-activity-status"
+                      className="text-xs text-muted-foreground"
+                    >
+                      {current}…
+                    </p>
+                  )}
+                  {turn.activity.length > 0 && (
+                    <AnswerActivity
+                      rows={turn.activity}
+                      mode={turn.mode ?? 'pipeline'}
+                      open={turn.activityOpen}
                       active={turn.status === 'streaming'}
-                      onToggle={() => toggleSteps(turn.id)}
+                      failed={turn.status === 'error'}
+                      totalMs={totalMs}
+                      onToggle={() => toggleActivity(turn.id)}
                       onOpenSource={openTurnSource}
                       onResolveApproval={(step, decision, remember) =>
                         void resolveApproval(turn.id, step, decision, remember)
@@ -840,23 +813,12 @@ export function AskScreen({
                       )}
                     </div>
                   )}
-                  {turn.status === 'streaming' &&
-                    !turn.answer &&
-                    turn.steps.length === 0 && (
-                      <LoadingSkeleton
-                        label="Searching…"
-                        lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
-                      />
-                    )}
-                  {turn.status === 'streaming' &&
-                    !turn.answer &&
-                    turn.steps.length > 0 &&
-                    turn.steps.every((step) => step.status !== 'running') && (
-                      <LoadingSkeleton
-                        label="Writing the answer…"
-                        lines={['h-3 w-2/3', 'h-3 w-full']}
-                      />
-                    )}
+                  {turn.status === 'streaming' && !turn.answer && (
+                    <LoadingSkeleton
+                      label={current ? undefined : 'Searching…'}
+                      lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
+                    />
+                  )}
                   {turn.status === 'error' && (
                     <div className="space-y-2">
                       <p className="text-sm break-words text-destructive" role="alert">

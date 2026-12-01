@@ -1,9 +1,20 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, Loader2 } from 'lucide-react';
+import { Check, ChevronDown, Circle, CircleAlert, Loader2 } from 'lucide-react';
 
+import {
+  activitySummary,
+  formatDuration,
+  plural,
+  rowDetail,
+  rowLabel,
+  rowStatus,
+  type ActivityRow,
+  type ToolRow,
+} from '../activity';
 import { citationSource } from '../citations';
 import type {
   AgentStep,
+  AnswerMode,
   OpenSource,
   ToolApprovalDecision,
   ToolApprovalPrompt,
@@ -16,18 +27,23 @@ import { Checkbox } from './ui/checkbox';
 // them; an approval card always shows them whole.
 const ARGUMENT_LINES = 6;
 
-interface AgentStepsProps {
-  steps: AgentStep[];
+interface AnswerActivityProps {
+  rows: ActivityRow[];
+  mode: AnswerMode;
   open: boolean;
   active: boolean;
+  failed: boolean;
+  totalMs: number;
   onToggle: () => void;
   onOpenSource: OpenSource;
-  onResolveApproval: (
-    step: AgentStep,
-    decision: ToolApprovalDecision,
-    remember: boolean,
-  ) => void;
+  onResolveApproval: ResolveApproval;
 }
+
+type ResolveApproval = (
+  step: AgentStep,
+  decision: ToolApprovalDecision,
+  remember: boolean,
+) => void;
 
 /** formatArguments renders a tool's exact arguments as pretty JSON. */
 function formatArguments(value: unknown): string {
@@ -92,7 +108,7 @@ function approvalStatusText(
 interface ToolApprovalCardProps {
   step: AgentStep;
   approval: ToolApprovalPrompt;
-  onResolveApproval: AgentStepsProps['onResolveApproval'];
+  onResolveApproval: ResolveApproval;
 }
 
 /**
@@ -208,7 +224,7 @@ function StepOutcome({ step, onOpenSource }: StepOutcomeProps) {
       </p>
     );
   }
-  if (step.status === 'running') return null;
+  if (step.status === 'running' || step.status === 'ended') return null;
   if (step.sources.length === 0) {
     return <p className="text-xs text-muted-foreground">No sources</p>;
   }
@@ -216,8 +232,7 @@ function StepOutcome({ step, onOpenSource }: StepOutcomeProps) {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <p className="text-xs text-muted-foreground">
-        Found {step.sources.length}{' '}
-        {step.sources.length === 1 ? 'source' : 'sources'}
+        Found {plural(step.sources.length, 'source', 'sources')}
       </p>
       {step.sources.map((source) => (
         <Button
@@ -238,21 +253,104 @@ function StepOutcome({ step, onOpenSource }: StepOutcomeProps) {
   );
 }
 
-interface AgentStepItemProps {
-  step: AgentStep;
-  active: boolean;
-  onOpenSource: OpenSource;
-  onResolveApproval: AgentStepsProps['onResolveApproval'];
+function statusLabel(row: ActivityRow, active: boolean): string {
+  const status = rowStatus(row);
+  if (status === 'error') return 'Failed';
+  if (status === 'done') return 'Done';
+  if (status === 'running' && active) {
+    return row.kind === 'tool' ? 'Waiting for result' : 'Running';
+  }
+  return 'Ended';
 }
 
-function AgentStepItem({
-  step,
+interface StatusIconProps {
+  row: ActivityRow;
+  active: boolean;
+}
+
+/** StatusIcon shows whether one row is running, finished, failed or ended. */
+function StatusIcon({ row, active }: StatusIconProps) {
+  const status = rowStatus(row);
+  return (
+    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+      {status === 'error' ? (
+        <CircleAlert aria-hidden="true" className="size-3.5 text-destructive" />
+      ) : status === 'done' ? (
+        <Check aria-hidden="true" className="size-3.5" />
+      ) : status === 'running' && active ? (
+        <Loader2
+          aria-hidden="true"
+          className="size-3.5 animate-spin motion-reduce:animate-none"
+        />
+      ) : (
+        <Circle aria-hidden="true" className="size-2.5" />
+      )}
+      <span className="sr-only">{statusLabel(row, active)}</span>
+    </span>
+  );
+}
+
+interface ActivityHeaderProps {
+  row: ActivityRow;
+  rows: readonly ActivityRow[];
+  active: boolean;
+}
+
+/** ActivityHeader is one row's status, label, detail and duration. */
+function ActivityHeader({ row, rows, active }: ActivityHeaderProps) {
+  const detail = rowDetail(row);
+  const duration =
+    row.endedAt === undefined
+      ? undefined
+      : formatDuration(row.endedAt - row.startedAt);
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+      <StatusIcon row={row} active={active} />
+      <span className="min-w-0 text-xs font-medium break-words">
+        {rowLabel(row, rows)}
+      </span>
+      {detail && (
+        <span className="min-w-0 text-xs break-words text-muted-foreground">
+          {detail}
+        </span>
+      )}
+      {duration && (
+        <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
+          {duration}
+        </span>
+      )}
+    </div>
+  );
+}
+
+interface ActivityItemProps {
+  row: ActivityRow;
+  rows: readonly ActivityRow[];
+  active: boolean;
+  onOpenSource: OpenSource;
+  onResolveApproval: ResolveApproval;
+}
+
+function ActivityItem({
+  row,
+  rows,
   active,
   onOpenSource,
   onResolveApproval,
-}: AgentStepItemProps) {
+}: ActivityItemProps) {
   const [expanded, setExpanded] = useState(false);
-  const argumentsText = formatArguments(step.arguments);
+
+  if (row.kind === 'progress') {
+    return (
+      <li data-slot="activity-row">
+        <ActivityHeader row={row} rows={rows} active={active} />
+      </li>
+    );
+  }
+
+  const tool: ToolRow = row;
+  const argumentsText = formatArguments(tool.step.arguments);
   const lines = argumentsText.split('\n');
   const clipped = lines.length > ARGUMENT_LINES;
   const shown =
@@ -261,35 +359,18 @@ function AgentStepItem({
       : `${lines.slice(0, ARGUMENT_LINES).join('\n')}\n…`;
 
   return (
-    <li data-slot="agent-step" className="space-y-1.5">
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[0.65rem] font-semibold text-muted-foreground">
-          <span className="sr-only">Step </span>
-          {step.step}
-        </span>
-        <span className="min-w-0 font-mono text-xs font-medium break-all">
-          {step.tool}
-        </span>
-        {step.status === 'running' && active && (
-          <>
-            <Loader2
-              aria-hidden="true"
-              className="size-3.5 shrink-0 animate-spin text-muted-foreground motion-reduce:animate-none"
-            />
-            <span className="sr-only">Waiting for result</span>
-          </>
-        )}
-      </div>
-      {step.approval ? (
+    <li data-slot="activity-row" className="space-y-1.5">
+      <ActivityHeader row={tool} rows={rows} active={active} />
+      {tool.step.approval ? (
         <ToolApprovalCard
-          step={step}
-          approval={step.approval}
+          step={tool.step}
+          approval={tool.step.approval}
           onResolveApproval={onResolveApproval}
         />
       ) : (
         <>
           <pre
-            data-slot="agent-step-arguments"
+            data-slot="activity-tool-arguments"
             className={cn(
               'overflow-x-auto rounded-md bg-muted/60 p-2 font-mono text-xs',
               'break-words whitespace-pre-wrap',
@@ -310,51 +391,78 @@ function AgentStepItem({
           )}
         </>
       )}
-      <StepOutcome step={step} onOpenSource={onOpenSource} />
+      {tool.children && tool.children.length > 0 && (
+        <ol
+          aria-label={`${tool.step.tool} activity`}
+          className="ml-6 space-y-2 border-l pl-3"
+        >
+          {tool.children.map((child, index) => (
+            <ActivityItem
+              key={index}
+              row={child}
+              rows={tool.children ?? []}
+              active={active}
+              onOpenSource={onOpenSource}
+              onResolveApproval={onResolveApproval}
+            />
+          ))}
+        </ol>
+      )}
+      <StepOutcome step={tool.step} onOpenSource={onOpenSource} />
     </li>
   );
 }
 
-function stepKey(step: AgentStep): string {
-  return `${step.step}:${step.callId}`;
-}
-
 /**
- * AgentSteps is an Agent Answer's disclosure of its tool calls: open while
- * the answer streams and collapsible once it is done.
+ * AnswerActivity is a streamed answer's timeline: one row per step, open while
+ * the answer runs and collapsed into its summary once the answer is done.
  */
-export function AgentSteps({
-  steps,
+export function AnswerActivity({
+  rows,
+  mode,
   open,
   active,
+  failed,
+  totalMs,
   onToggle,
   onOpenSource,
   onResolveApproval,
-}: AgentStepsProps) {
-  if (steps.length === 0) return null;
+}: AnswerActivityProps) {
+  if (rows.length === 0) return null;
 
   return (
-    <section data-slot="agent-steps" className="rounded-lg border bg-muted/20">
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="w-full justify-start gap-1.5 px-2.5"
-      >
-        <ChevronDown
-          aria-hidden="true"
-          className={cn('transition-transform', !open && '-rotate-90')}
-        />
-        {open ? `Hide steps (${steps.length})` : `Show steps (${steps.length})`}
-      </Button>
-      {open && (
-        <ol className="space-y-3 border-t px-2.5 py-3" aria-label="Agent steps">
-          {steps.map((step) => (
-            <AgentStepItem
-              key={stepKey(step)}
-              step={step}
+    <section data-slot="answer-activity" className="rounded-lg border bg-muted/20">
+      {!active && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-expanded={open}
+          onClick={onToggle}
+          className={cn(
+            'w-full justify-start gap-1.5 px-2.5',
+            failed && 'text-destructive',
+          )}
+        >
+          <ChevronDown
+            aria-hidden="true"
+            className={cn('transition-transform', !open && '-rotate-90')}
+          />
+          <span className="min-w-0 text-left break-words whitespace-normal">
+            {activitySummary(rows, mode, totalMs)}
+          </span>
+        </Button>
+      )}
+      {(active || open) && (
+        <ol
+          aria-label="Answer activity"
+          className={cn('space-y-3 px-2.5 py-3', !active && 'border-t')}
+        >
+          {rows.map((row, index) => (
+            <ActivityItem
+              key={index}
+              row={row}
+              rows={rows}
               active={active}
               onOpenSource={onOpenSource}
               onResolveApproval={onResolveApproval}
