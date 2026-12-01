@@ -221,6 +221,19 @@ function toolResultFrame(
   );
 }
 
+function progressFrame(
+  step: string,
+  status: 'started' | 'finished' | 'failed',
+  detail?: Record<string, unknown>,
+  id = 2,
+) {
+  return sseFrame(
+    'progress',
+    { step, status, ...(detail === undefined ? {} : { detail }) },
+    id,
+  );
+}
+
 function approvalPayload(overrides: Record<string, unknown> = {}) {
   return {
     id: 'approval-1',
@@ -2444,6 +2457,9 @@ describe('AskScreen', () => {
     const entry = await screen.findByRole('button', { name: 'What is the rate?' });
     await user.click(entry);
     expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-slot="answer-activity"]'),
+    ).not.toBeInTheDocument();
 
     await user.click(entry);
 
@@ -3026,6 +3042,166 @@ describe('AskScreen', () => {
     expect(reached).toBe(true);
   });
 
+  it('streams a Pipeline Answer activity timeline and collapses it into a summary', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(progressFrame('compact_history', 'started', undefined, 2));
+      stream.send(progressFrame('compact_history', 'finished', undefined, 3));
+      stream.send(progressFrame('rewrite_query', 'started', undefined, 4));
+      stream.send(
+        progressFrame('rewrite_query', 'finished', { query: 'the tax rate' }, 5),
+      );
+      stream.send(progressFrame('search', 'started', { technique: 'dense' }, 6));
+      stream.send(
+        progressFrame(
+          'search',
+          'finished',
+          { technique: 'dense', sources: 20 },
+          7,
+        ),
+      );
+      stream.send(progressFrame('search', 'started', { technique: 'bm25' }, 8));
+      stream.send(
+        progressFrame(
+          'search',
+          'finished',
+          { technique: 'bm25', sources: 20 },
+          9,
+        ),
+      );
+      stream.send(progressFrame('rerank', 'started', undefined, 10));
+      stream.send(progressFrame('rerank', 'finished', { sources: 12 }, 11));
+      stream.send(progressFrame('generate', 'started', undefined, 12));
+    });
+
+    const activity = await screen.findByRole('list', {
+      name: 'Answer activity',
+    });
+    expect(
+      within(activity).getByText('Summarizing the conversation'),
+    ).toBeInTheDocument();
+    expect(within(activity).getByText('Rewriting the question')).toBeInTheDocument();
+    expect(within(activity).getByText('the tax rate')).toBeInTheDocument();
+    expect(within(activity).getByText('Searching (dense)')).toBeInTheDocument();
+    expect(within(activity).getByText('Searching (bm25)')).toBeInTheDocument();
+    expect(within(activity).getAllByText('20 sources')).toHaveLength(2);
+    expect(within(activity).getByText('Reranking 40 → 12')).toBeInTheDocument();
+    expect(within(activity).getByText('Writing the answer')).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-slot="answer-activity-status"]'),
+    ).toHaveTextContent('Writing the answer…');
+    expect(
+      document.querySelector('[data-slot="answer-activity"] button'),
+    ).toBeNull();
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'Ten percent.' }, 13));
+      stream.send(
+        sseFrame('done', { answer: 'Ten percent.', finish_reason: 'stop' }, 14),
+      );
+    });
+
+    expect(await screen.findByText('Ten percent.')).toBeInTheDocument();
+    const toggle = await screen.findByRole('button', {
+      name: /^Searched 2 techniques · 12 sources · /,
+    });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByRole('list', { name: 'Answer activity' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(
+      screen.getByRole('list', { name: 'Answer activity' }),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps a failed Pipeline Answer timeline open', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(progressFrame('search', 'started', { technique: 'bm25' }, 2));
+      stream.send(progressFrame('search', 'failed', { technique: 'bm25' }, 3));
+      stream.send(progressFrame('generate', 'started', undefined, 4));
+      stream.send(sseFrame('error', { message: 'generation failed' }, 5));
+    });
+
+    expect(
+      await screen.findByText('This answer failed: generation failed'),
+    ).toBeInTheDocument();
+    const activity = screen.getByRole('list', { name: 'Answer activity' });
+    expect(within(activity).getByText('Searching (bm25)')).toBeInTheDocument();
+    expect(within(activity).getByText('Writing the answer')).toBeInTheDocument();
+    expect(within(activity).getAllByText('Failed')).toHaveLength(2);
+    const toggle = screen.getByRole('button', {
+      name: /^Searched 1 technique · /,
+    });
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+    await user.click(toggle);
+
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByRole('list', { name: 'Answer activity' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps a stopped Pipeline Answer timeline open with the step ended', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(progressFrame('search', 'started', { technique: 'bm25' }, 2));
+    });
+
+    const row = (await screen.findByText('Searching (bm25)')).closest(
+      '[data-slot="activity-row"]',
+    ) as HTMLElement;
+    expect(within(row).getByText('Running')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+
+    expect(await screen.findByText('Stopped.')).toBeInTheDocument();
+    expect(within(row).getByText('Ended')).toBeInTheDocument();
+    expect(within(row).queryByText('Done')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /^Searched 1 technique · / }),
+    ).toHaveAttribute('aria-expanded', 'true');
+    expect(
+      screen.getByRole('list', { name: 'Answer activity' }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
   describe('Agent Answer', () => {
     it('remembers an Agent Answer and asks the next question with it', async () => {
       const stream = sseResponse();
@@ -3120,11 +3296,19 @@ describe('AskScreen', () => {
         }));
       });
 
-      expect(await screen.findByText('chunk_search')).toBeInTheDocument();
+      const activity = await screen.findByRole('list', {
+        name: 'Answer activity',
+      });
+      expect(
+        within(activity).getByText('Calling chunk_search'),
+      ).toBeInTheDocument();
       expect(screen.getByText('Waiting for result')).toBeInTheDocument();
       expect(
-        screen.getByRole('button', { name: 'Hide steps (1)' }),
-      ).toBeInTheDocument();
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).toHaveTextContent('Calling chunk_search…');
+      expect(
+        screen.queryByRole('button', { name: /tool call/ }),
+      ).not.toBeInTheDocument();
       expect(answerStatus()).toHaveTextContent('Calling chunk_search');
       expect(screen.getByText(/"query": "what changed\?"/)).toBeInTheDocument();
 
@@ -3247,15 +3431,16 @@ describe('AskScreen', () => {
       });
 
       expect(await screen.findByText('Done.')).toBeInTheDocument();
-      const toggle = await screen.findByRole('button', { name: 'Show steps (1)' });
-      expect(screen.queryByText('chunk_search')).not.toBeInTheDocument();
+      const toggle = await screen.findByRole('button', {
+        name: /^1 tool call · /,
+      });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByText('Calling chunk_search')).not.toBeInTheDocument();
 
       await user.click(toggle);
 
-      expect(screen.getByText('chunk_search')).toBeInTheDocument();
-      expect(
-        screen.getByRole('button', { name: 'Hide steps (1)' }),
-      ).toBeInTheDocument();
+      expect(screen.getByText('Calling chunk_search')).toBeInTheDocument();
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
     });
 
     it('keeps steps apart when a later step repeats its call id', async () => {
@@ -3299,15 +3484,19 @@ describe('AskScreen', () => {
         );
       });
 
-      expect(await screen.findByText('document_read')).toBeInTheDocument();
-      const rows = document.querySelectorAll<HTMLElement>('[data-slot="agent-step"]');
-      expect(rows).toHaveLength(2);
-      expect(within(rows[0]).getByText('chunk_search')).toBeInTheDocument();
+      const activity = await screen.findByRole('list', {
+        name: 'Answer activity',
+      });
+      await waitFor(() =>
+        expect(activity.querySelectorAll(':scope > li')).toHaveLength(2),
+      );
+      const rows = activity.querySelectorAll<HTMLElement>(':scope > li');
+      expect(within(rows[0]).getByText('Calling chunk_search')).toBeInTheDocument();
       expect(within(rows[0]).getByText('Found 1 source')).toBeInTheDocument();
       expect(
         within(rows[0]).getByRole('button', { name: 'Source 1' }),
       ).toBeInTheDocument();
-      expect(within(rows[1]).getByText('document_read')).toBeInTheDocument();
+      expect(within(rows[1]).getByText('Calling document_read')).toBeInTheDocument();
       expect(within(rows[1]).getByText('Found 1 source')).toBeInTheDocument();
       expect(
         within(rows[1]).getByRole('button', { name: 'Source 2' }),
@@ -3318,7 +3507,114 @@ describe('AskScreen', () => {
       });
     });
 
-    it('shows writing progress between the last step and the answer', async () => {
+    it('orders think rows between tool calls and nests a call search', async () => {
+      const stream = sseResponse();
+      const fetchMock = stubApiFetch((url) =>
+        url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+      );
+      const user = userEvent.setup();
+      renderAsk();
+
+      await user.click(screen.getByRole('radio', { name: 'Agent' }));
+      await ask(user);
+      await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+      await act(async () => {
+        stream.send(toolCallFrame(1, 'call-1', 'chunk_search', { query: 'rate' }, 2));
+        stream.send(progressFrame('search', 'started', { technique: 'dense' }, 3));
+        stream.send(
+          progressFrame(
+            'search',
+            'finished',
+            { technique: 'dense', sources: 2 },
+            4,
+          ),
+        );
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 1,
+              call_id: 'call-1',
+              tool: 'chunk_search',
+              sources: [{ marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }],
+            },
+            5,
+          ),
+        );
+        stream.send(progressFrame('think', 'started', { step: 1 }, 6));
+        stream.send(progressFrame('think', 'finished', { step: 1 }, 7));
+        stream.send(
+          toolCallFrame(2, 'call-2', 'document_read', { id: 'doc-2' }, 8),
+        );
+      });
+
+      expect(
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).toHaveTextContent('Calling document_read…');
+
+      await act(async () => {
+        stream.send(
+          sseFrame(
+            'tool_result',
+            {
+              step: 2,
+              call_id: 'call-2',
+              tool: 'document_read',
+              sources: [
+                { marker: 2, chunk_id: 'chunk-1', document_id: 'doc-1' },
+                { marker: 3, chunk_id: 'chunk-2', document_id: 'doc-2' },
+              ],
+            },
+            9,
+          ),
+        );
+      });
+
+      const activity = await screen.findByRole('list', {
+        name: 'Answer activity',
+      });
+      const rows = activity.querySelectorAll<HTMLElement>(':scope > li');
+      expect(rows).toHaveLength(3);
+      expect(
+        within(rows[0]).getByText('Calling chunk_search'),
+      ).toBeInTheDocument();
+      expect(within(rows[0]).getByText('Searching (dense)')).toBeInTheDocument();
+      expect(within(rows[0]).getByText('2 sources')).toBeInTheDocument();
+      expect(
+        within(rows[0])
+          .getByText('Searching (dense)')
+          .compareDocumentPosition(
+            within(rows[0]).getByText('Found 1 source'),
+          ) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        within(rows[1]).getByText('Thinking (step 1)'),
+      ).toBeInTheDocument();
+      expect(
+        within(rows[2]).getByText('Calling document_read'),
+      ).toBeInTheDocument();
+      expect(
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).not.toBeInTheDocument();
+
+      await act(async () => {
+        stream.send(sseFrame('done', { answer: 'Done.', finish_reason: 'stop' }, 10));
+      });
+
+      const toggle = await screen.findByRole('button', {
+        name: /^1 step · 2 tool calls · 2 sources · /,
+      });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+      await user.click(toggle);
+
+      expect(
+        screen.getByRole('list', { name: 'Answer activity' }),
+      ).toBeInTheDocument();
+    });
+
+    it('shows the current step in a status line above the answer', async () => {
       const stream = sseResponse();
       const fetchMock = stubApiFetch((url) =>
         url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
@@ -3333,19 +3629,34 @@ describe('AskScreen', () => {
       await act(async () => {
         stream.send(toolCallFrame());
         stream.send(toolResultFrame([]));
+        stream.send(progressFrame('generate', 'started', undefined, 4));
       });
 
-      expect(await screen.findByText('Writing the answer…')).toBeInTheDocument();
+      expect(
+        await screen.findByText('Writing the answer', { selector: 'span' }),
+      ).toBeInTheDocument();
+      expect(
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).toHaveTextContent('Writing the answer…');
 
       await act(async () => {
-        stream.send(sseFrame('token', { text: 'Done.' }, 4));
+        stream.send(sseFrame('token', { text: 'Done.' }, 5));
       });
 
-      expect(screen.queryByText('Writing the answer…')).not.toBeInTheDocument();
+      expect(screen.getByText('Done.')).toBeInTheDocument();
+      expect(
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).toHaveTextContent('Writing the answer…');
 
       await act(async () => {
-        stream.close();
+        stream.send(
+          sseFrame('done', { answer: 'Done.', finish_reason: 'stop' }, 6),
+        );
       });
+
+      expect(
+        document.querySelector('[data-slot="answer-activity-status"]'),
+      ).not.toBeInTheDocument();
     });
 
     it('retries a failed Agent Answer as an Agent Answer', async () => {
@@ -3528,16 +3839,18 @@ describe('AskScreen', () => {
     it('makes the approval card reachable by Tab without stealing focus', async () => {
       const { user, stream } = await renderPendingApproval();
 
+      const checkbox = screen.getByRole('checkbox', {
+        name: 'Allow this tool for the rest of the Conversation',
+      });
       expect(screen.getByLabelText('Question')).toHaveFocus();
-      const toggle = screen.getByRole('button', { name: 'Hide steps (1)' });
-      toggle.focus();
-      await user.tab();
 
-      expect(
-        screen.getByRole('checkbox', {
-          name: 'Allow this tool for the rest of the Conversation',
-        }),
-      ).toHaveFocus();
+      let reached = false;
+      for (let step = 0; step < 40 && !reached; step += 1) {
+        await user.tab();
+        reached = document.activeElement === checkbox;
+      }
+
+      expect(reached).toBe(true);
 
       await act(async () => {
         stream.close();
@@ -3618,8 +3931,8 @@ describe('AskScreen', () => {
       expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
 
-      // The stream keeps sending after Stop; none of the four tool events may
-      // change the settled turn.
+      // The stream keeps sending after Stop; none of the four tool events or
+      // a progress event may change the settled turn.
       await act(async () => {
         stream.send(toolCallFrame(2, 'call-2', 'document_read', {}, 4));
         stream.send(
@@ -3655,9 +3968,11 @@ describe('AskScreen', () => {
             7,
           ),
         );
+        stream.send(progressFrame('search', 'started', { technique: 'dense' }, 8));
       });
 
-      expect(screen.queryByText('document_read')).not.toBeInTheDocument();
+      expect(screen.queryByText('Calling document_read')).not.toBeInTheDocument();
+      expect(screen.queryByText('Searching (dense)')).not.toBeInTheDocument();
       expect(screen.queryByText('Found 1 source')).not.toBeInTheDocument();
       expect(screen.getByText('Stopped', { selector: 'p' })).toBeInTheDocument();
       expect(screen.queryByText(/Expires in/)).not.toBeInTheDocument();
@@ -3665,8 +3980,11 @@ describe('AskScreen', () => {
       expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
       expect(
-        document.querySelectorAll('[data-slot="agent-step"]'),
+        document.querySelectorAll('[data-slot="activity-row"]'),
       ).toHaveLength(1);
+      expect(
+        screen.getByRole('button', { name: /^1 tool call · / }),
+      ).toHaveAttribute('aria-expanded', 'true');
 
       await act(async () => {
         stream.close();
