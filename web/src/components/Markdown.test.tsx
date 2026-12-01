@@ -226,6 +226,136 @@ describe('Markdown streaming cursor', () => {
   });
 });
 
+function renderHighlighted(
+  markdown: string,
+  highlight: { start: number; end: number },
+) {
+  return render(
+    <Markdown images={false} highlight={highlight}>
+      {markdown}
+    </Markdown>,
+  );
+}
+
+function markTexts(container: HTMLElement): (string | null)[] {
+  return Array.from(container.querySelectorAll('mark')).map(
+    (mark) => mark.textContent,
+  );
+}
+
+describe('Markdown highlight', () => {
+  it('marks text inside one paragraph and leaves the rest intact', () => {
+    const markdown = 'The quick brown fox jumps.';
+    const start = markdown.indexOf('quick');
+    const { container } = renderHighlighted(markdown, {
+      start,
+      end: start + 'quick'.length,
+    });
+
+    const marks = container.querySelectorAll('mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveTextContent('quick');
+    expect(marks[0]).toHaveAttribute('data-chunk-highlight');
+    expect(marks[0]).toHaveClass('bg-yellow-200/70', 'dark:bg-yellow-500/30');
+    expect(marks[0].closest('p')).toHaveTextContent(markdown);
+  });
+
+  it('marks a range across bold text and a link', () => {
+    const markdown =
+      'See **bold words** and [a link](https://example.com) now.';
+    const start = markdown.indexOf('bold');
+    const end = markdown.indexOf('a link') + 'a link'.length;
+    const { container } = renderHighlighted(markdown, { start, end });
+
+    expect(markTexts(container)).toEqual(['bold words', ' and ', 'a link']);
+    expect(container.querySelector('strong mark')).toHaveTextContent(
+      'bold words',
+    );
+    expect(container.querySelector('a mark')).toHaveTextContent('a link');
+  });
+
+  it('marks a range across two paragraphs and a list', () => {
+    const markdown =
+      'First **bold** here.\n\n- item one\n- item two\n\nLast line.';
+    const start = markdown.indexOf('bold');
+    const end = markdown.indexOf('item two') + 'item two'.length;
+    const { container } = renderHighlighted(markdown, { start, end });
+
+    expect(markTexts(container)).toEqual([
+      'bold',
+      ' here.',
+      'item one',
+      'item two',
+    ]);
+    expect(screen.getByText('item one').closest('li')).toHaveTextContent(
+      'item one',
+    );
+    expect(screen.getByText('item two').closest('li')).toHaveTextContent(
+      'item two',
+    );
+  });
+
+  it('marks the whole text node when its source and value do not line up', () => {
+    const markdown = 'one \\*two\\* three';
+    const start = markdown.indexOf('two');
+    const { container } = renderHighlighted(markdown, {
+      start,
+      end: start + 'two'.length,
+    });
+
+    expect(markTexts(container)).toEqual(['one *two* three']);
+  });
+
+  it('marks a range inside a fenced code block', () => {
+    const markdown = 'Before.\n\n```go\nvalues[1] = 2\n```\n\nAfter.';
+    const start = markdown.indexOf('values');
+    const { container } = renderHighlighted(markdown, {
+      start,
+      end: start + 'values'.length,
+    });
+
+    expect(markTexts(container)).toEqual(['values']);
+    expect(container.querySelector('pre mark')).toHaveTextContent('values');
+  });
+
+  it('marks a range from a paragraph into a fenced code block', () => {
+    const markdown = 'Before code.\n\n```\ninside code\n```';
+    const start = markdown.indexOf('code.');
+    const end = markdown.indexOf('inside') + 'inside'.length;
+    const { container } = renderHighlighted(markdown, { start, end });
+
+    expect(markTexts(container)).toEqual(['code.', 'inside']);
+    expect(container.querySelector('pre mark')).toHaveTextContent('inside');
+  });
+
+  it('marks up to the end of a range inside an inline code span', () => {
+    const markdown = 'See `values[1]` now.';
+    const start = markdown.indexOf('See');
+    const end = markdown.indexOf('[1]');
+    const { container } = renderHighlighted(markdown, { start, end });
+
+    expect(markTexts(container)).toEqual(['See ', 'values']);
+    expect(container.querySelector('code mark')).toHaveTextContent('values');
+  });
+
+  it('renders no mark without a highlight', () => {
+    const { container } = render(
+      <Markdown images={false}>The quick brown fox.</Markdown>,
+    );
+
+    expect(container.querySelectorAll('mark')).toHaveLength(0);
+  });
+
+  it('renders no mark for an empty range', () => {
+    const { container } = renderHighlighted('The quick brown fox.', {
+      start: 4,
+      end: 4,
+    });
+
+    expect(container.querySelectorAll('mark')).toHaveLength(0);
+  });
+});
+
 describe('Markdown images', () => {
   it('shows an image by default', () => {
     render(

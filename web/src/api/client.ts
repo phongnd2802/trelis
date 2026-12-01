@@ -82,6 +82,18 @@ export function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
 
+/**
+ * Reports whether error is the 404 for a Document whose parsed Markdown was
+ * never stored, because it was ingested before Markdown was kept.
+ */
+export function isMarkdownNotStored(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    error.message === 'markdown not stored'
+  );
+}
+
 /** Reports whether error is a 409 from the API. */
 export function isConflict(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409;
@@ -365,6 +377,23 @@ export async function getDocumentFile(
   );
   if (!response.ok) throw await errorFromResponse(response);
   return response.blob();
+}
+
+/**
+ * Returns the parsed Markdown of one readable Document, or throws a 404
+ * ApiError: "markdown not stored" when it was ingested before Markdown was
+ * kept. The preview sheet renders it and finds a Chunk's offsets in it.
+ */
+export async function getDocumentMarkdown(
+  key: string,
+  documentId: string,
+): Promise<string> {
+  const response = await fetch(
+    `/api/documents/${encodeURIComponent(documentId)}/markdown`,
+    { headers: { Authorization: `Bearer ${key}` } },
+  );
+  if (!response.ok) throw await errorFromResponse(response);
+  return response.text();
 }
 
 /** AnswerOptions asks an answer to continue a Conversation with a Retrieval Config. */

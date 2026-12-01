@@ -1,9 +1,12 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useRef, type ReactNode } from 'react';
 import type { Parent, Root, Text } from 'mdast';
 import ReactMarkdown, { type Components, type Options } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import { CITATION_ATTRIBUTES, remarkCitations } from '../citations';
+import type { Utf16Range } from '../highlight';
+import { rehypeChunkHighlight } from '../rehypeChunkHighlight';
+import { useScrollToFirstHighlight } from '../hooks/useScrollToFirstHighlight';
 import { cn } from '@/lib/utils';
 import type { SourceCache } from '../sources';
 import type { Citation, OpenSource, SelectedSource } from '../types';
@@ -19,6 +22,8 @@ interface MarkdownProps {
   hoverPreview?: boolean;
   /** images shows a Markdown image; when false its alt text is shown instead. */
   images?: boolean;
+  /** highlight is a UTF-16 range in children to mark as the cited Chunk. */
+  highlight?: Utf16Range;
   className?: string;
 }
 
@@ -89,8 +94,9 @@ interface CitationElementProps {
 
 /**
  * Markdown renders GitHub-flavoured Markdown for an answer or a Chunk. Raw
- * HTML stays text, every link opens in a new tab, and cited markers become
- * source chips when citations are given.
+ * HTML stays text, every link opens in a new tab, cited markers become source
+ * chips when citations are given, and highlight marks a cited Chunk's text
+ * and scrolls the first mark into view.
  */
 export function Markdown({
   children,
@@ -100,8 +106,12 @@ export function Markdown({
   cursor = false,
   hoverPreview = true,
   images = true,
+  highlight,
   className,
 }: MarkdownProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  useScrollToFirstHighlight(containerRef, highlight);
+
   const components = useMemo<Components>(() => {
     const configured: Components = {
       a: ({ href, title, children: linkChildren }) => (
@@ -160,8 +170,14 @@ export function Markdown({
     return plugins;
   }, [citations, cursor]);
 
+  const rehypePlugins = useMemo<NonNullable<Options['rehypePlugins']>>(
+    () => (highlight ? [[rehypeChunkHighlight, highlight]] : []),
+    [highlight],
+  );
+
   return (
     <div
+      ref={containerRef}
       className={cn(
         'prose prose-sm dark:prose-invert max-w-none break-words',
         'prose-headings:text-foreground prose-p:text-foreground prose-li:text-foreground',
@@ -170,7 +186,11 @@ export function Markdown({
         className,
       )}
     >
-      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={components}
+      >
         {children}
       </ReactMarkdown>
     </div>
