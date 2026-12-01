@@ -468,7 +468,7 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 			return nil, fmt.Errorf("build pipeline answer prompt: %w", err)
 		}
 		start := time.Now()
-		reply, err := s.generator.Generate(ctx, turns)
+		reply, err := s.generator.Generate(tracing.WithPrompt(ctx, promptAnswer), turns)
 		duration := time.Since(start)
 		if err != nil {
 			return nil, fmt.Errorf("generate pipeline answer: %w", err)
@@ -482,9 +482,10 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 		finishReason = reply.FinishReason
 		usage = reply.Usage
 		trace = append(slices.Clone(trace), types.TraceStep{
-			Step:       types.TraceStepGenerate,
-			DurationMS: duration.Milliseconds(),
-			Model:      s.generator.GetModelName(),
+			Step:          types.TraceStepGenerate,
+			DurationMS:    duration.Milliseconds(),
+			Model:         s.generator.GetModelName(),
+			ResponseModel: reply.ResponseModel,
 		})
 	}
 	if err := s.recordPipelineTurn(ctx, principal.ID, req, retrieved, answer); err != nil {

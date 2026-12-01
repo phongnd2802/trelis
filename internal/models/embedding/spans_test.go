@@ -81,6 +81,44 @@ func TestAnEmbedBatchIsOneSpanWithItsUsageAndCost(t *testing.T) {
 	spantest.AssertNoContent(t, spans, "input-content-marker")
 }
 
+func TestAnEmbeddingSpanCarriesTheResponseModel(t *testing.T) {
+	cases := []struct {
+		name  string
+		model string
+		want  bool
+	}{
+		{name: "snapshot", model: "test-embedding-2026-01-01", want: true},
+		{name: "omitted", model: "", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := modeltest.NewFakeProvider(t)
+			provider.EmbeddingsModel(tc.model)
+			recorder := spantest.Capture(t)
+			embedder, err := New(spanRole(provider))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := embedder.Embed(context.Background(), []string{"text"}); err != nil {
+				t.Fatalf("Embed: %v", err)
+			}
+
+			spans := recorder.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("recorded %d spans, want 1", len(spans))
+			}
+			value, ok := spantest.Attribute(spans[0], "gen_ai.response.model")
+			if tc.want && (!ok || value.AsString() != tc.model) {
+				t.Errorf("gen_ai.response.model = %q (present %v), want %s", value.AsString(), ok, tc.model)
+			}
+			if !tc.want && ok {
+				t.Errorf("span carries gen_ai.response.model = %q", value.AsString())
+			}
+		})
+	}
+}
+
 func TestRetriesOnAnEmbedCallAreEvents(t *testing.T) {
 	provider := modeltest.NewFakeProvider(t)
 	provider.FailNext(modeltest.Embeddings, 500, 2)

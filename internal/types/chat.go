@@ -89,6 +89,9 @@ type ChatResponse struct {
 	ToolCalls        []LLMToolCall `json:"tool_calls,omitempty"`
 	FinishReason     string        `json:"finish_reason,omitempty"`
 	Usage            TokenUsage    `json:"usage"`
+	// ResponseModel is the model the provider reported answering, when it
+	// named one. It can be a snapshot behind the configured alias.
+	ResponseModel string `json:"response_model,omitempty"`
 }
 
 // ResponseType is the kind of one StreamResponse.
@@ -122,6 +125,9 @@ type StreamResponse struct {
 	Data         map[string]interface{} `json:"data,omitempty"`
 	Usage        *TokenUsage            `json:"usage,omitempty"`
 	FinishReason string                 `json:"finish_reason,omitempty"`
+	// ResponseModel is the model the provider reported answering, on the
+	// closing Done chunk only, when it named one.
+	ResponseModel string `json:"response_model,omitempty"`
 }
 
 // FinishReasonIncomplete marks a stream that broke before the provider sent a

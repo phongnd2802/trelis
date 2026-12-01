@@ -101,27 +101,29 @@ func (c *client) Rerank(ctx context.Context, query string, documents []string) (
 		Price:       c.price,
 	})
 	var (
-		scores []float64
-		used   *usage
+		scores        []float64
+		used          *usage
+		responseModel string
 	)
 	attempts, err := c.retry.DoCall(ctx, span.Retry, func(ctx context.Context) error {
-		got, gotUsage, err := c.send(ctx, query, documents)
+		got, gotUsage, gotModel, err := c.send(ctx, query, documents)
 		if err != nil {
 			return err
 		}
 		// Keep only the successful attempt's accounting: a retried attempt's
 		// usage was not billed as part of this line.
-		scores, used = got, gotUsage
+		scores, used, responseModel = got, gotUsage, gotModel
 		return nil
 	})
 	call := logger.ModelCall{
-		Role:       "rerank",
-		Model:      c.endpoint.Model,
-		Protocol:   "rerank",
-		Duration:   time.Since(start),
-		Attempts:   attempts,
-		Failed:     err != nil,
-		HTTPStatus: api.HTTPStatusCode(err),
+		Role:          "rerank",
+		Model:         c.endpoint.Model,
+		Protocol:      "rerank",
+		Duration:      time.Since(start),
+		Attempts:      attempts,
+		Failed:        err != nil,
+		HTTPStatus:    api.HTTPStatusCode(err),
+		ResponseModel: responseModel,
 	}
 	if used != nil && used.TotalTokens != 0 {
 		call.HasUsage = true
@@ -135,8 +137,9 @@ func (c *client) Rerank(ctx context.Context, query string, documents []string) (
 }
 
 // send posts one rerank request and returns its scores in the documents'
-// order and the vendor's token accounting, when the reply carries it.
-func (c *client) send(ctx context.Context, query string, documents []string) ([]float64, *usage, error) {
+// order, the vendor's token accounting and the model it named answering, when
+// the reply carries them.
+func (c *client) send(ctx context.Context, query string, documents []string) ([]float64, *usage, string, error) {
 	body := requestBody{
 		Model:     c.endpoint.Model,
 		Query:     query,
@@ -149,7 +152,7 @@ func (c *client) send(ctx context.Context, query string, documents []string) ([]
 	}
 	raw, err := c.endpoint.PostJSON(ctx, defaultPath, body, c.timeout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	return scoresOf(raw, len(documents))
 }
@@ -171,6 +174,7 @@ type usage struct {
 
 // responseBody is the Jina/Cohere rerank reply.
 type responseBody struct {
+	Model   string `json:"model"`
 	Results []struct {
 		Index          int     `json:"index"`
 		RelevanceScore float64 `json:"relevance_score"`
@@ -186,33 +190,34 @@ type responseBody struct {
 // scoresOf reads a reply to a request for want documents and puts its scores
 // in the documents' order: a provider numbers each result with the index of
 // the document it belongs to and may answer in any order. The usage pointer is
-// nil when the reply carries no usage object.
-func scoresOf(raw []byte, want int) ([]float64, *usage, error) {
+// nil when the reply carries no usage object; the model is empty when the
+// provider named none.
+func scoresOf(raw []byte, want int) ([]float64, *usage, string, error) {
 	var body responseBody
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, nil, fmt.Errorf("decode response: %w", err)
+		return nil, nil, "", fmt.Errorf("decode response: %w", err)
 	}
 	if body.Error != nil && body.Error.Message != "" {
-		return nil, nil, fmt.Errorf("API error: %s", body.Error.Message)
+		return nil, nil, "", fmt.Errorf("API error: %s", body.Error.Message)
 	}
 	// A reply that does not carry one score per document is not an answer to
 	// this request. It would come back the same way every time, so sending the
 	// request again cannot help.
 	if len(body.Results) != want {
-		return nil, nil, fmt.Errorf("response carries %d results, want %d", len(body.Results), want)
+		return nil, nil, "", fmt.Errorf("response carries %d results, want %d", len(body.Results), want)
 	}
 	scores := make([]float64, want)
 	seen := make([]bool, want)
 	for _, result := range body.Results {
 		if result.Index < 0 || result.Index >= want || seen[result.Index] {
-			return nil, nil, fmt.Errorf("response index %d is not one of 0..%d, or comes twice", result.Index, want-1)
+			return nil, nil, "", fmt.Errorf("response index %d is not one of 0..%d, or comes twice", result.Index, want-1)
 		}
 		// A score that is not a number cannot order anything.
 		if math.IsNaN(result.RelevanceScore) || math.IsInf(result.RelevanceScore, 0) {
-			return nil, nil, fmt.Errorf("score %d is not a finite number", result.Index)
+			return nil, nil, "", fmt.Errorf("score %d is not a finite number", result.Index)
 		}
 		seen[result.Index] = true
 		scores[result.Index] = result.RelevanceScore
 	}
-	return scores, body.Usage, nil
+	return scores, body.Usage, body.Model, nil
 }

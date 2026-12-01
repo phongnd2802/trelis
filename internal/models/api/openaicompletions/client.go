@@ -173,6 +173,7 @@ type rawChoice struct {
 }
 
 type rawEnvelope struct {
+	Model   string           `json:"model,omitempty"`
 	Choices []rawChoice      `json:"choices"`
 	Usage   *api.OpenAIUsage `json:"usage,omitempty"`
 	Error   *struct {
@@ -288,6 +289,7 @@ func (c *Client) parseResponse(raw []byte) (*types.ChatResponse, error) {
 		Content:          content,
 		ReasoningContent: c.reasoningText(choice.Message),
 		FinishReason:     choice.FinishReason,
+		ResponseModel:    env.Model,
 	}
 	if result.ReasoningContent == "" {
 		result.ReasoningContent = inlineReasoning
@@ -368,6 +370,9 @@ func (c *Client) processStream(ctx context.Context, body io.Reader, ch chan<- ty
 		}
 		if env.Usage != nil {
 			assembler.SetUsage(env.Usage.ToTokenUsage())
+		}
+		if env.Model != "" {
+			assembler.SetResponseModel(env.Model)
 		}
 		if len(env.Choices) == 0 {
 			continue

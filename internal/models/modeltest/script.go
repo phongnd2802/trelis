@@ -98,6 +98,13 @@ type Reply struct {
 	// Usage overrides the token counts; zero fields are counted from the
 	// request and reply (one token per word).
 	Usage Usage
+	// Model, when set, is the `model` the answer names instead of echoing the
+	// request's model, so a test can make the provider report a snapshot
+	// behind the configured alias.
+	Model string
+	// OmitModel leaves `model` out of the answer, for a provider that names
+	// none. It wins over Model.
+	OmitModel bool
 }
 
 // ToolCall is one function call the model makes.
@@ -125,9 +132,15 @@ func Call(name, arguments string) Reply {
 	return Reply{ToolCalls: []ToolCall{{Name: name, Arguments: arguments}}}
 }
 
-// resolve fills in defaults for one answer to prompt: tool call ids and
-// token counts.
+// resolve fills in defaults for one answer to prompt: the response model (the
+// request's unless the reply overrides or omits it), tool call ids and token
+// counts.
 func (p *FakeProvider) resolve(prompt Prompt, r Reply) Reply {
+	if r.OmitModel {
+		r.Model = ""
+	} else if r.Model == "" {
+		r.Model = prompt.Model
+	}
 	calls := make([]ToolCall, len(r.ToolCalls))
 	for i, c := range r.ToolCalls {
 		if c.ID == "" {

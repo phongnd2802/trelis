@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -541,6 +542,76 @@ func TestDebugCarriesTheResultsTraceAndUsage(t *testing.T) {
 	}
 	if plain.Debug != nil {
 		t.Errorf("debug = %+v, want nil when the request did not ask for it", plain.Debug)
+	}
+}
+
+func TestDebugTraceCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	results := answerResults()
+	trace := []types.TraceStep{
+		{Step: types.TraceStepRewriteQuery, Technique: types.RetrievalTechniqueQueryRewrite, Model: "test-chat", ResponseModel: snapshot},
+	}
+	retrieval := &stubAnswerRetrieval{result: &types.RetrievalResult{Results: results, Trace: trace}}
+	gen := &fakeGenerator{model: "test-chat", reply: &types.ChatResponse{
+		Content: "Answer [1].", ResponseModel: snapshot,
+	}}
+	svc := NewAnswerService(retrieval, gen, nil, &fakeReadableDocuments{})
+
+	got, err := svc.Answer(callerContext(uuid.New()), answerRequest("who won?", true))
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Debug == nil {
+		t.Fatal("debug = nil, want the trace")
+	}
+	generate := got.Debug.Trace[len(got.Debug.Trace)-1]
+	if generate.Step != types.TraceStepGenerate || generate.ResponseModel != snapshot {
+		t.Errorf("generate step = %+v, want response_model %s", generate, snapshot)
+	}
+	raw, err := json.Marshal(got.Debug.Trace)
+	if err != nil {
+		t.Fatalf("marshal trace: %v", err)
+	}
+	if !strings.Contains(string(raw), `"response_model":"`+snapshot+`"`) {
+		t.Errorf("trace JSON = %s, want the response model", raw)
+	}
+}
+
+func TestDebugTraceOmitsAnAbsentResponseModel(t *testing.T) {
+	retrieval := &stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}}
+	gen := &fakeGenerator{model: "test-chat", reply: &types.ChatResponse{Content: "Answer [1]."}}
+	svc := NewAnswerService(retrieval, gen, nil, &fakeReadableDocuments{})
+
+	got, err := svc.Answer(callerContext(uuid.New()), answerRequest("who won?", true))
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	raw, err := json.Marshal(got.Debug.Trace)
+	if err != nil {
+		t.Fatalf("marshal trace: %v", err)
+	}
+	if strings.Contains(string(raw), "response_model") {
+		t.Errorf("trace JSON = %s, want no response_model when the provider named none", raw)
+	}
+}
+
+func TestAgentDebugTraceCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	result := &types.AgentResult{
+		Answer: "Answer.", FinishReason: "stop",
+		Trace: []types.TraceStep{{
+			Step: types.TraceStepAgentStep, Model: "test-chat", ResponseModel: snapshot,
+		}},
+	}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, nil, nil,
+		WithAgentEngine(&scriptedAgentEngine{result: result}))
+
+	got, err := svc.Answer(callerContext(uuid.New()), agentAnswerRequest("question", true))
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if got.Debug == nil || len(got.Debug.Trace) != 1 || got.Debug.Trace[0].ResponseModel != snapshot {
+		t.Errorf("agent debug trace = %+v, want the agent_step's response_model %s", got.Debug, snapshot)
 	}
 }
 

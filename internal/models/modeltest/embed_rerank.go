@@ -40,6 +40,22 @@ func (p *FakeProvider) ScoreAs(query, document string, score float64) {
 	p.scores[[2]string{query, document}] = score
 }
 
+// EmbeddingsModel makes embeddings answers carry model as their `model`,
+// instead of echoing the request's. An empty model leaves the field out, for a
+// provider that names none.
+func (p *FakeProvider) EmbeddingsModel(model string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.embedModel = &model
+}
+
+// RerankModel is EmbeddingsModel for rerank answers.
+func (p *FakeProvider) RerankModel(model string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rerankModel = &model
+}
+
 // texts is an `input` or `documents` value: a string, or an array of
 // strings or of objects with text.
 type texts []string
@@ -98,6 +114,10 @@ func (p *FakeProvider) embeddings(_ http.ResponseWriter, body []byte) (int, any)
 		return badRequest(fmt.Errorf("dimensions %d must be positive", req.Dimensions))
 	}
 	dims := cmp.Or(req.Dimensions, p.dims)
+	model := req.Model
+	if p.embedModel != nil {
+		model = *p.embedModel
+	}
 	for i, text := range req.Input {
 		vec, ok := p.vectors[text]
 		if !ok {
@@ -110,12 +130,15 @@ func (p *FakeProvider) embeddings(_ http.ResponseWriter, body []byte) (int, any)
 		tokens += countTokens(text)
 	}
 	p.mu.Unlock()
-	return http.StatusOK, map[string]any{
+	reply := map[string]any{
 		"object": "list",
-		"model":  req.Model,
 		"data":   data,
 		"usage":  map[string]int{"prompt_tokens": tokens, "total_tokens": tokens},
 	}
+	if model != "" {
+		reply["model"] = model
+	}
+	return http.StatusOK, reply
 }
 
 // base64Floats encodes vec the way OpenAI's encoding_format base64 does.
@@ -170,6 +193,10 @@ func (p *FakeProvider) rerank(_ http.ResponseWriter, body []byte) (int, any) {
 	results := make([]result, len(req.Documents))
 	tokens := countTokens(req.Query)
 	p.mu.Lock()
+	model := req.Model
+	if p.rerankModel != nil {
+		model = *p.rerankModel
+	}
 	for i, doc := range req.Documents {
 		score, ok := p.scores[[2]string{req.Query, doc}]
 		if !ok {
@@ -186,11 +213,14 @@ func (p *FakeProvider) rerank(_ http.ResponseWriter, body []byte) (int, any) {
 	if req.TopN > 0 && req.TopN < len(results) {
 		results = results[:req.TopN]
 	}
-	return http.StatusOK, map[string]any{
-		"model":   req.Model,
+	reply := map[string]any{
 		"results": results,
 		"usage":   map[string]int{"total_tokens": tokens},
 	}
+	if model != "" {
+		reply["model"] = model
+	}
+	return http.StatusOK, reply
 }
 
 // overlap is the share of the query's distinct words, case-folded, that

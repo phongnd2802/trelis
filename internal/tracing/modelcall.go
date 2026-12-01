@@ -12,6 +12,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/models/api"
+	"github.com/phongnd2802/trelis/internal/prompts"
 )
 
 // Attribute keys a model-call span carries. The gen_ai.* names are the
@@ -20,17 +21,42 @@ import (
 const (
 	attrGenAIOperationName = "gen_ai.operation.name"
 	attrGenAIRequestModel  = "gen_ai.request.model"
+	attrGenAIResponseModel = "gen_ai.response.model"
 	attrGenAIUsageInput    = "gen_ai.usage.input_tokens"
 	attrGenAIUsageOutput   = "gen_ai.usage.output_tokens"
 	attrGenAIUsageCost     = "gen_ai.usage.cost"
 	attrModelRole          = "trelis.model.role"
 	attrModelProtocol      = "trelis.model.protocol"
 	attrModelAttempts      = "trelis.model.attempts"
+	attrPromptName         = "trelis.prompt.name"
+	attrPromptVersion      = "trelis.prompt.version"
 	attrHTTPStatusCode     = "http.response.status_code"
 	attrObservationType    = "langfuse.observation.type"
 	attrObservationUsage   = "langfuse.observation.usage_details"
 	attrObservationCost    = "langfuse.observation.cost_details"
 )
+
+// promptKey carries the prompt a chat call renders, so StartModelCall can
+// stamp its span.
+type promptKey struct{}
+
+// prompt is the Prompt Version pair a model-call span records.
+type prompt struct {
+	name    string
+	version string
+}
+
+// WithPrompt returns a context that marks the chat call it is passed to as
+// one rendered from the named prompt, carrying that prompt's Prompt Version.
+// The caller wraps only the context of that one chat call: a model call that
+// is not a prompt — an embedding, a rerank or an ingest extraction — carries
+// no prompt attributes. An empty name leaves ctx unchanged.
+func WithPrompt(ctx context.Context, name string) context.Context {
+	if name == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, promptKey{}, prompt{name: name, version: prompts.Version(name)})
+}
 
 // Observation types Langfuse renders an observation as. A call that is a
 // conversation turn is a generation; an embeddings request has no prompt or
@@ -84,6 +110,12 @@ func StartModelCall(ctx context.Context, call ModelCall) (context.Context, *Mode
 		attribute.String(attrGenAIOperationName, call.Operation),
 		attribute.String(attrObservationType, call.Observation),
 	}
+	if p, ok := ctx.Value(promptKey{}).(prompt); ok {
+		attributes = append(attributes,
+			attribute.String(attrPromptName, p.name),
+			attribute.String(attrPromptVersion, p.version),
+		)
+	}
 	ctx, span := Tracer().Start(ctx, call.Role+" "+call.Model, trace.WithAttributes(attributes...))
 	return ctx, &ModelSpan{span: span, price: call.Price}
 }
@@ -101,20 +133,29 @@ func (s *ModelSpan) Retry(attempt int) {
 // httpStatus is the provider status on a failure and 0 otherwise. A failure
 // gets a fixed status description chosen by Cause, never the error's text.
 func (s *ModelSpan) End(usage Usage, attempts, httpStatus int, err error) {
-	s.EndCause(usage, attempts, httpStatus, Cause(err))
+	s.end(usage, "", attempts, httpStatus, Cause(err))
 }
 
 // EndCause is End for a failure whose error value is not available, such as a
 // chat stream that closed with an error chunk. cause is a fixed description;
 // an empty cause marks a successful call.
 func (s *ModelSpan) EndCause(usage Usage, attempts, httpStatus int, cause string) {
+	s.end(usage, "", attempts, httpStatus, cause)
+}
+
+// end finishes the span. A non-empty responseModel is the model the provider
+// reported answering; it is omitted when the provider named none.
+func (s *ModelSpan) end(usage Usage, responseModel string, attempts, httpStatus int, cause string) {
 	if s.span.IsRecording() {
-		attributes := make([]attribute.KeyValue, 0, 8)
+		attributes := make([]attribute.KeyValue, 0, 9)
 		if attempts > 0 {
 			attributes = append(attributes, attribute.Int(attrModelAttempts, attempts))
 		}
 		if httpStatus != 0 {
 			attributes = append(attributes, attribute.Int(attrHTTPStatusCode, httpStatus))
+		}
+		if responseModel != "" {
+			attributes = append(attributes, attribute.String(attrGenAIResponseModel, responseModel))
 		}
 		attributes = append(attributes, usageAttributes(usage)...)
 		if s.price.Configured() && (usage.HasInput || usage.HasOutput) {
@@ -129,16 +170,17 @@ func (s *ModelSpan) EndCause(usage Usage, attempts, httpStatus int, cause string
 }
 
 // Finish ends the span and writes the one model-call log line together,
-// deriving the span's usage from the log record so the two cannot drift.
+// deriving the span's usage and response model from the log record so the two
+// cannot drift.
 func (s *ModelSpan) Finish(ctx context.Context, call logger.ModelCall, err error) {
-	s.End(usageFromModelCall(call), call.Attempts, call.HTTPStatus, err)
+	s.end(usageFromModelCall(call), call.ResponseModel, call.Attempts, call.HTTPStatus, Cause(err))
 	logger.LogModelCall(ctx, call)
 }
 
 // FinishCause is Finish for a failure whose error value is not available,
 // such as a chat stream that closed with an error chunk.
 func (s *ModelSpan) FinishCause(ctx context.Context, call logger.ModelCall, cause string) {
-	s.EndCause(usageFromModelCall(call), call.Attempts, call.HTTPStatus, cause)
+	s.end(usageFromModelCall(call), call.ResponseModel, call.Attempts, call.HTTPStatus, cause)
 	logger.LogModelCall(ctx, call)
 }
 

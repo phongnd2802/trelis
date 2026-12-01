@@ -50,6 +50,9 @@ type StreamAssembler struct {
 	nameNotified     map[int]bool
 	// Usage is captured from the final stream chunk when the vendor reports it.
 	Usage *types.TokenUsage
+	// ResponseModel is the model the vendor reported answering: the first
+	// non-empty value a chunk named. Empty when no chunk named one.
+	ResponseModel string
 	// LastFinishReason is the last observed finish_reason for the EOF fallback.
 	LastFinishReason string
 
@@ -131,6 +134,14 @@ func (a *StreamAssembler) OrderedToolCalls() []types.LLMToolCall {
 // SetUsage records usage from the vendor's final chunk.
 func (a *StreamAssembler) SetUsage(u types.TokenUsage) { a.Usage = &u }
 
+// SetResponseModel records the model a chunk named as the one answering. The
+// first non-empty value wins, so a later chunk cannot rewrite it.
+func (a *StreamAssembler) SetResponseModel(model string) {
+	if a.ResponseModel == "" {
+		a.ResponseModel = model
+	}
+}
+
 // Process consumes one delta and emits its content, reasoning and tool-call
 // announcements. It records a finish reason but never closes the stream: End,
 // EndAtEOF or Fail sends the one closing chunk once the vendor stream is over.
@@ -180,16 +191,17 @@ func (a *StreamAssembler) Finish(ch chan<- types.StreamResponse) {
 }
 
 // End emits the one closing chunk once the vendor stream is exhausted. It
-// carries the assembled tool calls, the usage and the last finish reason.
-// Calling End, EndAtEOF or Fail again emits nothing.
+// carries the assembled tool calls, the usage, the response model and the
+// last finish reason. Calling End, EndAtEOF or Fail again emits nothing.
 func (a *StreamAssembler) End(ch chan<- types.StreamResponse) {
 	a.Finish(ch)
 	a.close(ch, types.StreamResponse{
-		ResponseType: types.ResponseTypeAnswer,
-		Done:         true,
-		ToolCalls:    a.OrderedToolCalls(),
-		Usage:        a.Usage,
-		FinishReason: a.LastFinishReason,
+		ResponseType:  types.ResponseTypeAnswer,
+		Done:          true,
+		ToolCalls:     a.OrderedToolCalls(),
+		Usage:         a.Usage,
+		FinishReason:  a.LastFinishReason,
+		ResponseModel: a.ResponseModel,
 	})
 }
 
@@ -222,12 +234,13 @@ func (a *StreamAssembler) EndAtEOF(ch chan<- types.StreamResponse) {
 func (a *StreamAssembler) Fail(ch chan<- types.StreamResponse, err error) {
 	a.Finish(ch)
 	a.close(ch, types.StreamResponse{
-		ResponseType: types.ResponseTypeError,
-		Content:      err.Error(),
-		Done:         true,
-		ToolCalls:    a.OrderedToolCalls(),
-		Usage:        a.Usage,
-		FinishReason: types.FinishReasonIncomplete,
+		ResponseType:  types.ResponseTypeError,
+		Content:       err.Error(),
+		Done:          true,
+		ToolCalls:     a.OrderedToolCalls(),
+		Usage:         a.Usage,
+		FinishReason:  types.FinishReasonIncomplete,
+		ResponseModel: a.ResponseModel,
 	})
 }
 

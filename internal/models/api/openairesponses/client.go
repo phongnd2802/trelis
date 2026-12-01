@@ -118,6 +118,7 @@ type rawError struct {
 }
 
 type rawResponse struct {
+	Model             string `json:"model,omitempty"`
 	Status            string `json:"status,omitempty"`
 	IncompleteDetails *struct {
 		Reason string `json:"reason"`
@@ -173,7 +174,7 @@ func (c *Client) parseResponse(raw []byte) (*types.ChatResponse, error) {
 		return nil, fmt.Errorf("API error: response failed")
 	}
 
-	result := &types.ChatResponse{}
+	result := &types.ChatResponse{ResponseModel: env.Model}
 	var content []string
 	for _, rawItem := range env.Output {
 		// An output item we cannot read may be the round's tool call. Dropping
@@ -263,6 +264,12 @@ func (c *Client) processStream(ctx context.Context, body io.Reader, ch chan<- ty
 			// successful short reply. Fail, as the Completions loop does.
 			assembler.Fail(ch, fmt.Errorf("decode stream chunk: %w", err))
 			return
+		}
+		// response.created and response.completed both carry the response
+		// object, and either names the model answering. The first non-empty
+		// value wins.
+		if ev.Response != nil {
+			assembler.SetResponseModel(ev.Response.Model)
 		}
 
 		switch ev.Type {

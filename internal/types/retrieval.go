@@ -484,6 +484,11 @@ type TraceStep struct {
 	// Usage is the chat call's token accounting on the compact_history,
 	// rewrite_query, decompose_query or generate_hypothetical step.
 	Usage *TokenUsage `json:"usage,omitempty"`
+	// ResponseModel is the model the provider reported answering, on a step
+	// that made a chat call: the generate step of a Pipeline Answer, an
+	// agent_step, or a compact_history, rewrite_query, decompose_query or
+	// generate_hypothetical step. It is absent when the provider named none.
+	ResponseModel string `json:"response_model,omitempty"`
 }
 
 // QueryEvidence is one query a decomposed retrieval searched with, the

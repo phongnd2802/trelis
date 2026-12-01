@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
@@ -138,6 +139,10 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 		return nil, fmt.Errorf("agent answer: %w", err)
 	}
 	registry, release := e.toolRegistry()
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.SetAttributes(attribute.String("trelis.toolset.version",
+			toolsetVersion(registry.Definitions(offerApprovalRequired))))
+	}
 	t := &turn{
 		engine:                e,
 		req:                   req,
@@ -157,7 +162,7 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 		t.releaseTools()
 		return nil, err
 	}
-	if err := t.call(ctx, true); err != nil {
+	if err := t.call(ctx, true, promptAgent); err != nil {
 		t.releaseTools()
 		return nil, err
 	}
@@ -337,14 +342,14 @@ func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
 				Role:    types.ChatRoleUser,
 				Content: instruction,
 			})
-			if err := t.call(ctx, false); err != nil {
+			if err := t.call(ctx, false, promptAgentMaxSteps); err != nil {
 				return nil, err
 			}
 			// The forced call may still ask for tools; they are ignored, and
 			// only its content is the answer.
 			return t.finalResult(t.response.Content, maxStepsFinishReason)
 		}
-		if err := t.call(ctx, true); err != nil {
+		if err := t.call(ctx, true, promptAgent); err != nil {
 			return nil, err
 		}
 	}
@@ -359,12 +364,13 @@ func (t *turn) releaseTools() {
 	}
 }
 
-// call makes one chat call, offering the turn's tools when offerTools is set,
-// reports it as an Answer Event of type progress whose step is think, and
-// appends its agent_step trace entry and usage. The think event's detail.step
-// is the 1-based number of this chat call, the forced tool-free call after
-// agent.max_steps included, and it stays on started, finished and failed.
-func (t *turn) call(ctx context.Context, offerTools bool) error {
+// call makes one chat call with the turn's tools offered when offerTools is
+// set, stamps it with the prompt it sends, reports it as an Answer Event of
+// type progress whose step is think, and appends its agent_step trace entry
+// and usage. The think event's detail.step is the 1-based number of this chat
+// call, the forced tool-free call after agent.max_steps included, and it stays
+// on started, finished and failed.
+func (t *turn) call(ctx context.Context, offerTools bool, prompt string) error {
 	var tools []types.ToolDefinition
 	if offerTools {
 		// A blocked turn no longer offers a tool that needs a Tool Approval,
@@ -375,7 +381,8 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 	detail := &types.AnswerProgressDetail{Step: t.chatCalls}
 	progress := types.StartProgress(ctx, types.AnswerProgressStepThink, detail)
 	start := time.Now()
-	reply, err := t.engine.chat.GenerateWithTools(ctx, t.messages, tools)
+	reply, err := t.engine.chat.GenerateWithTools(
+		tracing.WithPrompt(ctx, prompt), t.messages, tools)
 	if err != nil {
 		progress.Fail()
 		return fmt.Errorf("agent chat call: %w", err)
@@ -386,9 +393,10 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 	}
 	progress.Finish(detail)
 	t.trace = append(t.trace, types.TraceStep{
-		Step:       types.TraceStepAgentStep,
-		DurationMS: time.Since(start).Milliseconds(),
-		Model:      t.engine.chat.GetModelName(),
+		Step:          types.TraceStepAgentStep,
+		DurationMS:    time.Since(start).Milliseconds(),
+		Model:         t.engine.chat.GetModelName(),
+		ResponseModel: reply.ResponseModel,
 	})
 	if offerTools {
 		t.step++

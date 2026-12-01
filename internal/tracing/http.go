@@ -9,6 +9,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/phongnd2802/trelis/internal/buildinfo"
+	"github.com/phongnd2802/trelis/internal/prompts"
 )
 
 // originalRequestKey carries the request the client sent through otelhttp's
@@ -28,8 +31,18 @@ type originalRequestKey struct{}
 // the trace ID in our logs and Temporal headers, or force sampling on or off.
 // The global TraceContext propagator stays installed for the Temporal
 // interceptor, which needs it to cross the workflow boundary.
+//
+// The span also names the build that answered: its Prompt Set Version and the
+// linked git revision, so a trace says which prompts and code produced it.
+// They are set where the span exists, only while it records.
 func HTTPMiddleware(next http.Handler) http.Handler {
 	handler := otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+			span.SetAttributes(
+				attribute.String("trelis.prompt_set.version", prompts.SetVersion()),
+				attribute.String("trelis.revision", buildinfo.Revision),
+			)
+		}
 		original, ok := r.Context().Value(originalRequestKey{}).(*http.Request)
 		if !ok {
 			next.ServeHTTP(w, r)

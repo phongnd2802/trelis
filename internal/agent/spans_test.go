@@ -4,9 +4,104 @@ import (
 	"context"
 	"testing"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"github.com/phongnd2802/trelis/internal/config"
+	"github.com/phongnd2802/trelis/internal/models/api"
+	"github.com/phongnd2802/trelis/internal/models/chat"
+	"github.com/phongnd2802/trelis/internal/models/modeltest"
+	"github.com/phongnd2802/trelis/internal/prompts"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/tracing/spantest"
 	"github.com/phongnd2802/trelis/internal/types"
 )
+
+func TestAnAgentAnswerSpanCarriesTheToolsetVersionAndPromptNames(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	recorder := spantest.Capture(t)
+	provider := modeltest.NewFakeProvider(t)
+	toolCall := modeltest.Call("chunk_search", `{"query":"thuế"}`)
+	toolCall.Model = snapshot
+	provider.Script(modeltest.HasTool("chunk_search"), toolCall)
+	provider.Script(modeltest.Any(), modeltest.Reply{Text: "the answer", Model: snapshot})
+	modelRole := config.ChatRole{
+		Protocol: api.APIOpenAICompletions,
+		Endpoint: config.Endpoint{BaseURL: provider.URL(), Model: "test-chat"},
+	}
+	c, err := chat.NewChat("models.chat", modelRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
+		Sources: []types.RetrievedChunk{source("Điều 1.")},
+	}}
+	registry := NewRegistry(search)
+	engine := NewEngine(registry, chat.Generator(c), 1)
+
+	ctx, answerSpan := tracing.Start(context.Background(), "agent answer")
+	turn, err := engine.Begin(ctx, &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "Thuế TNCN là gì?"},
+		Mode:             types.AnswerModeAgent,
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	result, err := turn.Run(ctx, nil, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	tracing.End(answerSpan, nil)
+
+	spans := recorder.Ended()
+	answer, ok := spantest.Find(spans, "agent answer")
+	if !ok {
+		t.Fatalf("no span named agent answer among %d spans", len(spans))
+	}
+	wantVersion := toolsetVersion(registry.Definitions(false))
+	if value, ok := spantest.Attribute(answer, "trelis.toolset.version"); !ok || value.AsString() != wantVersion {
+		t.Errorf("trelis.toolset.version = %q (present %v), want %s", value.AsString(), ok, wantVersion)
+	}
+
+	var chatSpans []sdktrace.ReadOnlySpan
+	for _, span := range spans {
+		if span.Name() == "chat test-chat" {
+			chatSpans = append(chatSpans, span)
+		}
+	}
+	if len(chatSpans) != 2 {
+		t.Fatalf("recorded %d chat spans, want the first call and the forced one", len(chatSpans))
+	}
+	for i, want := range []string{promptAgent, promptAgentMaxSteps} {
+		if value, ok := spantest.Attribute(chatSpans[i], "trelis.prompt.name"); !ok || value.AsString() != want {
+			t.Errorf("chat span %d prompt name = %q (present %v), want %s", i, value.AsString(), ok, want)
+		}
+		if value, ok := spantest.Attribute(chatSpans[i], "trelis.prompt.version"); !ok || value.AsString() != prompts.Version(want) {
+			t.Errorf("chat span %d prompt version = %q (present %v), want %s", i, value.AsString(), ok, prompts.Version(want))
+		}
+		if value, ok := spantest.Attribute(chatSpans[i], "gen_ai.response.model"); !ok || value.AsString() != snapshot {
+			t.Errorf("chat span %d response model = %q (present %v), want %s", i, value.AsString(), ok, snapshot)
+		}
+	}
+
+	tool, ok := spantest.FindByAttribute(spans, "tool", "trelis.tool.name", "chunk_search")
+	if !ok {
+		t.Fatalf("no tool span for chunk_search among %d spans", len(spans))
+	}
+	for _, key := range []string{"trelis.prompt.name", "trelis.prompt.version"} {
+		if value, ok := spantest.Attribute(tool, key); ok {
+			t.Errorf("the tool span carries %s = %q", key, value.AsString())
+		}
+	}
+
+	for _, step := range result.Trace {
+		if step.Step != types.TraceStepAgentStep {
+			continue
+		}
+		if step.ResponseModel != snapshot {
+			t.Errorf("agent_step response_model = %q, want %s", step.ResponseModel, snapshot)
+		}
+	}
+}
 
 func TestABuiltInToolCallIsOneSpan(t *testing.T) {
 	recorder := spantest.Capture(t)

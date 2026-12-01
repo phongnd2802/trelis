@@ -75,7 +75,11 @@ type FakeProvider struct {
 	vectors      map[string][]float32
 	scores       map[[2]string]float64
 	dims         int
-	seq          int
+	// embedModel and rerankModel, when non-nil, name the model those answers
+	// carry instead of echoing the request's. An empty value omits the field.
+	embedModel  *string
+	rerankModel *string
+	seq         int
 }
 
 // script is one Script registration; replies still to be given.

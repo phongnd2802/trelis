@@ -124,7 +124,7 @@ type chatCompletion struct {
 	ID      string       `json:"id"`
 	Object  string       `json:"object"`
 	Created int          `json:"created"`
-	Model   string       `json:"model"`
+	Model   string       `json:"model,omitempty"`
 	Choices []chatChoice `json:"choices"`
 	Usage   *chatUsage   `json:"usage,omitempty"`
 }
@@ -159,7 +159,7 @@ func (p *FakeProvider) chatCompletions(w http.ResponseWriter, body []byte) (int,
 	id := p.nextID("chatcmpl")
 
 	if req.Stream {
-		p.streamChat(w, req, id, reply)
+		p.streamChat(w, req, id, reply.Model, reply)
 		return 0, nil
 	}
 	msg := &chatMessage{Role: "assistant"}
@@ -170,7 +170,7 @@ func (p *FakeProvider) chatCompletions(w http.ResponseWriter, body []byte) (int,
 		msg.ToolCalls = append(msg.ToolCalls, chatToolCall{ID: c.ID, Type: "function", Function: chatFunction{Name: c.Name, Arguments: c.Arguments}})
 	}
 	return http.StatusOK, chatCompletion{
-		ID: id, Object: "chat.completion", Created: created, Model: req.Model,
+		ID: id, Object: "chat.completion", Created: created, Model: reply.Model,
 		Choices: []chatChoice{{Message: msg, FinishReason: reply.finishReason()}},
 		Usage:   reply.chatUsage(),
 	}
@@ -179,11 +179,11 @@ func (p *FakeProvider) chatCompletions(w http.ResponseWriter, body []byte) (int,
 // streamChat writes reply as chat.completion.chunk events: the role, the
 // text a few words at a time, each tool call's name then its arguments in
 // pieces, the finish reason, and usage when the request asked for it.
-func (p *FakeProvider) streamChat(w http.ResponseWriter, req chatRequest, id string, reply Reply) {
+func (p *FakeProvider) streamChat(w http.ResponseWriter, req chatRequest, id, model string, reply Reply) {
 	s := newSSE(w)
 	p.beginStreamedChat()
 	chunk := func(c chatChoice) chatCompletion {
-		return chatCompletion{ID: id, Object: "chat.completion.chunk", Created: created, Model: req.Model, Choices: []chatChoice{c}}
+		return chatCompletion{ID: id, Object: "chat.completion.chunk", Created: created, Model: model, Choices: []chatChoice{c}}
 	}
 	empty := ""
 	s.data(chunk(chatChoice{Delta: &chatDelta{Role: "assistant", Content: &empty}}))

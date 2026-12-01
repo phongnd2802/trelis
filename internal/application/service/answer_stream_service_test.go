@@ -614,6 +614,37 @@ func TestDoneCarriesDebugOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+func TestStreamedDoneTraceCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	gen := &fakeGenerator{
+		model: "test-chat",
+		chunks: []types.StreamResponse{
+			answerToken("Alpha [1]."),
+			{
+				ResponseType:  types.ResponseTypeAnswer,
+				Done:          true,
+				FinishReason:  "stop",
+				ResponseModel: snapshot,
+			},
+		},
+	}
+	svc := NewAnswerService(&stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}},
+		gen, nil, &fakeReadableDocuments{})
+	ctx := callerContext(uuid.New())
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", true))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+	done := events[len(events)-1].Data.(types.AnswerDoneEvent)
+	if done.Debug == nil || len(done.Debug.Trace) != 1 {
+		t.Fatalf("done debug = %+v, want the generate step", done.Debug)
+	}
+	if got := done.Debug.Trace[0].ResponseModel; got != snapshot {
+		t.Errorf("generate response_model = %q, want %s", got, snapshot)
+	}
+}
+
 func TestStartAnswerStreamReturnsPreGenerationErrors(t *testing.T) {
 	retrieval := &stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}}
 	svc := NewAnswerService(retrieval, nil, nil, &fakeReadableDocuments{})

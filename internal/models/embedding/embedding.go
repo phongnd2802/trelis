@@ -159,27 +159,29 @@ func (c *client) embedBatch(ctx context.Context, batch []string, dims int) ([][]
 		Price:       c.price,
 	})
 	var (
-		vectors [][]float32
-		used    *usage
+		vectors       [][]float32
+		used          *usage
+		responseModel string
 	)
 	attempts, err := c.retry.DoCall(ctx, span.Retry, func(ctx context.Context) error {
-		got, gotUsage, err := c.send(ctx, batch, dims)
+		got, gotUsage, gotModel, err := c.send(ctx, batch, dims)
 		if err != nil {
 			return err
 		}
 		// Keep only the successful attempt's accounting: a retried attempt's
 		// usage was not billed as part of this line.
-		vectors, used = got, gotUsage
+		vectors, used, responseModel = got, gotUsage, gotModel
 		return nil
 	})
 	call := logger.ModelCall{
-		Role:       "embedding",
-		Model:      c.endpoint.Model,
-		Protocol:   "embeddings",
-		Duration:   time.Since(start),
-		Attempts:   attempts,
-		Failed:     err != nil,
-		HTTPStatus: api.HTTPStatusCode(err),
+		Role:          "embedding",
+		Model:         c.endpoint.Model,
+		Protocol:      "embeddings",
+		Duration:      time.Since(start),
+		Attempts:      attempts,
+		Failed:        err != nil,
+		HTTPStatus:    api.HTTPStatusCode(err),
+		ResponseModel: responseModel,
 	}
 	if used != nil {
 		tokens := used.PromptTokens
@@ -198,15 +200,15 @@ func (c *client) embedBatch(ctx context.Context, batch []string, dims int) ([][]
 	return vectors, nil
 }
 
-// send posts one batch and returns its vectors in the batch's order and the
-// vendor's token accounting, when the reply carries it. dims is the vector
-// length an earlier batch of the same Embed call established, or 0 to accept
-// whatever this reply carries.
-func (c *client) send(ctx context.Context, batch []string, dims int) ([][]float32, *usage, error) {
+// send posts one batch and returns its vectors in the batch's order, the
+// vendor's token accounting and the model it named answering, when the reply
+// carries them. dims is the vector length an earlier batch of the same Embed
+// call established, or 0 to accept whatever this reply carries.
+func (c *client) send(ctx context.Context, batch []string, dims int) ([][]float32, *usage, string, error) {
 	body := requestBody{Model: c.endpoint.Model, Input: batch}
 	raw, err := c.endpoint.PostJSON(ctx, defaultPath, body, c.timeout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	return vectorsOf(raw, len(batch), dims)
 }
@@ -228,7 +230,8 @@ type usage struct {
 
 // responseBody is the OpenAI embeddings reply.
 type responseBody struct {
-	Data []struct {
+	Model string `json:"model"`
+	Data  []struct {
 		Index     int       `json:"index"`
 		Embedding []float32 `json:"embedding"`
 	} `json:"data"`
@@ -244,26 +247,27 @@ type responseBody struct {
 // batch's order: a provider numbers each vector with the index of the text it
 // belongs to and may answer in any order. dims is the vector length the caller
 // expects, or 0 to adopt whatever this reply carries. The usage pointer is nil
-// when the reply carries no usage object.
-func vectorsOf(raw []byte, want, dims int) ([][]float32, *usage, error) {
+// when the reply carries no usage object; the model is empty when the provider
+// named none.
+func vectorsOf(raw []byte, want, dims int) ([][]float32, *usage, string, error) {
 	var body responseBody
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, nil, fmt.Errorf("decode response: %w", err)
+		return nil, nil, "", fmt.Errorf("decode response: %w", err)
 	}
 	if body.Error != nil && body.Error.Message != "" {
-		return nil, nil, fmt.Errorf("API error: %s", body.Error.Message)
+		return nil, nil, "", fmt.Errorf("API error: %s", body.Error.Message)
 	}
 	// A reply that does not carry one vector per text is not an answer to this
 	// batch. It would come back the same way every time, so sending the batch
 	// again cannot help.
 	if len(body.Data) != want {
-		return nil, nil, fmt.Errorf("response carries %d vectors, want %d", len(body.Data), want)
+		return nil, nil, "", fmt.Errorf("response carries %d vectors, want %d", len(body.Data), want)
 	}
 	vectors := make([][]float32, want)
 	seen := make([]bool, want)
 	for _, data := range body.Data {
 		if data.Index < 0 || data.Index >= want || seen[data.Index] {
-			return nil, nil, fmt.Errorf("response index %d is not one of 0..%d, or comes twice", data.Index, want-1)
+			return nil, nil, "", fmt.Errorf("response index %d is not one of 0..%d, or comes twice", data.Index, want-1)
 		}
 		seen[data.Index] = true
 		vectors[data.Index] = data.Embedding
@@ -274,15 +278,15 @@ func vectorsOf(raw []byte, want, dims int) ([][]float32, *usage, error) {
 	// retryable leaves alone. The index named is the text's place in the batch.
 	for i, v := range vectors {
 		if len(v) == 0 {
-			return nil, nil, fmt.Errorf("vector %d is empty", i)
+			return nil, nil, "", fmt.Errorf("vector %d is empty", i)
 		}
 		if dims == 0 {
 			dims = len(v)
 			continue
 		}
 		if len(v) != dims {
-			return nil, nil, fmt.Errorf("vector %d has %d dimensions, want %d", i, len(v), dims)
+			return nil, nil, "", fmt.Errorf("vector %d has %d dimensions, want %d", i, len(v), dims)
 		}
 	}
-	return vectors, body.Usage, nil
+	return vectors, body.Usage, body.Model, nil
 }
