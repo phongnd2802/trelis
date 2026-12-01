@@ -97,6 +97,15 @@ chunking:
   # Chunk. The overlap must be smaller than the size.
   chunk_size: 512
   chunk_overlap: 80
+  # Fuse adjacent undersized Chunks of one section after it is split, so
+  # short paragraphs under one heading do not become fragment Chunks. Chunks
+  # fuse only inside their section: never across a heading, a protected span
+  # or a table split at rows. Changing this does not re-chunk Documents
+  # already ingested, as for parent_child: their Chunks stay as stored.
+  merge_peers: true
+  # Runes below which a Chunk counts as undersized for merge_peers. It must
+  # be at least 1 and less than chunk_size while merge_peers is on.
+  min_chunk_size: 128
   # Store Parent Chunks around consecutive Chunks. With it off, only the
   # Chunks are stored. Turning it on does not re-ingest earlier Documents:
   # their Chunks keep a NULL parent_id, so a reader of Parent Chunks falls

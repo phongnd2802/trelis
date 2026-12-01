@@ -1,0 +1,7 @@
+# merge_peers on vs off (#273), everything else at the config defaults.
+- name: merge_on
+  chunking:
+    merge_peers: true
+- name: merge_off
+  chunking:
+    merge_peers: false

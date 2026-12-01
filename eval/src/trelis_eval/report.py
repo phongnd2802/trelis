@@ -1384,6 +1384,8 @@ _CHUNKING_ORDER = (
     "strategy",
     "chunk_size",
     "chunk_overlap",
+    "merge_peers",
+    "min_chunk_size",
     "parent_child",
     "parent_chunk_size",
 )

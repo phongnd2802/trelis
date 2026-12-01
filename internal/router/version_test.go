@@ -21,6 +21,8 @@ func TestVersionReturnsTheInfoItWasBuiltWith(t *testing.T) {
 			Strategy:        "recursive",
 			ChunkSize:       512,
 			ChunkOverlap:    80,
+			MergePeers:      true,
+			MinChunkSize:    128,
 			ParentChild:     true,
 			ParentChunkSize: 2048,
 		},

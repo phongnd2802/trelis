@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "key": "8770bc8b5dbf921bcb43ce5d5fc29aad8523dc0ee466344b946b4affc12f3f92",
+  "role": "judge",
+  "path": "/chat/completions",
+  "request": {
+    "model": "qwen3.8-flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": "You check whether an answer is faithful to the sources it cites.\nQuestion: Considering the economic forecasts from a Bloomberg article and the archaeological discoveries reported by Al Jazeera, which country in North Africa, expected to see a significant rise in GDP, also recently unveiled an ancient artifact believed to be from the reign of a pharaoh whose name begins with the letter \"T\"?\nAnswer: I could not find the answer in the provided sources.\nCited sources:\n(none cited)\nTreat these as not factual claims, and do not list them: saying the answer could not be found, declining to answer, and statements about what the provided sources do or do not contain.\nList every factual claim the answer makes about the world, and say whether the cited sources support it. If the answer cites no source, every such claim is unsupported.\nReply with JSON only, no prose and no code fence, in this shape: {\"claims\": [{\"claim\": \"one factual claim\", \"supported\": true}], \"rationale\": \"one short sentence\"}."
+      }
+    ],
+    "temperature": 0
+  },
+  "response": {
+    "status": 200,
+    "content_type": "application/json",
+    "stream": false,
+    "chunks_b64": [
+      "eyJpZCI6ImNoYXRjbXBsLTA4NzVhODQzLTM4M2ItOTUwYS1iNDViLTNkMDVkMDJkNmE1MCIsIm9iamVjdCI6ImNoYXQuY29tcGxldGlvbiIsImNyZWF0ZWQiOjE3OTYxNjY4MTUsIm1vZGVsIjoicXdlbjMuOC1mbGFzaCIsImNob2ljZXMiOlt7ImluZGV4IjowLCJtZXNzYWdlIjp7InJvbGUiOiJhc3Npc3RhbnQiLCJyZWFzb25pbmdfY29udGVudCI6IldlIG5lZWQgYW5zd2VyIHVzZXIncyByZXF1ZXN0LiBOZWVkIHByb2R1Y2UgSlNPTiBvbmx5LiBUYXNrOiBjaGVjayBmYWl0aGZ1bG5lc3MuIFF1ZXN0aW9uIGFza3Mgd2hpY2ggY291bnRyeS4uLiBBbnN3ZXI6IFwiSSBjb3VsZCBub3QgZmluZCB0aGUgYW5zd2VyIGluIHRoZSBwcm92aWRlZCBzb3VyY2VzLlwiIENpdGVkIHNvdXJjZXM6IChub25lIGNpdGVkKS4gSW5zdHJ1Y3Rpb246IFRyZWF0IHRoZXNlIGFzIG5vdCBmYWN0dWFsIGNsYWltcywgYW5kIGRvIG5vdCBsaXN0IHRoZW06IHNheWluZyB0aGUgYW5zd2VyIGNvdWxkIG5vdCBiZSBmb3VuZCwgZGVjbGluaW5nIHRvIGFuc3dlciwgYW5kIHN0YXRlbWVudHMgYWJvdXQgd2hhdCB0aGUgcHJvdmlkZWQgc291cmNlcyBkbyBvciBkbyBub3QgY29udGFpbi4gTGlzdCBldmVyeSBmYWN0dWFsIGNsYWltIHRoZSBhbnN3ZXIgbWFrZXMgYWJvdXQgdGhlIHdvcmxkLCBhbmQgc2F5IHdoZXRoZXIgY2l0ZWQgc291cmNlcyBzdXBwb3J0IGl0LiBJZiBhbnN3ZXIgY2l0ZXMgbm8gc291cmNlLCBldmVyeSBzdWNoIGNsYWltIHVuc3VwcG9ydGVkLiBSZXBseSBKU09OIG9ubHkgc2hhcGUge1wiY2xhaW1zXCI6IFsuLi5dLCBcInJhdGlvbmFsZVwiOiAuLi59LlxuXG5UaGUgYW5zd2VyIG9ubHkgc2F5cyBjb3VsZCBub3QgZmluZCBhbnN3ZXIgaW4gcHJvdmlkZWQgc291cmNlcywgd2hpY2ggaXMgZXhwbGljaXRseSBub3QgZmFjdHVhbCBjbGFpbSBhbmQgc2hvdWxkIG5vdCBsaXN0LiBTbyBubyBmYWN0dWFsIGNsYWltcy4gTmVlZCBvdXRwdXQge1wiY2xhaW1zXCI6IFtdLCBcInJhdGlvbmFsZVwiOiBcIlRoZSBhbnN3ZXIgY29udGFpbnMgbm8gZmFjdHVhbCBjbGFpbXMgYWJvdXQgdGhlIHdvcmxkLlwifSBFbnN1cmUgSlNPTiBvbmx5IG5vIGZlbmNlLiIsImNvbnRlbnQiOiJ7XCJjbGFpbXNcIjogW10sIFwicmF0aW9uYWxlXCI6IFwiVGhlIGFuc3dlciBjb250YWlucyBubyBmYWN0dWFsIGNsYWltcyBhYm91dCB0aGUgd29ybGQuXCJ9In0sImZpbmlzaF9yZWFzb24iOiJzdG9wIiwibG9ncHJvYnMiOm51bGx9XSwidXNhZ2UiOnsicHJvbXB0X3Rva2VucyI6Mjc1LCJ0b3RhbF90b2tlbnMiOjQ4NSwiY29tcGxldGlvbl90b2tlbnMiOjIxMCwicHJvbXB0X3Rva2Vuc19kZXRhaWxzIjp7ImNhY2hlZF90b2tlbnMiOjAsInRleHRfdG9rZW5zIjoyNzV9LCJjb21wbGV0aW9uX3Rva2Vuc19kZXRhaWxzIjp7InJlYXNvbmluZ190b2tlbnMiOjE4NywidGV4dF90b2tlbnMiOjIxMH19fQ=="
+    ]
+  },
+  "recorded_at": "2026-12-01T23:13:37Z"
+}

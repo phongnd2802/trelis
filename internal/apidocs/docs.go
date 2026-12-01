@@ -2518,6 +2518,12 @@ const docTemplate = `{
                 "chunk_size": {
                     "type": "integer"
                 },
+                "merge_peers": {
+                    "type": "boolean"
+                },
+                "min_chunk_size": {
+                    "type": "integer"
+                },
                 "parent_child": {
                     "type": "boolean"
                 },

@@ -187,16 +187,29 @@ func sectionsFor(text string, hs []heading) []headingSection {
 	return sections
 }
 
+// headerFor returns the ContextHeader a Chunk starting at start, an offset
+// into this section's text, carries once the breadcrumb is joined. Only the
+// Chunk at the section's start holds the heading line, so only it gets the
+// ancestors alone; later Chunks get the full path.
+func (s headingSection) headerFor(start int) string {
+	if start == 0 {
+		return s.ancestors
+	}
+	return s.breadcrumb
+}
+
 // splitHeading is the heading tier. It splits text at ATX headings, so a
 // section runs from its heading line to the next heading of any level, and
 // puts the section's heading path in ContextHeader. A section that fits
 // ChunkSize together with its ContextHeader is one Chunk; a larger one is
 // split with the recursive tier's machinery over that section's text only,
 // so overlap stays inside the section and the budget leaves room for the
-// breadcrumb. Sections are never merged, so a heading line can be left out
-// of every Chunk when its section has no body; ValidateChunks checks each
-// Chunk's own range, not that the Chunks cover the text, and a Chunk holding
-// only a heading would also count towards fragmentation.
+// breadcrumb. Sections are never merged with each other, so a heading line
+// can be left out of every Chunk when its section has no body. Adjacent
+// undersized Chunks inside one section are fused (mergePeers).
+// ValidateChunks checks each Chunk's own range, not that the Chunks cover the
+// text, and a Chunk holding only a heading would also count towards
+// fragmentation.
 //
 // ContextHeader holds only what Content does not: a section's first Chunk
 // starts with its own heading line, so it carries the ancestors alone; later
@@ -208,10 +221,12 @@ func splitHeading(text string, cfg SplitterConfig) []Chunk {
 
 // splitSections turns each section into Chunks the same way for every
 // structured tier: one Chunk when the section fits its budget, otherwise
-// pieces from the recursive tier's machinery over that section's text alone.
-// Sections are never merged, so a boundary line can be left out of every
-// Chunk when its section has no body; a Chunk holding only a heading would
-// also count towards fragmentation. cfg must have its defaults applied.
+// pieces from the recursive tier's machinery over that section's text alone,
+// with undersized adjacent pieces fused before the breadcrumb is joined.
+// Sections are never merged with each other, so a boundary line can be left
+// out of every Chunk when its section has no body; a Chunk holding only a
+// heading would also count towards fragmentation. cfg must have its defaults
+// applied.
 func splitSections(text string, cfg SplitterConfig, sections []headingSection) []Chunk {
 	var out []Chunk
 	idx := runeIndex{text: text}
@@ -232,13 +247,15 @@ func splitSections(text string, cfg SplitterConfig, sections []headingSection) [
 		sectionCfg := cfg
 		sectionCfg.ChunkSize = sectionBudget(cfg, sec.breadcrumb)
 		sectionCfg.ChunkOverlap = min(cfg.ChunkOverlap, sectionCfg.ChunkSize/2)
-		for _, c := range splitRecursiveLimited(content, sectionCfg, caps) {
-			table := c.ContextHeader
-			if c.Start == 0 {
-				c.ContextHeader = joinContext(sec.ancestors, table)
-			} else {
-				c.ContextHeader = joinContext(sec.breadcrumb, table)
-			}
+		pieces := splitRecursiveLimited(content, sectionCfg, caps)
+		// Fuse undersized pieces before the breadcrumb is joined, so a
+		// fused Chunk starting at the section's start keeps the
+		// ancestors-only header.
+		pieces = mergePeers(content, pieces, cfg, func(c Chunk) string {
+			return sec.headerFor(c.Start)
+		})
+		for _, c := range pieces {
+			c.ContextHeader = joinContext(sec.headerFor(c.Start), c.ContextHeader)
 			c.Start += base
 			c.End += base
 			out = append(out, c)

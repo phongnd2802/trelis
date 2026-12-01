@@ -650,6 +650,8 @@ func TestChunkingDefaults(t *testing.T) {
 		Strategy:        chunker.StrategyAuto,
 		ChunkSize:       chunker.DefaultChunkSize,
 		ChunkOverlap:    chunker.DefaultChunkOverlap,
+		MergePeers:      true,
+		MinChunkSize:    chunker.DefaultMinChunkSize,
 		ParentChild:     false,
 		ParentChunkSize: chunker.DefaultParentChunkSize,
 	}
@@ -661,6 +663,10 @@ func TestChunkingDefaults(t *testing.T) {
 	if got := cfg.Chunking.SplitterConfig().ParentChunkSize; got != 0 {
 		t.Errorf("SplitterConfig().ParentChunkSize = %d with parent-child off, want 0", got)
 	}
+	splitter := cfg.Chunking.SplitterConfig()
+	if !splitter.MergePeers || splitter.MinChunkSize != chunker.DefaultMinChunkSize {
+		t.Errorf("SplitterConfig() merge settings = %+v, want them passed through", splitter)
+	}
 }
 
 func TestChunkingIsReadFromEnv(t *testing.T) {
@@ -668,6 +674,8 @@ func TestChunkingIsReadFromEnv(t *testing.T) {
 		"TRELIS_CHUNKING_STRATEGY":          chunker.StrategyRecursive,
 		"TRELIS_CHUNKING_CHUNK_SIZE":        "300",
 		"TRELIS_CHUNKING_CHUNK_OVERLAP":     "20",
+		"TRELIS_CHUNKING_MERGE_PEERS":       "false",
+		"TRELIS_CHUNKING_MIN_CHUNK_SIZE":    "64",
 		"TRELIS_CHUNKING_PARENT_CHILD":      "true",
 		"TRELIS_CHUNKING_PARENT_CHUNK_SIZE": "900",
 	} {
@@ -682,6 +690,8 @@ func TestChunkingIsReadFromEnv(t *testing.T) {
 		Strategy:        chunker.StrategyRecursive,
 		ChunkSize:       300,
 		ChunkOverlap:    20,
+		MergePeers:      false,
+		MinChunkSize:    64,
 		ParentChild:     true,
 		ParentChunkSize: 900,
 	}
@@ -690,7 +700,8 @@ func TestChunkingIsReadFromEnv(t *testing.T) {
 	}
 	splitter := cfg.Chunking.SplitterConfig()
 	if splitter.Strategy != chunker.StrategyRecursive || splitter.ChunkSize != 300 ||
-		splitter.ChunkOverlap != 20 || splitter.ParentChunkSize != 900 {
+		splitter.ChunkOverlap != 20 || splitter.MergePeers || splitter.MinChunkSize != 64 ||
+		splitter.ParentChunkSize != 900 {
 		t.Errorf("SplitterConfig() = %+v, want the env values", splitter)
 	}
 }
@@ -701,6 +712,8 @@ chunking:
   strategy: recursive
   chunk_size: 256
   chunk_overlap: 32
+  merge_peers: false
+  min_chunk_size: 64
   parent_child: true
   parent_chunk_size: 1024
 `))
@@ -711,6 +724,8 @@ chunking:
 		Strategy:        chunker.StrategyRecursive,
 		ChunkSize:       256,
 		ChunkOverlap:    32,
+		MergePeers:      false,
+		MinChunkSize:    64,
 		ParentChild:     true,
 		ParentChunkSize: 1024,
 	}
@@ -731,6 +746,11 @@ func TestLoadRejectsInvalidChunking(t *testing.T) {
 		{"negative overlap", map[string]string{"TRELIS_CHUNKING_CHUNK_OVERLAP": "-1"}, "chunking.chunk_overlap"},
 		{"overlap equals chunk size", map[string]string{
 			"TRELIS_CHUNKING_CHUNK_SIZE": "300", "TRELIS_CHUNKING_CHUNK_OVERLAP": "300"}, "chunking.chunk_overlap"},
+		{"zero minimum with merge peers on", map[string]string{"TRELIS_CHUNKING_MIN_CHUNK_SIZE": "0"}, "chunking.min_chunk_size"},
+		{"minimum at the chunk size", map[string]string{
+			"TRELIS_CHUNKING_CHUNK_SIZE": "300", "TRELIS_CHUNKING_MIN_CHUNK_SIZE": "300"}, "chunking.min_chunk_size"},
+		{"negative minimum with merge peers off", map[string]string{
+			"TRELIS_CHUNKING_MERGE_PEERS": "false", "TRELIS_CHUNKING_MIN_CHUNK_SIZE": "-1"}, "chunking.min_chunk_size"},
 		{"Parent Chunk size below twice the Chunk size", map[string]string{
 			"TRELIS_CHUNKING_PARENT_CHILD": "true", "TRELIS_CHUNKING_PARENT_CHUNK_SIZE": "1000"}, "chunking.parent_chunk_size"},
 	}
@@ -755,6 +775,15 @@ func TestAParentChunkSizeIsIgnoredWhenParentChildIsOff(t *testing.T) {
 
 	if _, err := Load(writeConfig(t, validYAML)); err != nil {
 		t.Errorf("Load = %v, want a small Parent Chunk size accepted while parent-child is off", err)
+	}
+}
+
+func TestAMinChunkSizeAtTheChunkSizeIsIgnoredWhenMergePeersIsOff(t *testing.T) {
+	t.Setenv("TRELIS_CHUNKING_MERGE_PEERS", "false")
+	t.Setenv("TRELIS_CHUNKING_MIN_CHUNK_SIZE", "10000")
+
+	if _, err := Load(writeConfig(t, validYAML)); err != nil {
+		t.Errorf("Load = %v, want a minimum over the Chunk size accepted while merge_peers is off", err)
 	}
 }
 

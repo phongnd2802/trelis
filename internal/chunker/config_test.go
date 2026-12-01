@@ -68,6 +68,39 @@ func TestNormalizeSplitterConfigMatchesEnsureDefaults(t *testing.T) {
 	}
 }
 
+func TestMergePeersDefaultsAndCap(t *testing.T) {
+	defaults := DefaultConfig()
+	if !defaults.MergePeers || defaults.MinChunkSize != DefaultMinChunkSize {
+		t.Fatalf("DefaultConfig() = %+v, want merge_peers on with the %d-rune minimum", defaults, DefaultMinChunkSize)
+	}
+	if literal := (SplitterConfig{ChunkSize: 300}); literal.MergePeers || literal.MinChunkSize != 0 {
+		t.Fatalf("a literal config = %+v, want merge_peers off and no minimum", literal)
+	}
+
+	filled := NormalizeSplitterConfig(SplitterConfig{ChunkSize: 300, MergePeers: true})
+	if filled.MinChunkSize != DefaultMinChunkSize {
+		t.Fatalf("MinChunkSize = %d, want the default %d", filled.MinChunkSize, DefaultMinChunkSize)
+	}
+	capped := NormalizeSplitterConfig(SplitterConfig{ChunkSize: 100, MergePeers: true, MinChunkSize: 500})
+	if capped.MinChunkSize != 99 {
+		t.Fatalf("MinChunkSize = %d, want it capped below ChunkSize at 99", capped.MinChunkSize)
+	}
+	off := NormalizeSplitterConfig(SplitterConfig{ChunkSize: 100, MinChunkSize: 500})
+	if off.MinChunkSize != 500 {
+		t.Fatalf("MinChunkSize = %d with merge_peers off, want it left alone", off.MinChunkSize)
+	}
+}
+
+func TestTokenLimitCapsMinChunkSize(t *testing.T) {
+	cfg := ensureDefaults(SplitterConfig{MergePeers: true, TokenLimit: 10, Languages: []string{LangEnglish}}, "")
+	if cfg.ChunkSize != 36 {
+		t.Fatalf("ChunkSize = %d, want the token budget 36", cfg.ChunkSize)
+	}
+	if cfg.MinChunkSize != 35 {
+		t.Fatalf("MinChunkSize = %d, want it capped below the token budget at 35", cfg.MinChunkSize)
+	}
+}
+
 func TestNormalizeLineEndings(t *testing.T) {
 	if got := NormalizeLineEndings("a\r\nb\rc\n"); got != "a\nb\nc\n" {
 		t.Fatalf("got %q", got)

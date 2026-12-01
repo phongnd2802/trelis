@@ -19,6 +19,14 @@ type Chunking struct {
 	ChunkSize int `mapstructure:"chunk_size"`
 	// ChunkOverlap is the most runes a Chunk repeats from the one before it.
 	ChunkOverlap int `mapstructure:"chunk_overlap"`
+	// MergePeers fuses adjacent undersized Chunks of one section after it is
+	// split, so short paragraphs under one heading do not become fragment
+	// Chunks. It never fuses across a section boundary, a protected span or
+	// a table split at rows.
+	MergePeers bool `mapstructure:"merge_peers"`
+	// MinChunkSize is the Content size in runes below which a Chunk is
+	// undersized for MergePeers.
+	MinChunkSize int `mapstructure:"min_chunk_size"`
 	// ParentChild stores Parent Chunks around consecutive Chunks. Only the
 	// Chunks are embedded and searched.
 	ParentChild bool `mapstructure:"parent_child"`
@@ -31,6 +39,8 @@ func init() {
 	defaults["chunking.strategy"] = chunker.StrategyAuto
 	defaults["chunking.chunk_size"] = chunker.DefaultChunkSize
 	defaults["chunking.chunk_overlap"] = chunker.DefaultChunkOverlap
+	defaults["chunking.merge_peers"] = true
+	defaults["chunking.min_chunk_size"] = chunker.DefaultMinChunkSize
 	defaults["chunking.parent_child"] = false
 	defaults["chunking.parent_chunk_size"] = chunker.DefaultParentChunkSize
 }
@@ -44,6 +54,8 @@ func (c Chunking) SplitterConfig() chunker.SplitterConfig {
 	cfg.Strategy = c.Strategy
 	cfg.ChunkSize = c.ChunkSize
 	cfg.ChunkOverlap = c.ChunkOverlap
+	cfg.MergePeers = c.MergePeers
+	cfg.MinChunkSize = c.MinChunkSize
 	if c.ParentChild {
 		cfg.ParentChunkSize = c.ParentChunkSize
 	}
@@ -68,6 +80,16 @@ func (c Chunking) validate() []error {
 	} else if c.ChunkOverlap >= c.ChunkSize {
 		errs = append(errs, fmt.Errorf("chunking.chunk_overlap must be less than chunking.chunk_size (%d), got %d",
 			c.ChunkSize, c.ChunkOverlap))
+	}
+	if c.MergePeers {
+		if c.MinChunkSize < 1 {
+			errs = append(errs, fmt.Errorf("chunking.min_chunk_size must be at least 1 while chunking.merge_peers is on, got %d", c.MinChunkSize))
+		} else if c.MinChunkSize >= c.ChunkSize {
+			errs = append(errs, fmt.Errorf("chunking.min_chunk_size must be less than chunking.chunk_size (%d) while chunking.merge_peers is on, got %d",
+				c.ChunkSize, c.MinChunkSize))
+		}
+	} else if c.MinChunkSize < 0 {
+		errs = append(errs, fmt.Errorf("chunking.min_chunk_size must not be negative, got %d", c.MinChunkSize))
 	}
 	if c.ParentChild && c.ParentChunkSize < 2*c.ChunkSize {
 		errs = append(errs, fmt.Errorf("chunking.parent_chunk_size must be at least twice chunking.chunk_size (%d) in parent-child mode, got %d",
