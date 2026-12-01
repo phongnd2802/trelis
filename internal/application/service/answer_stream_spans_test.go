@@ -106,11 +106,16 @@ func TestStreamedPipelineAnswerSpanEndsOnce(t *testing.T) {
 			if got := span.Status().Description; got != tc.wantStatus {
 				t.Errorf("status description = %q, want %q", got, tc.wantStatus)
 			}
-			if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question" {
-				t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
-			}
-			if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != tc.wantOutput {
-				t.Errorf("trace output = %q (present %v), want %q", value.AsString(), ok, tc.wantOutput)
+			for key, want := range map[string]string{
+				"langfuse.observation.input":  "question",
+				"langfuse.trace.input":        "question",
+				"langfuse.observation.output": tc.wantOutput,
+				"langfuse.trace.output":       tc.wantOutput,
+			} {
+				value, ok := spantest.Attribute(span, key)
+				if !ok || value.AsString() != want {
+					t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
+				}
 			}
 			if tc.marker != "" {
 				spantest.AssertNoContent(t, recorder.Ended(), tc.marker)
@@ -171,15 +176,26 @@ func TestStreamedAgentAnswerSpanEndsOnce(t *testing.T) {
 			if got := span.Status().Description; got != tc.wantStatus {
 				t.Errorf("status description = %q, want %q", got, tc.wantStatus)
 			}
-			if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question" {
-				t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
-			}
-			if tc.wantOutput == "" {
-				if value, ok := spantest.Attribute(span, "langfuse.trace.output"); ok {
-					t.Errorf("a failed agent answer carries trace output = %q", value.AsString())
+			for key, want := range map[string]string{
+				"langfuse.observation.input": "question",
+				"langfuse.trace.input":       "question",
+			} {
+				value, ok := spantest.Attribute(span, key)
+				if !ok || value.AsString() != want {
+					t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
 				}
-			} else if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != tc.wantOutput {
-				t.Errorf("trace output = %q (present %v), want %q", value.AsString(), ok, tc.wantOutput)
+			}
+			for _, key := range []string{"langfuse.observation.output", "langfuse.trace.output"} {
+				value, ok := spantest.Attribute(span, key)
+				if tc.wantOutput == "" {
+					if ok {
+						t.Errorf("a failed agent answer carries %s = %q", key, value.AsString())
+					}
+					continue
+				}
+				if !ok || value.AsString() != tc.wantOutput {
+					t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, tc.wantOutput)
+				}
 			}
 			spantest.AssertNoContent(t, recorder.Ended(), "run-content-marker")
 		})

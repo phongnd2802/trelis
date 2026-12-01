@@ -88,6 +88,23 @@ func attributeJSON(t *testing.T, span sdktrace.ReadOnlySpan, key string, target 
 	}
 }
 
+// assertAnswerSpanContent checks the answer span's observation and legacy
+// trace pairs carry the plain question and answer.
+func assertAnswerSpanContent(t *testing.T, span sdktrace.ReadOnlySpan, question, answer string) {
+	t.Helper()
+	for key, want := range map[string]string{
+		"langfuse.observation.input":  question,
+		"langfuse.observation.output": answer,
+		"langfuse.trace.input":        question,
+		"langfuse.trace.output":       answer,
+	} {
+		value, ok := spantest.Attribute(span, key)
+		if !ok || value.AsString() != want {
+			t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
+		}
+	}
+}
+
 func TestAPipelineAnswerSpanRecordsTheQuestionAndAnswer(t *testing.T) {
 	recorder := spantest.Capture(t)
 	svc := NewAnswerService(
@@ -103,12 +120,7 @@ func TestAPipelineAnswerSpanRecordsTheQuestionAndAnswer(t *testing.T) {
 	if !ok {
 		t.Fatal("no span named answer")
 	}
-	if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question-content-marker" {
-		t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
-	}
-	if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != "Answer [1]." {
-		t.Errorf("trace output = %q (present %v), want the cleaned answer", value.AsString(), ok)
-	}
+	assertAnswerSpanContent(t, span, "question-content-marker", "Answer [1].")
 }
 
 func TestAPipelineAnswerGenerationRecordsTheMessagesAndCompletion(t *testing.T) {
@@ -166,12 +178,7 @@ func TestAnAgentAnswerSpanRecordsTheQuestionAndAnswer(t *testing.T) {
 	if !ok {
 		t.Fatal("no span named agent answer")
 	}
-	if value, ok := spantest.Attribute(span, "langfuse.trace.input"); !ok || value.AsString() != "question-content-marker" {
-		t.Errorf("trace input = %q (present %v), want the question", value.AsString(), ok)
-	}
-	if value, ok := spantest.Attribute(span, "langfuse.trace.output"); !ok || value.AsString() != "Answer [1]." {
-		t.Errorf("trace output = %q (present %v), want the cleaned answer", value.AsString(), ok)
-	}
+	assertAnswerSpanContent(t, span, "question-content-marker", "Answer [1].")
 }
 
 func TestNoContentAttributeIsWrittenWhenCaptureIsOff(t *testing.T) {

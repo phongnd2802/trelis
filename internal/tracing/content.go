@@ -64,16 +64,31 @@ func Input(span trace.Span, value any) { setObservation(span, attrObservationInp
 // is not recording.
 func Output(span trace.Span, value any) { setObservation(span, attrObservationOutput, value) }
 
-// TraceInput records the question a trace answers. An empty question writes
-// nothing. It is a no-op when content capture is off or the span is not
-// recording.
-func TraceInput(span trace.Span, question string) { setContent(span, attrTraceInput, question) }
+// AnswerInput records the question an answer span answers. It writes the
+// observation input a Langfuse v4 trace list reads and the legacy trace input,
+// both as the plain question text rather than a JSON string.
+func AnswerInput(span trace.Span, question string) {
+	setContent(span, attrObservationInput, question)
+	setContent(span, attrTraceInput, question)
+}
 
-// TraceOutput records the final answer a trace produced. An empty answer
-// writes nothing, so a failed generation that assembled no text carries no
-// output. It is a no-op when content capture is off or the span is not
-// recording.
-func TraceOutput(span trace.Span, answer string) { setContent(span, attrTraceOutput, answer) }
+// AnswerOutput records the final or partial answer text on an answer span. It
+// writes the observation output and the legacy trace output, both as plain
+// text. An empty answer writes nothing, so a failed generation that assembled
+// no text carries no output.
+func AnswerOutput(span trace.Span, answer string) {
+	setContent(span, attrObservationOutput, answer)
+	setContent(span, attrTraceOutput, answer)
+}
+
+// RequestInput records the question on the request's root observation, which
+// is the input a Langfuse v4 trace list shows for the trace.
+func RequestInput(span trace.Span, question string) { setContent(span, attrObservationInput, question) }
+
+// RequestOutput records the final answer on the request's root observation.
+// A streamed answer's request ends before its answer, so it has no output
+// there; the answer span carries it.
+func RequestOutput(span trace.Span, answer string) { setContent(span, attrObservationOutput, answer) }
 
 // Input records the generation's input on the model-call span.
 func (s *ModelSpan) Input(value any) { Input(s.span, value) }

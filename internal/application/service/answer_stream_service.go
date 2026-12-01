@@ -53,6 +53,9 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 	if err != nil {
 		return uuid.Nil, err
 	}
+	// The request span is still open here; a streamed answer's own span ends
+	// after it, so the trace list gets the question from this observation.
+	tracing.RequestInput(tracing.RequestSpan(ctx), req.Query)
 
 	id := s.streams.start(principal.ID)
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
@@ -60,7 +63,7 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 	// request, and OpenTelemetry allows a child to end after its parent has
 	// ended; Langfuse then renders the detached generation inside its request.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModePipeline, req.ConversationID)
-	tracing.TraceInput(span, req.Query)
+	tracing.AnswerInput(span, req.Query)
 	stopWatching := watchShutdown(genCtx, cancel)
 	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	s.generations.Add(1)
@@ -151,6 +154,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 	if err != nil {
 		return uuid.Nil, err
 	}
+	tracing.RequestInput(tracing.RequestSpan(ctx), req.Query)
 
 	id := s.streams.start(principal.ID)
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
@@ -158,7 +162,7 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 	// outlives the request, and the trace keeps the detached generation under
 	// the request that started it.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModeAgent, req.ConversationID)
-	tracing.TraceInput(span, req.Query)
+	tracing.AnswerInput(span, req.Query)
 	stopWatching := watchShutdown(genCtx, cancel)
 	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	var gate interfaces.ToolApprovalGate
@@ -325,7 +329,7 @@ type answerReply struct {
 // runs with the answer span active in ctx, so the helper reads that span; a
 // context without one makes it a no-op.
 func traceAnswer(ctx context.Context, text string) {
-	tracing.TraceOutput(trace.SpanFromContext(ctx), text)
+	tracing.AnswerOutput(trace.SpanFromContext(ctx), text)
 }
 
 // generate drains one open chat stream into the hub. It reports generate as
