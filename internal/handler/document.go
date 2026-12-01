@@ -428,6 +428,24 @@ func (h *DocumentHandler) DownloadDocumentFile(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// streamInlineObject writes body inline with the headers every stored object
+// answer shares: contentType, nosniff, a sandbox CSP and no caching. It logs
+// a copy failure under what once the status is already sent.
+func streamInlineObject(w http.ResponseWriter, r *http.Request, id uuid.UUID, contentType, what string, body io.ReadCloser) {
+	defer func() { _ = body.Close() }()
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", contentType)
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Security-Policy", "sandbox")
+	hdr.Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, body); err != nil {
+		// The status is already sent; the client sees a short body.
+		logger.Ctx(r.Context()).Error("stream "+what, zap.Stringer("document", id), zap.Error(err))
+	}
+}
+
 // GetDocumentMarkdown streams the parsed Markdown of a Document the caller
 // can read: the exact text the Chunks' offsets index into, so a client can
 // show the Document and highlight a Chunk. It is served inline, never as an
@@ -457,18 +475,39 @@ func (h *DocumentHandler) GetDocumentMarkdown(w http.ResponseWriter, r *http.Req
 		writeError(w, r, err)
 		return
 	}
-	defer func() { _ = body.Close() }()
+	streamInlineObject(w, r, id, file.MarkdownContentType, "parsed Markdown", body)
+}
 
-	hdr := w.Header()
-	hdr.Set("Content-Type", file.MarkdownContentType)
-	hdr.Set("X-Content-Type-Options", "nosniff")
-	hdr.Set("Content-Security-Policy", "sandbox")
-	hdr.Set("Cache-Control", "private, no-store")
-	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, body); err != nil {
-		// The status is already sent; the client sees a short body.
-		logger.Ctx(r.Context()).Error("stream parsed Markdown", zap.Stringer("document", id), zap.Error(err))
+// GetDocumentLayout streams the layout map of a Document the caller can read:
+// JSON entries aligning the parsed Markdown's rune ranges to Source File
+// pages and boxes, so a client can draw a cited Chunk's box on its page. It
+// is served inline, never as an attachment. A Document with no stored layout,
+// because it was parsed from the Source File's own text, answers 404 with
+// "layout not stored".
+//
+//	@Summary		Get a Document's layout map
+//	@Description	Streams the layout map the Document's parsed Markdown was aligned to, served inline as application/json with nosniff, a sandbox CSP and no caching. Each entry names the rune range of the Markdown it covers, its 1-based Source File page and its bounding box on that page in PDF points, with coord_origin saying whether (l, t) is measured from the top-left or bottom-left. A caller who cannot read the Document gets 404, the same as for one that does not exist. A Document with no stored layout gets 404 with "layout not stored".
+//	@Tags			documents
+//	@Produce		application/json
+//	@Security		bearerAuth
+//	@Param			id	path	string	true	"Document ID"	format(uuid)
+//	@Success		200	{array}	types.LayoutEntry	"The layout map"
+//	@Failure		401	{object}	router.ErrorResponse	"Missing or invalid API key"
+//	@Failure		404	{object}	handler.ErrorResponse	"No readable Document with that ID, or no layout map is stored for it"
+//	@Failure		500	{object}	handler.ErrorResponse	"Internal server error; a failed API key check answers the router's error body instead"
+//	@Router			/documents/{id}/layout [get]
+func (h *DocumentHandler) GetDocumentLayout(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, r, errors.NewNotFoundError("Document not found"))
+		return
 	}
+	body, err := h.service.GetDocumentLayout(r.Context(), id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	streamInlineObject(w, r, id, file.LayoutContentType, "layout", body)
 }
 
 // GetDocumentFigure streams one Figure of a Document the caller can read.

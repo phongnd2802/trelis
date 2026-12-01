@@ -207,9 +207,24 @@ describe('SourcePanel', () => {
       await screen.findByRole('dialog', { name: 'Source 1' }),
     ).toBeInTheDocument();
     expect(await screen.findByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    expect(screen.queryByText(/^pp?\. /)).not.toBeInTheDocument();
     const mark = await screen.findByText(content);
     expect(mark.tagName).toBe('MARK');
     expect(mark).toHaveAttribute('data-chunk-highlight');
+  });
+
+  it('shows the cited pages in the header when they are known', async () => {
+    const text = '# Tax Guide\n\nPay the tax on time.';
+    const chunk = chunkInText(text, 'Pay the tax on time.', { pages: [4, 5] });
+    stubApi({
+      '/api/chunks/chunk-1': () => chunkResponse(chunk),
+      '/api/documents/doc-1': () => documentResponse(documentRow()),
+      '/api/documents/doc-1/file': () => markdownFile(text),
+    });
+    renderPanel();
+
+    expect(await screen.findByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    expect(await screen.findByText('pp. 4–5')).toBeInTheDocument();
   });
 
   it('moves the mark with Next and Previous without fetching the file again', async () => {

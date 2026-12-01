@@ -1271,3 +1271,115 @@ func TestGetDocumentMarkdownLogsAMissingObjectAtDebug(t *testing.T) {
 		t.Errorf("key = %v, want %s", fields["key"], file.MarkdownKey(doc.ID, doc.UploadID))
 	}
 }
+
+// assertLayoutNotStored checks err is the not-found error a Document with no
+// stored layout map answers, distinct from a missing Document's.
+func assertLayoutNotStored(t *testing.T, err error) {
+	t.Helper()
+	want := werrors.NewLayoutNotStoredError()
+	appErr, ok := werrors.IsAppError(err)
+	if !ok {
+		t.Fatalf("error = %v, want an *errors.AppError", err)
+	}
+	if appErr.Code != want.Code || appErr.HTTPCode != want.HTTPCode || appErr.Message != want.Message {
+		t.Errorf("error = %d %q, want %d %q", appErr.Code, appErr.Message, want.Code, want.Message)
+	}
+}
+
+func TestGetDocumentLayoutServesAReadableDocumentsLayout(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	const layout = `[{"start":0,"end":11,"page":1,"bbox":{"l":10,"t":20,"r":110,"b":40,"coord_origin":"TOPLEFT"}}]`
+	files := filetest.NewMemory()
+	files.SeedObject(file.LayoutKey(doc.ID, doc.UploadID), []byte(layout), time.Now())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	body, err := svc.GetDocumentLayout(ctx, doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocumentLayout: %v", err)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != layout {
+		t.Errorf("body = %q, want the stored layout %q", data, layout)
+	}
+}
+
+func TestGetDocumentLayoutAnswersNotFoundForAnUnreadableDocument(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	_, owner := principalContext(t, store, "alice")
+	outsiderCtx, _ := principalContext(t, store, "bob")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(file.LayoutKey(doc.ID, doc.UploadID), []byte(`[]`), time.Now())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, err := svc.GetDocumentLayout(outsiderCtx, doc.ID)
+	appErr, ok := werrors.IsAppError(err)
+	if !ok || appErr.Code != werrors.ErrNotFound || appErr.Message != "Document not found" {
+		t.Errorf("error = %v, want the missing-Document 404", err)
+	}
+}
+
+func TestGetDocumentLayoutAnswersNotFoundWhenNoLayoutIsStored(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+
+	_, err := svc.GetDocumentLayout(ctx, doc.ID)
+	assertLayoutNotStored(t, err)
+}
+
+func TestGetDocumentLayoutAnswersNotFoundForASupersededUpload(t *testing.T) {
+	store := db.NewStore(dbtest.Migrated(t))
+	ctx, owner := principalContext(t, store, "alice")
+	doc := ingestDocument(t, store, owner.ID)
+	files := filetest.NewMemory()
+	files.SeedObject(file.LayoutKey(doc.ID, doc.UploadID), []byte(`[]`), time.Now())
+	moveDocumentToUpload(t, store, doc, uuid.New())
+	svc := documentServiceFor(store, files, &fakeIngestControl{})
+
+	_, err := svc.GetDocumentLayout(ctx, doc.ID)
+	assertLayoutNotStored(t, err)
+}
+
+func TestGetDocumentLayoutLogsAMissingObjectAtDebug(t *testing.T) {
+	ctx, logs := observedContext()
+	store := db.NewStore(dbtest.Migrated(t))
+	ownerRow, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := ingestDocument(t, store, ownerRow.ID)
+	svc := documentServiceFor(store, filetest.NewMemory(), &fakeIngestControl{})
+	ownerCtx := types.WithPrincipal(ctx, types.Principal{ID: ownerRow.ID, Name: ownerRow.Name})
+
+	_, err = svc.GetDocumentLayout(ownerCtx, doc.ID)
+	assertLayoutNotStored(t, err)
+
+	entries := logs.FilterMessage("layout not stored").All()
+	if len(entries) != 1 {
+		t.Fatalf("logger saw %d missing-layout lines, want 1: %v", len(entries), logs.All())
+	}
+	entry := entries[0]
+	if entry.Level != zapcore.DebugLevel {
+		t.Errorf("level = %v, want debug because the request log already records the 404", entry.Level)
+	}
+	fields := entry.ContextMap()
+	if len(fields) != 2 {
+		t.Errorf("fields = %v, want only the document ID and key", fields)
+	}
+	if fields["document"] != doc.ID.String() {
+		t.Errorf("document = %v, want %s", fields["document"], doc.ID)
+	}
+	if fields["key"] != file.LayoutKey(doc.ID, doc.UploadID) {
+		t.Errorf("key = %v, want %s", fields["key"], file.LayoutKey(doc.ID, doc.UploadID))
+	}
+}

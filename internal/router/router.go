@@ -85,6 +85,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 		r.Get("/documents/{id}/file", docs.DownloadDocumentFile)
 		r.Put("/documents/{id}/file", docs.ReplaceDocumentFile)
 		r.Get("/documents/{id}/markdown", docs.GetDocumentMarkdown)
+		r.Get("/documents/{id}/layout", docs.GetDocumentLayout)
 		r.Get("/documents/{id}/figures/{figure_id}", docs.GetDocumentFigure)
 		r.Put("/documents/{id}/access_list", docs.ReplaceAccessList)
 		r.Post("/groups/{name}/members", principals.AddGroupMember)

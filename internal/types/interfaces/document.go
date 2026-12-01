@@ -60,6 +60,11 @@ type DocumentService interface {
 	// with no stored Markdown answers NewMarkdownNotStoredError's not-found
 	// error. The caller closes the reader.
 	GetDocumentMarkdown(ctx context.Context, id uuid.UUID) (io.ReadCloser, error)
+	// GetDocumentLayout opens the layout map of a Document the caller can
+	// read, with the same not-found error as GetDocumentByID. A Document with
+	// no stored layout map answers NewLayoutNotStoredError's not-found error.
+	// The caller closes the reader.
+	GetDocumentLayout(ctx context.Context, id uuid.UUID) (io.ReadCloser, error)
 	// GetFigure opens one Figure of a Document the caller can read. Every
 	// miss answers one not-found error: a Document they cannot read, a Figure
 	// of another Document or of a superseded upload, an unknown Figure ID,

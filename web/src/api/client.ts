@@ -8,6 +8,7 @@ import type {
   DocumentRow,
   IngestEvent,
   IngestEventType,
+  LayoutEntry,
   MCPServer,
   MCPServerConnectResult,
   MCPServerCreate,
@@ -91,6 +92,18 @@ export function isMarkdownNotStored(error: unknown): boolean {
     error instanceof ApiError &&
     error.status === 404 &&
     error.message === 'markdown not stored'
+  );
+}
+
+/**
+ * Reports whether error is the 404 for a Document whose layout map was never
+ * stored, because it was parsed from the Source File's own text.
+ */
+export function isLayoutNotStored(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    error.message === 'layout not stored'
   );
 }
 
@@ -394,6 +407,28 @@ export async function getDocumentMarkdown(
   );
   if (!response.ok) throw await errorFromResponse(response);
   return response.text();
+}
+
+/**
+ * Returns the layout map of one readable Document, or null when it has none:
+ * a Document parsed from the Source File's own text answers 404 "layout not
+ * stored", which is not an error. The preview draws a Chunk's boxes from it.
+ */
+export async function getDocumentLayout(
+  key: string,
+  documentId: string,
+): Promise<LayoutEntry[] | null> {
+  const response = await fetch(
+    `/api/documents/${encodeURIComponent(documentId)}/layout`,
+    { headers: { Authorization: `Bearer ${key}` } },
+  );
+  if (response.status === 404) {
+    const error = await errorFromResponse(response);
+    if (isLayoutNotStored(error)) return null;
+    throw error;
+  }
+  if (!response.ok) throw await errorFromResponse(response);
+  return (await response.json()) as LayoutEntry[];
 }
 
 /** AnswerOptions asks an answer to continue a Conversation with a Retrieval Config. */

@@ -30,6 +30,8 @@ export interface Chunk {
   start_offset: number;
   /** end_offset is the rune after the Chunk's last one. */
   end_offset: number;
+  /** pages are the Source File pages the Chunk covers, when its parser recorded them. */
+  pages?: number[] | null;
 }
 
 /** DocumentInfo is the Document metadata the source panel shows. */
@@ -38,17 +40,46 @@ export interface DocumentInfo {
   title: string;
   file_name: string;
   file_type: string;
+  /** parser names what produced the parsed Markdown: plaintext, anydoc or docling. */
+  parser?: string | null;
 }
 
 /**
  * ChunkHighlight is a Chunk to mark in a Document's parsed Markdown: its rune
- * offsets into that text and its own content, which is shown when the offsets
- * are stale or the parsed text was never stored.
+ * offsets into that text, its own content, and the pages it covers. A PDF
+ * uses the pages and its Document's parser to choose where to look for it.
  */
 export interface ChunkHighlight {
   start: number;
   end: number;
   content: string;
+  /** pages are searched first in a PDF, so a Chunk is found on its own page. */
+  pages?: number[] | null;
+}
+
+/** LayoutBBox is one layout entry's box on its Source File page, in PDF points. */
+export interface LayoutBBox {
+  l: number;
+  t: number;
+  r: number;
+  b: number;
+  /**
+   * coord_origin is TOPLEFT or BOTTOMLEFT: it says whether (l, t) is measured
+   * from the page's top-left or bottom-left.
+   */
+  coord_origin: string;
+}
+
+/** LayoutEntry is one Docling element aligned to the parsed Markdown. */
+export interface LayoutEntry {
+  /** start is the first rune of the parsed Markdown the entry covers. */
+  start: number;
+  /** end is the rune after the entry's last one. */
+  end: number;
+  /** page is the entry's 1-based Source File page. */
+  page: number;
+  /** bbox is the entry's box on that page. */
+  bbox: LayoutBBox;
 }
 
 /** ParseStatus is where a Document is in its ingest. */

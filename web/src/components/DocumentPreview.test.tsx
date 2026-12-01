@@ -4,8 +4,11 @@ import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, UnauthorizedError } from '../api/client';
+import { getDocument, installPdfTestStubs, pdfPage, resolvePdf } from '../test/pdfjs';
 import type { DocumentRow } from '../types';
 import { DocumentPreview } from './DocumentPreview';
+
+vi.mock('pdfjs-dist', () => import('../test/pdfjs'));
 
 const getDocumentFile = vi.hoisted(() => vi.fn());
 vi.mock('../api/client', async (importOriginal) => {
@@ -36,9 +39,12 @@ const createObjectURL = vi.fn(() => 'blob:file-1');
 const revokeObjectURL = vi.fn();
 
 beforeEach(() => {
+  installPdfTestStubs();
   createObjectURL.mockClear();
   revokeObjectURL.mockClear();
   getDocumentFile.mockReset();
+  getDocument.mockReset();
+  resolvePdf([pdfPage({ items: ['PDF page text'] })]);
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     value: createObjectURL,
@@ -185,8 +191,9 @@ describe('DocumentPreview', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('revokes the PDF object URL when the sheet closes', async () => {
+  it('destroys the pdf.js document when the sheet closes', async () => {
     getDocumentFile.mockResolvedValue(fileBlob('%PDF-1.4', 'application/pdf'));
+    const { task } = resolvePdf([pdfPage({ items: ['PDF page text'] })]);
     const user = userEvent.setup();
     render(
       <ClosablePreview
@@ -197,12 +204,11 @@ describe('DocumentPreview', () => {
       />,
     );
 
-    await screen.findByTitle('Tax Guide PDF');
-    const url = createObjectURL.mock.results[0].value as string;
+    await screen.findByRole('document', { name: 'Tax Guide PDF' });
 
     await user.click(screen.getByRole('button', { name: 'Close' }));
 
     expect(screen.getByText('Preview closed')).toBeInTheDocument();
-    expect(revokeObjectURL).toHaveBeenCalledWith(url);
+    expect(task.destroy).toHaveBeenCalled();
   });
 });

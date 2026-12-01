@@ -42,9 +42,21 @@ type ConversionResult struct {
 	Layout   []byte
 }
 
+// LayoutBBox is one layout entry's bounding box on its Source File page, in
+// PDF points. CoordOrigin says whether (l, t) is measured from the page's
+// top-left (TOPLEFT) or bottom-left (BOTTOMLEFT).
+type LayoutBBox struct {
+	L           float64 `json:"l"`
+	T           float64 `json:"t"`
+	R           float64 `json:"r"`
+	B           float64 `json:"b"`
+	CoordOrigin string  `json:"coord_origin"`
+}
+
 // LayoutEntry is one aligned element of a converted Source File: the rune
-// range of the Markdown it covers and the page it came from. The layout
-// object also carries a bounding box, which ingest does not read.
+// range of the Markdown it covers, the page it came from and its box on that
+// page. Ingest reads the range and page; GET /documents/{id}/layout serves
+// the whole entry so a client can draw the box over the Source File.
 type LayoutEntry struct {
 	// Start is the first rune of the Markdown the element covers.
 	Start int `json:"start"`
@@ -52,6 +64,8 @@ type LayoutEntry struct {
 	End int `json:"end"`
 	// Page is the element's 1-based Source File page.
 	Page int `json:"page"`
+	// BBox is the element's bounding box on that page.
+	BBox LayoutBBox `json:"bbox"`
 }
 
 // UnparseableError explains why a Document's Source File cannot be turned

@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { getFigure, isUnauthorized } from '../api/client';
 import { figuresInChunk } from '../figures';
+import { pageLabel } from '../pdfHighlight';
 import {
   documentHeading,
   sourceErrorText,
@@ -62,6 +63,7 @@ export function SourcePanel({
   const [lastChunk, setLastChunk] = useState<Chunk | null>(null);
   const onUnauthorizedRef = useRef(onUnauthorized);
   const currentChunk = chunk.data ?? lastChunk;
+  const pages = pageLabel(currentChunk?.pages);
 
   useEffect(() => {
     onUnauthorizedRef.current = onUnauthorized;
@@ -120,6 +122,7 @@ export function SourcePanel({
             start: currentChunk.start_offset,
             end: currentChunk.end_offset,
             content: currentChunk.content,
+            pages: currentChunk.pages,
           }
         : undefined,
     [currentChunk],
@@ -192,6 +195,11 @@ export function SourcePanel({
               <span className="truncate">
                 {documentHeading(sourceDocument.data)}
               </span>
+              {pages && (
+                <span className="shrink-0 text-xs font-normal text-muted-foreground">
+                  {pages}
+                </span>
+              )}
             </>
           )}
         </SheetTitle>

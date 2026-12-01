@@ -19,7 +19,9 @@ import {
   DuplicateDocumentError,
   getConversation,
   getDocumentFile,
+  getDocumentLayout,
   getDocumentMarkdown,
+  isLayoutNotStored,
   isMarkdownNotStored,
   isNotFound,
   listDocuments,
@@ -171,6 +173,68 @@ describe('getDocumentMarkdown', () => {
     );
 
     expect(isMarkdownNotStored(error)).toBe(false);
+  });
+});
+
+describe('getDocumentLayout', () => {
+  const layout = [
+    {
+      start: 0,
+      end: 5,
+      page: 1,
+      bbox: { l: 0, t: 0, r: 10, b: 10, coord_origin: 'TOPLEFT' },
+    },
+  ];
+
+  it('returns the stored layout fetched with the Bearer key', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(jsonResponse(layout));
+
+    await expect(getDocumentLayout('secret', 'doc-1')).resolves.toEqual(layout);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/documents/doc-1/layout',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('treats the 404 for a Document with no stored layout as no layout', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1003, message: 'layout not stored' } },
+        404,
+      ),
+    );
+
+    await expect(getDocumentLayout('secret', 'doc-1')).resolves.toBeNull();
+  });
+
+  it('does not mistake another 404 for a missing layout', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1003, message: 'Document not found' } },
+        404,
+      ),
+    );
+
+    await expect(getDocumentLayout('secret', 'doc-1')).rejects.toThrow(
+      'Document not found',
+    );
+  });
+
+  it('recognises only the 404 for a Document with no stored layout', () => {
+    expect(isLayoutNotStored(new ApiError('layout not stored', 404))).toBe(
+      true,
+    );
+    expect(isLayoutNotStored(new ApiError('Document not found', 404))).toBe(
+      false,
+    );
+    expect(isLayoutNotStored(new ApiError('layout not stored', 500))).toBe(
+      false,
+    );
   });
 });
 

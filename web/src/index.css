@@ -155,3 +155,61 @@
     animation: none;
   }
 }
+
+/* pdf.js text layer: its spans are transparent and positioned over the page
+   canvas, so the text stays selectable while the canvas paints the glyphs. */
+.pdf-text-layer {
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+}
+
+.pdf-text-layer :is(span, br) {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.pdf-text-layer > :not(.markedContent),
+.pdf-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x))
+    scale(var(--min-font-size-inv));
+}
+
+.pdf-text-layer .markedContent {
+  display: contents;
+}
+
+/* The highlight tint reads on the white page in both themes. */
+.pdf-text-highlight {
+  color: transparent;
+  background-color: rgb(250 204 21 / 0.45);
+  border-radius: 2px;
+  box-shadow: 0 0 0 2px rgb(250 204 21 / 0.25);
+}
+
+.pdf-highlight-box {
+  position: absolute;
+  z-index: 2;
+  border-radius: 2px;
+  background-color: rgb(250 204 21 / 0.3);
+  box-shadow: 0 0 0 2px rgb(217 119 6 / 0.55);
+  pointer-events: none;
+}
