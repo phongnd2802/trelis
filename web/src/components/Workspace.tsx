@@ -11,9 +11,9 @@ import type { Principal, SelectedSource } from '../types';
 import { useConversation } from '../useConversation';
 import { AppShell } from './AppShell';
 import { AskScreen, type AskScreenHandle } from './AskScreen';
-import { ChunkPanel } from './ChunkPanel';
 import { DocumentsPage } from './DocumentsPage';
 import { McpServersPage } from './McpServersPage';
+import { SourcePanel } from './SourcePanel';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
 
 interface WorkspaceProps {
@@ -73,7 +73,7 @@ export function Workspace({
     if (!askVisible) setSelectedSource(null);
   }, [askVisible]);
 
-  const openSource = useCallback(
+  const selectSource = useCallback(
     (source: SelectedSource) => setSelectedSource(source),
     [],
   );
@@ -142,10 +142,12 @@ export function Workspace({
       }
       sourcePanel={
         askVisible && selectedSource ? (
-          <ChunkPanel
+          <SourcePanel
+            key={selectedSource.documentId}
             apiKey={apiKey}
             source={selectedSource}
             sources={sources}
+            onSelectSource={selectSource}
             onClose={closeSource}
             onUnauthorized={onUnauthorized}
           />
@@ -173,7 +175,7 @@ export function Workspace({
           onAnnounce={setAnnouncement}
           sources={sources}
           selectedSource={selectedSource}
-          onOpenSource={openSource}
+          onOpenSource={selectSource}
           onCloseSource={closeSource}
           ensureConversation={ensureConversation}
           forgetConversation={forgetConversation}

@@ -6,6 +6,7 @@ import type { ComponentProps } from 'react';
 
 import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
 import {
+  blobResponse,
   deferred,
   jsonResponse,
   sseFrame,
@@ -15,14 +16,25 @@ import {
 import { stubMobileViewport } from '../test/ui';
 import { Workspace } from './Workspace';
 
+const chunkText = 'The chunk text.\nSecond line.';
+const chunkSource = '# Tax Guide\n\nIntro. The chunk text.\nSecond line. Outro.';
+
+/** offsetsIn returns content's rune range in text. */
+function offsetsIn(text: string, content: string) {
+  const start = Array.from(text.slice(0, text.indexOf(content))).length;
+  return {
+    start_offset: start,
+    end_offset: start + Array.from(content).length,
+  };
+}
+
 const chunk = {
   id: 'chunk-1',
   document_id: 'doc-1',
   seq: 3,
-  content: 'The chunk text.\nSecond line.',
+  content: chunkText,
   context_header: 'Section A',
-  start_offset: 0,
-  end_offset: 33,
+  ...offsetsIn(chunkSource, chunkText),
   created_at: '2026-01-01T00:00:00Z',
 };
 
@@ -38,14 +50,17 @@ const documentInfo = {
   updated_at: '2026-01-01T00:00:00Z',
 };
 
+const secondChunkText = 'The second chunk text.';
+const secondChunkSource = '# Audit Notes\n\nIntro. The second chunk text. Outro.';
+
 const secondChunk = {
   ...chunk,
   id: 'chunk-2',
   document_id: 'doc-2',
   seq: 4,
-  content: 'The second chunk text.',
+  content: secondChunkText,
   context_header: '',
-  end_offset: 22,
+  ...offsetsIn(secondChunkSource, secondChunkText),
 };
 
 const secondDocumentInfo = {
@@ -56,6 +71,11 @@ const secondDocumentInfo = {
 };
 
 const principal = { id: 'principal-1', name: 'alice', operator: false, groups: [] };
+
+/** sourceFileResponse answers a Document's Source File with Markdown text. */
+function sourceFileResponse(text: string): Response {
+  return blobResponse(new Blob([text], { type: 'text/markdown' }));
+}
 
 function answerCalls(fetchMock: ReturnType<typeof stubFetch>) {
   return fetchMock.mock.calls.filter(([url]) => String(url) === '/api/answer');
@@ -328,11 +348,17 @@ function stubTwoSourceAnswer() {
     if (url === '/api/documents/doc-1') {
       return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
     }
+    if (url === '/api/documents/doc-1/file') {
+      return Promise.resolve(sourceFileResponse(chunkSource));
+    }
     if (url === '/api/chunks/chunk-2') {
       return Promise.resolve(jsonResponse({ success: true, data: secondChunk }));
     }
     if (url === '/api/documents/doc-2') {
       return Promise.resolve(jsonResponse({ success: true, data: secondDocumentInfo }));
+    }
+    if (url === '/api/documents/doc-2/file') {
+      return Promise.resolve(sourceFileResponse(secondChunkSource));
     }
     return undefined;
   });
@@ -370,6 +396,9 @@ function stubOneSourceAnswer() {
     }
     if (url === '/api/documents/doc-1') {
       return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+    }
+    if (url === '/api/documents/doc-1/file') {
+      return Promise.resolve(sourceFileResponse(chunkSource));
     }
     return undefined;
   });
@@ -679,6 +708,40 @@ describe('AskScreen', () => {
     });
   });
 
+  it('keeps a focused citation chip while tokens stream', async () => {
+    const stream = sseResponse();
+    const fetchMock = stubApiFetch((url) =>
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
+    );
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1].' }, 2));
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+    });
+
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+    chip.focus();
+    expect(chip).toHaveFocus();
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: ' More text.' }, 4));
+    });
+
+    expect(screen.getByRole('button', { name: 'Source 1' })).toBe(chip);
+    expect(chip).toHaveFocus();
+
+    await act(async () => {
+      stream.close();
+    });
+  });
+
   it('replaces the streamed text with the cleaned answer on done', async () => {
     const stream = sseResponse();
     const fetchMock = stubApiFetch((url) =>
@@ -828,6 +891,9 @@ describe('AskScreen', () => {
       if (url === '/api/documents/doc-1') {
         return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
       }
+      if (url === '/api/documents/doc-1/file') {
+        return Promise.resolve(sourceFileResponse(chunkSource));
+      }
       return undefined;
     });
     const user = userEvent.setup();
@@ -851,12 +917,21 @@ describe('AskScreen', () => {
     const source = await screen.findByRole('button', { name: 'Source 1' });
     await user.click(source);
 
-    expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
-    expect(screen.getByText('Section A')).toBeInTheDocument();
-    expect(screen.getByText('Chunk 3')).toBeInTheDocument();
-    expect(screen.getByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    const dialog = await screen.findByRole('dialog', { name: 'Source 1' });
+    expect(within(dialog).getByText('Tax Guide (tax.md)')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-chunk-highlight]')?.textContent,
+      ).toContain('The chunk text.'),
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/chunks/chunk-1',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/documents/doc-1/file',
       expect.objectContaining({
         headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
       }),
@@ -967,12 +1042,20 @@ describe('AskScreen', () => {
     expect(sourceButton).toHaveFocus();
     expect(document.querySelector('[data-slot="sheet-overlay"]')).toBeNull();
     expect(inset).toHaveClass('pr-(--source-panel-width)');
-    expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-chunk-highlight]')?.textContent,
+      ).toContain('The chunk text.'),
+    );
 
     await user.click(screen.getByRole('button', { name: 'Source 2' }));
 
     expect(await screen.findByRole('dialog', { name: 'Source 2' })).toBeInTheDocument();
-    expect(await screen.findByText('The second chunk text.')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-chunk-highlight]')?.textContent,
+      ).toBe('The second chunk text.'),
+    );
 
     const sourceTwo = screen.getByRole('button', { name: 'Source 2' });
     await user.click(screen.getByRole('button', { name: 'Close' }));
@@ -982,6 +1065,96 @@ describe('AskScreen', () => {
     expect(inset).not.toHaveClass('pr-(--source-panel-width)');
     expect(screen.getByRole('button', { name: 'Source 1' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Source 2' })).toBeInTheDocument();
+  });
+
+  it('moves between the same Document’s cited Chunks with Prev and Next', async () => {
+    const stream = sseResponse();
+    const text = [
+      '# Tax Guide',
+      '',
+      'Intro. First cited passage. Between. Second cited passage. End.',
+    ].join('\n');
+    const firstChunk = {
+      ...chunk,
+      content: 'First cited passage.',
+      ...offsetsIn(text, 'First cited passage.'),
+    };
+    const secondChunkOfSameDocument = {
+      ...chunk,
+      id: 'chunk-1b',
+      seq: 4,
+      content: 'Second cited passage.',
+      ...offsetsIn(text, 'Second cited passage.'),
+    };
+    const fetchMock = stubApiFetch((url) => {
+      if (url === '/api/answer') return Promise.resolve(stream.response);
+      if (url === '/api/chunks/chunk-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: firstChunk }));
+      }
+      if (url === '/api/chunks/chunk-1b') {
+        return Promise.resolve(
+          jsonResponse({ success: true, data: secondChunkOfSameDocument }),
+        );
+      }
+      if (url === '/api/documents/doc-1') {
+        return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      if (url === '/api/documents/doc-1/file') {
+        return Promise.resolve(sourceFileResponse(text));
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderAsk();
+
+    await ask(user, 'What changed?');
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(sseFrame('token', { text: 'See [1, 2].' }, 2));
+      stream.send(
+        sseFrame('citation', { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-1' }, 3),
+      );
+      stream.send(
+        sseFrame('citation', { marker: 2, chunk_id: 'chunk-1b', document_id: 'doc-1' }, 4),
+      );
+      stream.send(sseFrame('done', { answer: 'See [1, 2].', finish_reason: 'stop' }, 5));
+    });
+
+    const chip = await screen.findByRole('button', { name: 'Source 1' });
+    await user.click(chip);
+    await screen.findByRole('dialog', { name: 'Source 1' });
+
+    expect(screen.getByRole('button', { name: 'Previous source' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Next source' })).toBeEnabled();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-chunk-highlight]')?.textContent,
+      ).toBe('First cited passage.'),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Next source' }));
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Source 2' }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-chunk-highlight]')?.textContent,
+      ).toBe('Second cited passage.'),
+    );
+    expect(screen.getByRole('button', { name: 'Next source' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Previous source' })).toBeEnabled();
+    expect(
+      fetchMock.mock.calls.filter(([url]) => url === '/api/documents/doc-1/file'),
+    ).toHaveLength(1);
+
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(chip).toHaveFocus());
   });
 
   it('closes the source panel when the Ask view is left and shown again', async () => {
@@ -1167,7 +1340,11 @@ describe('AskScreen', () => {
     await user.click(await screen.findByRole('button', { name: /Audit Notes/ }));
 
     const dialog = await screen.findByRole('dialog', { name: 'Source 2' });
-    expect(within(dialog).getByText('The second chunk text.')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(dialog).getByText('The second chunk text.'),
+      ).toHaveAttribute('data-chunk-highlight'),
+    );
     expect(
       fetchMock.mock.calls.filter(([url]) => url === '/api/chunks/chunk-2'),
     ).toHaveLength(1);
@@ -1190,6 +1367,9 @@ describe('AskScreen', () => {
       }
       if (url === '/api/documents/doc-1') {
         return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
+      }
+      if (url === '/api/documents/doc-1/file') {
+        return Promise.resolve(sourceFileResponse(chunkSource));
       }
       return undefined;
     });
@@ -2924,6 +3104,9 @@ describe('AskScreen', () => {
         if (url === '/api/documents/doc-1') {
           return Promise.resolve(jsonResponse({ success: true, data: documentInfo }));
         }
+        if (url === '/api/documents/doc-1/file') {
+          return Promise.resolve(sourceFileResponse(chunkSource));
+        }
         return undefined;
       });
       const user = userEvent.setup();
@@ -2958,7 +3141,15 @@ describe('AskScreen', () => {
       expect(await screen.findByText('Found 1 source')).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: 'Source 1' }));
 
-      expect(await screen.findByText(/The chunk text/)).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Previous source' }),
+      ).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Next source' })).toBeDisabled();
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-chunk-highlight]')?.textContent,
+        ).toContain('The chunk text.'),
+      );
       await act(async () => {
         stream.close();
       });

@@ -9,7 +9,7 @@ import { rehypeChunkHighlight } from '../rehypeChunkHighlight';
 import { useScrollToFirstHighlight } from '../hooks/useScrollToFirstHighlight';
 import { cn } from '@/lib/utils';
 import type { SourceCache } from '../sources';
-import type { Citation, OpenSource, SelectedSource } from '../types';
+import type { Citation, OpenSource, SourceRef } from '../types';
 import { CitationChip } from './CitationChip';
 
 interface MarkdownProps {
@@ -141,7 +141,7 @@ export function Markdown({
       const sourceCache = sources;
       configured.cite = (props) => {
         const attributes = props as unknown as CitationElementProps;
-        const source: SelectedSource = {
+        const source: SourceRef = {
           marker: Number(attributes[CITATION_ATTRIBUTES.marker]),
           chunkId: attributes[CITATION_ATTRIBUTES.chunkId] ?? '',
           documentId: attributes[CITATION_ATTRIBUTES.documentId] ?? '',

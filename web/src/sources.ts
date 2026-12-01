@@ -1,15 +1,15 @@
 import { useEffect, useState } from 'react';
 
 import { describeError, getChunk, getDocument, isNotFound, isUnauthorized } from './api/client';
-import type { Chunk, DocumentInfo } from './types';
+import type { Chunk, DocumentInfo, DocumentRow } from './types';
 
 /**
  * SourceCache is the Ask screen's one request per Document or Chunk id, shared
  * by source cards, hover previews and the source panel.
  */
 export interface SourceCache {
-  /** document loads a Document's metadata by id. */
-  document(documentId: string): Promise<DocumentInfo>;
+  /** document loads a Document by id. */
+  document(documentId: string): Promise<DocumentRow>;
   /** chunk loads a Chunk by id. */
   chunk(chunkId: string): Promise<Chunk>;
 }
@@ -23,7 +23,7 @@ export function createSourceCache(
   apiKey: string,
   onUnauthorized: () => void,
 ): SourceCache {
-  const documents = new Map<string, Promise<DocumentInfo>>();
+  const documents = new Map<string, Promise<DocumentRow>>();
   const chunks = new Map<string, Promise<Chunk>>();
   let unauthorizedReported = false;
 
@@ -66,6 +66,12 @@ export function useSources(apiKey: string, onUnauthorized: () => void): SourceCa
 /** documentLabel is a Document's title, falling back to its file name. */
 export function documentLabel(document: DocumentInfo): string {
   return document.title || document.file_name;
+}
+
+/** documentHeading is a Document's title, with its file name when they differ. */
+export function documentHeading(document: DocumentInfo): string {
+  const label = documentLabel(document);
+  return label === document.file_name ? label : `${label} (${document.file_name})`;
 }
 
 /** sourceErrorText is the message to show for a failed source request. */
@@ -126,7 +132,7 @@ function useSourceResource<T>(
 }
 
 // loadDocument gives the effect a stable function to depend on.
-function loadDocument(sources: SourceCache, id: string): Promise<DocumentInfo> {
+function loadDocument(sources: SourceCache, id: string): Promise<DocumentRow> {
   return sources.document(id);
 }
 
@@ -135,11 +141,11 @@ function loadChunk(sources: SourceCache, id: string): Promise<Chunk> {
   return sources.chunk(id);
 }
 
-/** useSourceDocument loads one Document's metadata through the cache. */
+/** useSourceDocument loads one Document through the cache. */
 export function useSourceDocument(
   sources: SourceCache,
   documentId: string,
-): SourceResource<DocumentInfo> {
+): SourceResource<DocumentRow> {
   return useSourceResource(sources, documentId, loadDocument);
 }
 

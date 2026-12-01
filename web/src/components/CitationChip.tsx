@@ -8,13 +8,13 @@ import {
   type SourceCache,
 } from '../sources';
 import { useIsMobile } from '@/hooks/use-mobile';
-import type { OpenSource, SelectedSource } from '../types';
+import type { OpenSource, SourceRef } from '../types';
 import { Button } from './ui/button';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from './ui/hover-card';
 import { Skeleton } from './ui/skeleton';
 
 interface CitationChipProps {
-  source: SelectedSource;
+  source: SourceRef;
   label: string;
   sources: SourceCache;
   onOpenSource?: OpenSource;
