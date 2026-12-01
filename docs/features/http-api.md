@@ -9,3 +9,4 @@ Part of the [feature map](../feature-map.md), which holds the status legend and 
 | Response envelope and application errors | done | `internal/handler/response.go`, `internal/errors/` | — | `internal/handler/document_test.go` | — |
 | Swagger UI and generated spec | done | `internal/apidocs/` (generated), swag annotations on handlers | `/swagger/index.html`, `/swagger/doc.json`; `server.swagger`; `make swagger` | `internal/router/swagger_test.go` | #117 |
 | Request ID, access log, panic recoverer | done | `internal/router/logging.go` | `X-Request-Id` response header | `internal/router/logging_test.go` | ADR-0008, #119 |
+| Build version: the linked git revision, the Prompt Set Version, every Prompt Version and each configured model role | done | `internal/buildinfo/`, `internal/handler/version.go`, `scripts/revision.sh` | `GET /version` | `internal/buildinfo/buildinfo_test.go`, `internal/router/version_test.go`, `internal/integration/version_test.go` | #264 |

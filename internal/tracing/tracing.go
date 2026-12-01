@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/zap"
 
+	"github.com/phongnd2802/trelis/internal/buildinfo"
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/logger"
 )
@@ -75,13 +75,11 @@ func Setup(ctx context.Context, cfg config.Tracing, environment string) (func(co
 
 	attributes := []attribute.KeyValue{
 		semconv.ServiceName(cfg.ServiceName),
+		semconv.ServiceVersion(buildinfo.Revision),
 		// Langfuse reads the older deployment.environment key; the semantic
 		// convention moved it to .name, so both are recorded.
 		semconv.DeploymentEnvironmentName(environment),
 		attribute.String("deployment.environment", environment),
-	}
-	if version := buildVersion(); version != "" {
-		attributes = append(attributes, semconv.ServiceVersion(version))
 	}
 	provider := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exporter),
@@ -92,16 +90,6 @@ func Setup(ctx context.Context, cfg config.Tracing, environment string) (func(co
 	limiter := &otelErrorLimiter{interval: otelErrorInterval}
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { limiter.report() }))
 	return provider.Shutdown, nil
-}
-
-// buildVersion is the main module's version when the binary carries one. A
-// development build reports "(devel)", which says nothing and is left off.
-func buildVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok || info.Main.Version == "" || info.Main.Version == "(devel)" {
-		return ""
-	}
-	return info.Main.Version
 }
 
 // otelErrorLimiter logs the first OTel error of a window and counts the rest,

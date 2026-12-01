@@ -548,6 +548,13 @@ definitions:
       name:
         type: string
     type: object
+  types.ModelInfo:
+    properties:
+      model:
+        type: string
+      protocol:
+        type: string
+    type: object
   types.ParentExpansion:
     properties:
       chunk_id:
@@ -873,6 +880,21 @@ definitions:
         description: |-
           Usage is the chat call's token accounting on the compact_history,
           rewrite_query, decompose_query or generate_hypothetical step.
+    type: object
+  types.VersionInfo:
+    properties:
+      models:
+        additionalProperties:
+          $ref: '#/definitions/types.ModelInfo'
+        type: object
+      prompt_set:
+        type: string
+      prompts:
+        additionalProperties:
+          type: string
+        type: object
+      revision:
+        type: string
     type: object
 info:
   contact: {}
@@ -2583,6 +2605,36 @@ paths:
       summary: Resolve a Tool Approval
       tags:
       - answering
+  /version:
+    get:
+      description: Returns the git revision this binary was built from, the Prompt
+        Set Version, every Prompt Version and the model behind each configured role.
+        It never carries a base URL, API key or price.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/types.VersionInfo'
+              type: object
+        "401":
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+        "500":
+          description: The API key could not be checked
+          schema:
+            $ref: '#/definitions/router.ErrorResponse'
+      security:
+      - bearerAuth: []
+      summary: Get the build version
+      tags:
+      - system
 securityDefinitions:
   bearerAuth:
     description: Paste "Bearer <key>", with a key from `trelis admin key create <principal>`

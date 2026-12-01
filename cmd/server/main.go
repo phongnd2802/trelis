@@ -43,6 +43,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/application/repository"
 	"github.com/phongnd2802/trelis/internal/application/service"
 	"github.com/phongnd2802/trelis/internal/application/service/file"
+	"github.com/phongnd2802/trelis/internal/buildinfo"
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/handler"
@@ -240,6 +241,9 @@ func run(configPath string, args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	// CI's compose smoke test greps this record for the exact revision
+	// scripts/revision.sh printed; keep the message and the field name.
+	logger.Ctx(ctx).Info("trelis build", zap.String("revision", buildinfo.Revision))
 	logger.Ctx(ctx).Info("prompts loaded", zap.String("prompt_set_version", registry.SetVersion()))
 
 	pool, err := db.Open(ctx, cfg.Postgres.DSN())
@@ -471,6 +475,7 @@ func run(configPath string, args []string) (err error) {
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
 	toolApprovals := handler.NewToolApprovalHandler(toolApprovalService)
 	mcpServers := handler.NewMCPServerHandler(mcpServerService)
+	version := handler.NewVersionHandler(buildinfo.Describe(cfg.Models, registry))
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},
@@ -491,7 +496,7 @@ func run(configPath string, args []string) (err error) {
 	logger.Ctx(ctx).Info("trelis listening", zap.String("addr", ln.Addr().String()), zap.String("config", configPath))
 
 	serveErr := router.Serve(ctx, ln, router.New(ready, service.NewAuthService(principalRepo, keyRepo),
-		handler.NewPrincipalHandler(principals), docs, retrieval, answers, conversations, chunks,
+		handler.NewPrincipalHandler(principals), version, docs, retrieval, answers, conversations, chunks,
 		toolApprovals, mcpServers, cfg.Server.Swagger), cfg.Server.ShutdownTimeout)
 	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
 	defer cancelClose()
