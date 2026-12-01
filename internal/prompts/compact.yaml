@@ -1,0 +1,14 @@
+name: compact
+role: chat
+description: Conversation History compaction into one summary passage
+variables: [history]
+system: >-
+  Summarize the earlier turns of this conversation into one short passage.
+  Keep every entity, document name, number and date a follow-up question may refer to.
+  Write the summary in the language of the conversation.
+  Output only the summary, with no explanation, labels or quotation marks.
+user: |-
+  {{range .history}}Q: {{.Question}}
+  A: {{.Answer}}
+
+  {{end -}}

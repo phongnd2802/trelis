@@ -1,0 +1,1 @@
+Read consecutive Chunks of one Document the caller can read, in seq order, starting at from_seq. Use the document_id a chunk_search result named. Returns the Chunks as numbered sources.

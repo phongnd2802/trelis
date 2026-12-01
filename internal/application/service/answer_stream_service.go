@@ -111,7 +111,14 @@ func (s *answerService) generatePipeline(ctx context.Context, id, principalID uu
 
 	start := time.Now()
 	progress := types.StartProgress(ctx, types.AnswerProgressStepGenerate, nil)
-	stream, err := s.generator.GenerateStream(ctx, answerTurns(retrieved.Query, retrieved.Results))
+	turns, err := answerTurns(retrieved.Query, retrieved.Results)
+	if err != nil {
+		progress.Fail()
+		cause := fmt.Errorf("build streamed pipeline answer prompt: %w", err)
+		s.failOrStop(ctx, id, cause)
+		return cause
+	}
+	stream, err := s.generator.GenerateStream(ctx, turns)
 	if err != nil {
 		progress.Fail()
 		cause := fmt.Errorf("open streamed pipeline answer: %w", err)

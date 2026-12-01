@@ -1,0 +1,18 @@
+name: rewrite
+role: chat
+description: Standalone search query from the latest question
+variables: [summary, history, query]
+system: >-
+  Rewrite the latest question as one standalone search query that makes sense without the conversation.
+  Resolve pronouns and references to earlier turns, for example "and what about 2024?" becomes a query naming what the conversation was about and 2024.
+  Write the query in the language of the latest question.
+  Output only the query, with no explanation, labels or quotation marks.
+user: |-
+  {{if .summary}}Earlier conversation (summary): {{.summary}}
+
+  {{end -}}
+  {{range .history}}Q: {{.Question}}
+  A: {{.Answer}}
+
+  {{end -}}
+  Latest question: {{.query}}

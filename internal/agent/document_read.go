@@ -10,12 +10,16 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/phongnd2802/trelis/internal/application/repository"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
 // ToolDocumentRead is the tool that reads consecutive Chunks of one Document.
 const ToolDocumentRead = "document_read"
+
+// promptDocumentRead is the embedded prompt that describes the tool.
+const promptDocumentRead = "document_read"
 
 // How many Chunks document_read returns when the model leaves limit out, and
 // the most it may ask for.
@@ -27,21 +31,19 @@ const (
 // documentReadTool reads a Document's Chunks in seq order, only when the
 // caller can read the Document.
 type documentReadTool struct {
-	chunks interfaces.ChunkReader
+	chunks      interfaces.ChunkReader
+	description string
 }
 
 // NewDocumentReadTool returns the document_read tool over chunks.
 func NewDocumentReadTool(chunks interfaces.ChunkReader) interfaces.AgentTool {
-	return &documentReadTool{chunks: chunks}
+	description, _ := prompts.MustRender(promptDocumentRead, nil)
+	return &documentReadTool{chunks: chunks, description: description}
 }
 
 func (t *documentReadTool) Name() string { return ToolDocumentRead }
 
-func (t *documentReadTool) Description() string {
-	return "Read consecutive Chunks of one Document the caller can read, in seq order, " +
-		"starting at from_seq. Use the document_id a chunk_search result named. " +
-		"Returns the Chunks as numbered sources."
-}
+func (t *documentReadTool) Description() string { return t.description }
 
 func (t *documentReadTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

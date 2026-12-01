@@ -13,21 +13,14 @@ import (
 // that lists more.
 const decompositionMaxSubQuestions = 4
 
-// decomposeSystemPrompt is the system message of a query decomposition: 2 to
-// 4 self-contained sub-questions that together cover the question, each
-// answerable from one source, in the question's language, as a JSON array.
-const decomposeSystemPrompt = `Split the question into 2 to 4 self-contained sub-questions that together cover what it needs. ` +
-	`Each sub-question must be answerable from one source on its own. ` +
-	`Write the sub-questions in the language of the question. ` +
-	`Output only a JSON array of strings, with no explanation, labels or code fence.`
+// promptDecompose is the embedded prompt that renders one query
+// decomposition's chat turns.
+const promptDecompose = "decompose"
 
 // decomposeTurns returns the chat turns for one query decomposition: the
-// system prompt and a user message carrying the question.
-func decomposeTurns(query string) []types.ChatTurn {
-	return []types.ChatTurn{
-		{Role: types.ChatRoleSystem, Content: decomposeSystemPrompt},
-		{Role: types.ChatRoleUser, Content: query},
-	}
+// rendered system prompt and a user message carrying the question.
+func decomposeTurns(query string) ([]types.ChatTurn, error) {
+	return chatTurns(promptDecompose, map[string]any{"query": query})
 }
 
 // parseSubQuestions turns the chat model's reply into the usable

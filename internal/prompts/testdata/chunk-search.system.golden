@@ -1,0 +1,1 @@
+Search the Documents the caller can read for Chunks matching a query. Returns the best-ranked Chunks as numbered sources, each naming its document_id, which document_read can expand into the Document's consecutive Chunks.

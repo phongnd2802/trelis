@@ -16,6 +16,7 @@ import (
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -278,9 +279,13 @@ func TestAgentCarriesThePreparedConversationHistory(t *testing.T) {
 	if len(messages) != 6 {
 		t.Fatalf("first call messages = %+v, want the system message, two history pairs and the question", messages)
 	}
+	system, _ := prompts.MustRender(promptAgent, map[string]any{
+		"summary": "",
+		"query":   "Thuế TNCN là gì?",
+	})
 	if got := messages[0]; got.Role != types.ChatRoleSystem ||
-		!strings.Contains(got.Content, agentSystemPrompt) ||
-		!strings.Contains(got.Content, "Summary of the earlier conversation: Earlier talk about tax.") {
+		!strings.HasPrefix(got.Content, system) ||
+		!strings.Contains(got.Content, "\n\nSummary of the earlier conversation: Earlier talk about tax.") {
 		t.Errorf("system message = %q, want the prompt with the summary appended", got.Content)
 	}
 	if got := messages[1]; got.Role != types.ChatRoleUser || got.Content != "What is TNCN?" {

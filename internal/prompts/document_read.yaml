@@ -1,0 +1,8 @@
+name: document_read
+role: tool
+description: Read consecutive Chunks of one readable Document
+variables: []
+system: >-
+  Read consecutive Chunks of one Document the caller can read, in seq order, starting at from_seq.
+  Use the document_id a chunk_search result named.
+  Returns the Chunks as numbered sources.

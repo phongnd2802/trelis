@@ -1,51 +1,46 @@
 package service
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
-// rewriteSystemPrompt is the system message of a query rewrite: one
-// standalone search query, in the question's language, with earlier turns
-// resolved.
-const rewriteSystemPrompt = `Rewrite the latest question as one standalone search query that makes sense without the conversation. ` +
-	`Resolve pronouns and references to earlier turns, for example "and what about 2024?" becomes a query naming what the conversation was about and 2024. ` +
-	`Write the query in the language of the latest question. ` +
-	`Output only the query, with no explanation, labels or quotation marks.`
+// promptRewrite is the embedded prompt that renders one query rewrite's chat
+// turns.
+const promptRewrite = "rewrite"
 
-// rewriteTurns returns the chat turns for one query rewrite: the system
-// prompt and a user message carrying the summary of any older turns that no
-// longer fit the budget, then the Conversation History oldest first as
+// promptHistoryTurn is one Conversation History turn as the rewrite and
+// compact prompts carry it.
+type promptHistoryTurn struct {
+	Question string
+	Answer   string
+}
+
+// rewriteTurns returns the chat turns for one query rewrite: the rendered
+// system prompt and a user message carrying the summary of any older turns
+// that no longer fit the budget, then the Conversation History oldest first as
 // Q/A pairs, then the latest question. Each history answer is truncated to
 // ConversationAnswerMaxRunes runes with an ellipsis when it was cut. Without
 // a summary the user message is byte-identical to the one before compaction
 // existed.
-func rewriteTurns(history []types.ConversationTurn, query, summary string) []types.ChatTurn {
-	var b strings.Builder
-	if summary != "" {
-		fmt.Fprintf(&b, "Earlier conversation (summary): %s\n\n", summary)
-	}
-	b.WriteString(renderHistory(history))
-	b.WriteString("Latest question: ")
-	b.WriteString(query)
-	return []types.ChatTurn{
-		{Role: types.ChatRoleSystem, Content: rewriteSystemPrompt},
-		{Role: types.ChatRoleUser, Content: b.String()},
-	}
+func rewriteTurns(history []types.ConversationTurn, query, summary string) ([]types.ChatTurn, error) {
+	return chatTurns(promptRewrite, map[string]any{
+		"summary": summary,
+		"history": promptHistory(history),
+		"query":   query,
+	})
 }
 
-// renderHistory renders turns oldest first as Q/A pairs, each answer
-// truncated to ConversationAnswerMaxRunes runes. Both the rewrite prompt and
-// the compaction prompt carry history this way, so a turn costs the same in
-// each.
-func renderHistory(history []types.ConversationTurn) string {
-	var b strings.Builder
-	for _, turn := range history {
-		fmt.Fprintf(&b, "Q: %s\nA: %s\n\n", turn.Question, turn.PromptAnswer())
+// promptHistory maps turns oldest first to the Q/A pairs both prompts render,
+// each answer truncated to ConversationAnswerMaxRunes runes, so a turn costs
+// the same in each.
+func promptHistory(history []types.ConversationTurn) []promptHistoryTurn {
+	turns := make([]promptHistoryTurn, len(history))
+	for i, turn := range history {
+		turns[i] = promptHistoryTurn{Question: turn.Question, Answer: turn.PromptAnswer()}
 	}
-	return b.String()
+	return turns
 }
 
 // cutRunes trims s and cuts it to at most n runes. A blank result means the

@@ -378,8 +378,13 @@ func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 	history []types.ConversationTurn, summary string,
 ) (string, types.TraceStep, error) {
 	progress := types.StartProgress(ctx, types.AnswerProgressStepRewriteQuery, nil)
+	turns, err := rewriteTurns(history, query, summary)
+	if err != nil {
+		progress.Fail()
+		return "", types.TraceStep{}, fmt.Errorf("build rewrite prompt: %w", err)
+	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepRewriteQuery,
-		types.RetrievalTechniqueQueryRewrite, rewriteTurns(history, query, summary))
+		types.RetrievalTechniqueQueryRewrite, turns)
 	if err != nil {
 		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("rewrite query: %w", err)
@@ -432,7 +437,11 @@ func (s *retrievalService) CompactHistory(ctx context.Context,
 func (s *retrievalService) summarizeHistory(ctx context.Context,
 	older []types.ConversationTurn,
 ) (string, types.TraceStep, error) {
-	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory, "", compactTurns(older))
+	turns, err := compactTurns(older)
+	if err != nil {
+		return "", types.TraceStep{}, fmt.Errorf("build compaction prompt: %w", err)
+	}
+	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory, "", turns)
 	if err != nil {
 		return "", types.TraceStep{}, fmt.Errorf("compact history: %w", err)
 	}
@@ -476,8 +485,13 @@ func splitHistory(history []types.ConversationTurn, budget int) (older, kept []t
 // failure keeps its own error, mapped like the other model calls.
 func (s *retrievalService) decomposeQuery(ctx context.Context, query string) ([]string, types.TraceStep, error) {
 	progress := types.StartProgress(ctx, types.AnswerProgressStepDecomposeQuery, nil)
+	turns, err := decomposeTurns(query)
+	if err != nil {
+		progress.Fail()
+		return nil, types.TraceStep{}, fmt.Errorf("build decomposition prompt: %w", err)
+	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepDecomposeQuery,
-		types.RetrievalTechniqueQueryDecomposition, decomposeTurns(query))
+		types.RetrievalTechniqueQueryDecomposition, turns)
 	if err != nil {
 		progress.Fail()
 		return nil, types.TraceStep{}, fmt.Errorf("decompose query: %w", err)
@@ -637,8 +651,13 @@ func (s *retrievalService) generateHypothetical(ctx context.Context,
 	query string,
 ) (string, types.TraceStep, error) {
 	progress := types.StartProgress(ctx, types.AnswerProgressStepHyDE, nil)
+	turns, err := hydeTurns(query)
+	if err != nil {
+		progress.Fail()
+		return "", types.TraceStep{}, fmt.Errorf("build hypothetical prompt: %w", err)
+	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepGenerateHypothetical,
-		types.RetrievalTechniqueHyDE, hydeTurns(query))
+		types.RetrievalTechniqueHyDE, turns)
 	if err != nil {
 		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("generate hypothetical: %w", err)
