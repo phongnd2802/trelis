@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
@@ -142,7 +143,67 @@ func (s *retrievalService) CheckConfig(req *types.RetrievalRequest) error {
 // request, never cached. A Principal who can read nothing still gets the trace
 // of the steps that ran, with empty results, so the answer has the same shape
 // as one that matched nothing.
-func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
+func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalRequest) (result *types.RetrievalResult, err error) {
+	ctx, span := tracing.Start(ctx, "retrieve")
+	defer func() {
+		if req.RetrievalConfig != nil {
+			span.SetAttributes(attribute.StringSlice("trelis.retrieval.techniques",
+				techniqueNames(req.RetrievalConfig.Techniques)))
+		}
+		if result != nil {
+			span.SetAttributes(attribute.Int("trelis.retrieval.results", len(result.Results)))
+			tracing.Output(span, retrieveOutputOf(result))
+		}
+		tracing.End(span, err)
+	}()
+	tracing.Input(span, retrieveInput{Query: req.Query})
+	result, err = s.retrieve(ctx, req)
+	return result, err
+}
+
+// retrieveInput is the retrieve step's input: the query before any rewrite.
+type retrieveInput struct {
+	Query string `json:"query"`
+}
+
+// retrieveOutput is the retrieve step's output: the query that was searched,
+// the rewrite when one ran, and the Chunk ids and scores it found. It never
+// carries the Chunk text, which the generation input already has.
+type retrieveOutput struct {
+	Query          string                `json:"query"`
+	RewrittenQuery *string               `json:"rewritten_query,omitempty"`
+	Results        []retrieveResultEntry `json:"results"`
+}
+
+// retrieveResultEntry is one Chunk the retrieval step returned.
+type retrieveResultEntry struct {
+	ChunkID uuid.UUID `json:"chunk_id"`
+	Score   float64   `json:"score"`
+}
+
+// retrieveOutputOf builds the retrieve step's content from its result. An
+// empty result list stays an empty JSON array.
+func retrieveOutputOf(result *types.RetrievalResult) retrieveOutput {
+	entries := make([]retrieveResultEntry, 0, len(result.Results))
+	for _, chunk := range result.Results {
+		entries = append(entries, retrieveResultEntry{ChunkID: chunk.ChunkID, Score: chunk.Score})
+	}
+	return retrieveOutput{Query: result.Query, RewrittenQuery: result.RewrittenQuery, Results: entries}
+}
+
+// techniqueNames renders the techniques one request named for the span's
+// metadata attribute.
+func techniqueNames(techniques []types.RetrievalTechnique) []string {
+	names := make([]string, 0, len(techniques))
+	for _, technique := range techniques {
+		names = append(names, string(technique))
+	}
+	return names
+}
+
+// retrieve is the work Retrieve spans: validation, the first stages, the
+// searches, fusion, rerank and parent expansion.
+func (s *retrievalService) retrieve(ctx context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
 	principal, err := caller(ctx)
 	if err != nil {
 		return nil, err

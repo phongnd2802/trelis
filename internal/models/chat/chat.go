@@ -113,9 +113,13 @@ func (c *loggingChat) call(start time.Time, failed bool, httpStatus int) logger.
 func (c *loggingChat) Chat(ctx context.Context, messages []Message, opts *ChatOptions) (*types.ChatResponse, error) {
 	start := time.Now()
 	ctx, span := tracing.StartModelCall(ctx, c.modelCall())
+	span.Input(chatInput(messages, opts))
 	resp, err := c.inner.Chat(ctx, messages, opts)
 	call := c.call(start, err != nil, api.HTTPStatusCode(err))
 	if err == nil && resp != nil {
+		if output, ok := completionOutput(resp.Content, resp.ToolCalls); ok {
+			span.Output(output)
+		}
 		call.HasUsage = resp.Usage.PromptTokens != 0 || resp.Usage.CompletionTokens != 0
 		call.HasOutputTokens = true
 		call.InputTokens = resp.Usage.PromptTokens
@@ -145,6 +149,7 @@ func (c *loggingChat) modelCall() tracing.ModelCall {
 func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *ChatOptions) (<-chan types.StreamResponse, error) {
 	start := time.Now()
 	ctx, span := tracing.StartModelCall(ctx, c.modelCall())
+	span.Input(chatInput(messages, opts))
 	inner, err := c.inner.ChatStream(ctx, messages, opts)
 	if err != nil {
 		call := c.call(start, true, api.HTTPStatusCode(err))
@@ -156,6 +161,8 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 	go func() {
 		defer close(out)
 		var (
+			text          strings.Builder
+			toolCalls     []types.LLMToolCall
 			usage         *types.TokenUsage
 			responseModel string
 			failed        bool
@@ -168,8 +175,17 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 				failed = true
 				cause = "stream_error"
 			}
-			if resp.Done && resp.Usage != nil {
-				usage = resp.Usage
+			// Thinking is not answer text, so it never joins the output.
+			if resp.ResponseType == types.ResponseTypeAnswer {
+				text.WriteString(resp.Content)
+			}
+			if resp.Done {
+				if len(resp.ToolCalls) > 0 {
+					toolCalls = resp.ToolCalls
+				}
+				if resp.Usage != nil {
+					usage = resp.Usage
+				}
 			}
 			if resp.ResponseModel != "" {
 				responseModel = resp.ResponseModel
@@ -208,7 +224,41 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 			call.OutputTokens = usage.CompletionTokens
 		}
 		call.ResponseModel = responseModel
+		// The partial text of a stopped or failed stream is what the model
+		// had said so far, so it is recorded along with a healthy stream's.
+		if output, ok := completionOutput(text.String(), toolCalls); ok {
+			span.Output(output)
+		}
 		span.FinishCause(ctx, call, cause)
 	}()
 	return out, nil
+}
+
+// chatInput is a chat call's generation input: the messages and the tool
+// definitions offered, or the bare messages array when no tools are offered.
+func chatInput(messages []Message, opts *ChatOptions) any {
+	if opts == nil || len(opts.Tools) == 0 {
+		return messages
+	}
+	return struct {
+		Messages []Message `json:"messages"`
+		Tools    []Tool    `json:"tools"`
+	}{Messages: messages, Tools: opts.Tools}
+}
+
+// assistantReply is the shape Langfuse shows as a generation's output: the
+// completion text and the tool calls the model asked for.
+type assistantReply struct {
+	Role      string              `json:"role"`
+	Content   string              `json:"content"`
+	ToolCalls []types.LLMToolCall `json:"tool_calls,omitempty"`
+}
+
+// completionOutput is the output of one chat call, and whether there is one:
+// a reply with neither text nor a tool call carries nothing to show.
+func completionOutput(content string, toolCalls []types.LLMToolCall) (assistantReply, bool) {
+	if content == "" && len(toolCalls) == 0 {
+		return assistantReply{}, false
+	}
+	return assistantReply{Role: "assistant", Content: content, ToolCalls: toolCalls}, true
 }

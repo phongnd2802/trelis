@@ -424,8 +424,9 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 	tool, ok := t.registry.Lookup(call.Function.Name)
 	// The span is named "tool", never the name the model emitted: an unknown
 	// tool's name is arbitrary completion text. A registered tool's name and
-	// the MCP server that offers it are config data, so they may be recorded;
-	// the arguments and the result never reach the span.
+	// the MCP server that offers it are config data, so they are attributes;
+	// the arguments and the result are content, recorded only when content
+	// capture is on (ADR-0017).
 	attributes := make([]attribute.KeyValue, 0, 3)
 	if ok {
 		toolKind := "built-in"
@@ -443,13 +444,25 @@ func (t *turn) runTool(ctx context.Context, call types.LLMToolCall,
 		}
 	}
 	ctx, span := tracing.Start(ctx, "tool", attributes...)
+	if ok {
+		tracing.Input(span, arguments)
+	} else {
+		// An unknown tool's name is arbitrary model output, so it never becomes
+		// an attribute; the input blob records it only when content capture is
+		// on, the same place the arguments live.
+		tracing.Input(span, unknownToolInput{Name: call.Function.Name, Arguments: arguments})
+	}
 	outcome := "ok"
 	var (
 		result        *types.AgentToolResult
 		callErr       error
 		blockedReason string
+		message       string
 	)
 	defer func() {
+		if message != "" {
+			tracing.Output(span, message)
+		}
 		span.SetAttributes(attribute.String("trelis.tool.outcome", outcome))
 		if blockedReason != "" {
 			span.SetAttributes(attribute.String("trelis.tool.blocked_reason", blockedReason))
@@ -661,6 +674,14 @@ func (t *turn) result(answer, finishReason string) *types.AgentResult {
 		Trace:        slices.Clone(t.trace),
 		Usage:        t.usage,
 	}
+}
+
+// unknownToolInput is the input of a Tool span whose name the model invented:
+// it records the name and arguments once, without making the name an
+// attribute.
+type unknownToolInput struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 // argumentsJSON returns the model's arguments as a JSON value the event and

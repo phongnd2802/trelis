@@ -24,9 +24,13 @@ import (
 	"github.com/phongnd2802/trelis/internal/application/service/file"
 	"github.com/phongnd2802/trelis/internal/application/service/file/filetest"
 	"github.com/phongnd2802/trelis/internal/chunker"
+	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/dbtest"
 	"github.com/phongnd2802/trelis/internal/db/sqlc"
+	"github.com/phongnd2802/trelis/internal/models/embedding"
+	"github.com/phongnd2802/trelis/internal/models/modeltest"
+	"github.com/phongnd2802/trelis/internal/tracing/spantest"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -657,6 +661,49 @@ func TestEmbedBatchWritesOneFinishedEventPerStoredBatch(t *testing.T) {
 	if len(written) != 1 {
 		t.Errorf("events after the no-op = %+v, want no embed_batch_finished for an empty batch", written)
 	}
+}
+
+func TestAnIngestEmbedBatchSpanCarriesNoContent(t *testing.T) {
+	recorder := spantest.Capture(t)
+	ctx := context.Background()
+	provider := modeltest.NewFakeProvider(t)
+	embedder, err := embedding.New(config.EmbeddingRole{
+		Endpoint:  config.Endpoint{BaseURL: provider.URL(), Model: "test-embedding"},
+		BatchSize: 2,
+	})
+	if err != nil {
+		t.Fatalf("embedding.New: %v", err)
+	}
+
+	store := db.NewStore(dbtest.Migrated(t))
+	owner, err := store.Querier(ctx).CreatePrincipal(ctx, sqlc.CreatePrincipalParams{Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := ingestDocument(t, store, owner.ID)
+	chunks := repository.NewChunkRepository(store)
+	if err := store.ExecTx(ctx, func(ctx context.Context) error {
+		return chunks.ReplaceChunks(ctx, doc.ID, types.ChunkSet{Chunks: []*types.Chunk{
+			{Seq: 0, Content: "chunk-content-marker one", StartOffset: 0, EndOffset: 24},
+			{Seq: 1, Content: "chunk-content-marker two", StartOffset: 25, EndOffset: 49},
+		}})
+	}); err != nil {
+		t.Fatalf("ReplaceChunks: %v", err)
+	}
+	ingest := NewIngestService(store, repository.NewDocumentRepository(store), chunks,
+		repository.NewIngestEventRepository(store), nil, nil, embedder, chunker.DefaultConfig())
+
+	embedded, err := ingest.EmbedBatch(ctx, doc.ID, doc.UploadID, 0, 2)
+	if err != nil || embedded != 2 {
+		t.Fatalf("EmbedBatch = %d, %v; want both Chunks embedded", embedded, err)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) == 0 {
+		t.Fatal("the ingest embed batch recorded no span")
+	}
+	assertNoContentAttributes(t, spans)
+	spantest.AssertNoContent(t, spans, "chunk-content-marker")
 }
 
 func TestEmbedBatchAndDocumentDeleteDoNotDeadlock(t *testing.T) {

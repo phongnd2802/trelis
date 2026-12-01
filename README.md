@@ -20,6 +20,17 @@ the browser: create a key with `go run ./cmd/server admin key create <principal>
 `trelis` binary: `trelis admin key create <principal>`) and paste
 `Bearer <key>` into Authorize.
 
+## Tracing
+
+`tracing.enabled` is off by default; `make langfuse-up` runs a local Langfuse
+and `make dev` exports traces to it once it is up (ADR-0014). With
+`tracing.capture_content` on, the default, a trace also carries the prompts,
+completions and tool input/output of each answer (ADR-0017). **Whoever can
+read the tracing backend can then read every Document, Restricted ones
+included**: Langfuse access is operator-level access, so never expose it
+publicly. A public demo either turns `tracing.capture_content` off or uses its
+own Langfuse.
+
 ## Tests
 
 ```sh

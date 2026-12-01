@@ -97,6 +97,16 @@ func TestARerankCallIsOneSpanWithItsUsage(t *testing.T) {
 			t.Errorf("%s = %v, want %v", key, got, want)
 		}
 	}
+	for _, key := range []string{
+		"langfuse.observation.input",
+		"langfuse.observation.output",
+		"langfuse.trace.input",
+		"langfuse.trace.output",
+	} {
+		if value, ok := spantest.Attribute(ended, key); ok {
+			t.Errorf("a rerank span carries %s = %q, want no content", key, value.AsString())
+		}
+	}
 	spantest.AssertNoContent(t, spans, "query-content-marker", "document-content-marker")
 }
 

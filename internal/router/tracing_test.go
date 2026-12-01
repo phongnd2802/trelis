@@ -1,20 +1,29 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/phongnd2802/trelis/internal/agent"
+	"github.com/phongnd2802/trelis/internal/application/service"
 	"github.com/phongnd2802/trelis/internal/buildinfo"
+	"github.com/phongnd2802/trelis/internal/config"
+	"github.com/phongnd2802/trelis/internal/models/api"
+	"github.com/phongnd2802/trelis/internal/models/chat"
+	"github.com/phongnd2802/trelis/internal/models/modeltest"
 	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/tracing/spantest"
+	"github.com/phongnd2802/trelis/internal/types"
 )
 
 func TestARequestSpanIsNamedByRouteAndCarriesNoSecrets(t *testing.T) {
@@ -266,4 +275,200 @@ func TestTheSanitizedRequestIsOnlyForTheSpan(t *testing.T) {
 			t.Errorf("span carries %s = %q, want it dropped", key, value.AsString())
 		}
 	}
+}
+
+// spanNamed returns the one span with name, failing when there is none or
+// more than one.
+func spanNamed(t *testing.T, spans []sdktrace.ReadOnlySpan, name string) sdktrace.ReadOnlySpan {
+	t.Helper()
+	span, ok := spantest.Find(spans, name)
+	if !ok {
+		t.Fatalf("no span named %s among %d spans", name, len(spans))
+	}
+	return span
+}
+
+// assertObservationContent checks a root span's observation pair: the question
+// and, when non-empty, the answer, both as the plain text Langfuse shows.
+func assertObservationContent(t *testing.T, span sdktrace.ReadOnlySpan, question, answer string) {
+	t.Helper()
+	if value, ok := spantest.Attribute(span, "langfuse.observation.input"); !ok || value.AsString() != question {
+		t.Errorf("observation input = %q (present %v), want %q", value.AsString(), ok, question)
+	}
+	if answer == "" {
+		if value, ok := spantest.Attribute(span, "langfuse.observation.output"); ok {
+			t.Errorf("root span carries observation output = %q, want none", value.AsString())
+		}
+		return
+	}
+	if value, ok := spantest.Attribute(span, "langfuse.observation.output"); !ok || value.AsString() != answer {
+		t.Errorf("observation output = %q (present %v), want %q", value.AsString(), ok, answer)
+	}
+}
+
+// assertNoContentAttributes fails when any span carries one of the four
+// content attributes, whatever span it is.
+func assertNoContentAttributes(t *testing.T, spans []sdktrace.ReadOnlySpan) {
+	t.Helper()
+	for _, span := range spans {
+		for _, key := range []string{
+			"langfuse.observation.input",
+			"langfuse.observation.output",
+			"langfuse.trace.input",
+			"langfuse.trace.output",
+		} {
+			if value, ok := spantest.Attribute(span, key); ok {
+				t.Errorf("span %q carries %s = %q with capture off", span.Name(), key, value.AsString())
+			}
+		}
+	}
+}
+
+func TestAJSONPipelineAnswerPutsTheQuestionAndAnswerOnTheRequestSpan(t *testing.T) {
+	recorder := spantest.Capture(t)
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "The election was in 2024 [1]."})
+	chatClient, err := chat.NewChat("models.chat", config.ChatRole{
+		Protocol: api.APIOpenAICompletions,
+		Endpoint: config.Endpoint{BaseURL: provider.URL(), Model: "test-chat"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retrieval := &stubRetrieval{result: &types.RetrievalResult{
+		Results: []types.RetrievedChunk{{Content: "The election was in 2024."}},
+		Trace:   []types.TraceStep{},
+	}}
+	h := newAnswerRouter(service.NewAnswerService(retrieval, chat.Generator(chatClient), nil, nil))
+
+	rec := postJSON(t, h, "/answer", `{"query":"When was the election?"}`, "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want 200", rec.Code, rec.Body)
+	}
+
+	root := spanNamed(t, recorder.Ended(), "POST /answer")
+	assertObservationContent(t, root, "When was the election?", "The election was in 2024 [1].")
+	for _, key := range []string{"langfuse.trace.input", "langfuse.trace.output"} {
+		if value, ok := spantest.Attribute(root, key); ok {
+			t.Errorf("the request span carries %s = %q, want only the observation pair", key, value.AsString())
+		}
+	}
+}
+
+func TestAJSONAgentAnswerPutsTheQuestionAndAnswerOnTheRequestSpan(t *testing.T) {
+	recorder := spantest.Capture(t)
+	caller := &scriptedToolCaller{replies: []*types.ChatResponse{{
+		Content: "The election was in 2024.", FinishReason: "stop",
+	}}}
+	engine := agent.NewEngine(agent.NewRegistry(), caller, 8)
+	h := newAnswerRouter(service.NewAnswerService(nil, nil, nil, nil, service.WithAgentEngine(engine)))
+
+	rec := postJSON(t, h, "/answer",
+		`{"query":"When was the election?","mode":"agent"}`, "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want 200", rec.Code, rec.Body)
+	}
+
+	root := spanNamed(t, recorder.Ended(), "POST /answer")
+	assertObservationContent(t, root, "When was the election?", "The election was in 2024.")
+}
+
+func TestAStreamedPipelineAnswerShowsItsQuestionOnTheRootAndBothOnItsAnswer(t *testing.T) {
+	recorder := spantest.Capture(t)
+	svc := service.NewAnswerService(
+		&stubRetrieval{result: &types.RetrievalResult{
+			Results: []types.RetrievedChunk{{Content: "The election was in 2024."}},
+			Trace:   []types.TraceStep{},
+		}},
+		&stubStreamGenerator{chunks: []types.StreamResponse{
+			{ResponseType: types.ResponseTypeAnswer, Content: "Answer."},
+			{ResponseType: types.ResponseTypeAnswer, Done: true, FinishReason: "stop"},
+		}}, nil, nil)
+	h := newAnswerRouter(svc)
+
+	rec := postAnswerWithAccept(t, h, `{"query":"When was the election?"}`,
+		"text/event-stream", "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want an opened stream", rec.Code, rec.Body)
+	}
+	if err := svc.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	spans := recorder.Ended()
+	assertObservationContent(t, spanNamed(t, spans, "POST /answer"), "When was the election?", "")
+	answer := spanNamed(t, spans, "answer")
+	for key, want := range map[string]string{
+		"langfuse.observation.input":  "When was the election?",
+		"langfuse.observation.output": "Answer.",
+		"langfuse.trace.input":        "When was the election?",
+		"langfuse.trace.output":       "Answer.",
+	} {
+		value, ok := spantest.Attribute(answer, key)
+		if !ok || value.AsString() != want {
+			t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
+		}
+	}
+}
+
+func TestAStreamedAgentAnswerShowsItsQuestionOnTheRootAndBothOnItsAnswer(t *testing.T) {
+	recorder := spantest.Capture(t)
+	caller := &scriptedToolCaller{replies: []*types.ChatResponse{{
+		Content: "Answer.", FinishReason: "stop",
+	}}}
+	engine := agent.NewEngine(agent.NewRegistry(), caller, 8)
+	svc := service.NewAnswerService(nil, nil, nil, nil, service.WithAgentEngine(engine))
+	h := newAnswerRouter(svc)
+
+	rec := postAnswerWithAccept(t, h, `{"query":"When was the election?","mode":"agent"}`,
+		"text/event-stream", "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want an opened stream", rec.Code, rec.Body)
+	}
+	if err := svc.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	spans := recorder.Ended()
+	assertObservationContent(t, spanNamed(t, spans, "POST /answer"), "When was the election?", "")
+	answer := spanNamed(t, spans, "agent answer")
+	for key, want := range map[string]string{
+		"langfuse.observation.input":  "When was the election?",
+		"langfuse.observation.output": "Answer.",
+		"langfuse.trace.input":        "When was the election?",
+		"langfuse.trace.output":       "Answer.",
+	} {
+		value, ok := spantest.Attribute(answer, key)
+		if !ok || value.AsString() != want {
+			t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
+		}
+	}
+}
+
+func TestNoAnswerContentIsWrittenWhenCaptureIsOff(t *testing.T) {
+	restore := tracing.ConfigureContent(false, 262144)
+	t.Cleanup(restore)
+	recorder := spantest.Capture(t)
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "Answer [1]."})
+	chatClient, err := chat.NewChat("models.chat", config.ChatRole{
+		Protocol: api.APIOpenAICompletions,
+		Endpoint: config.Endpoint{BaseURL: provider.URL(), Model: "test-chat"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retrieval := &stubRetrieval{result: &types.RetrievalResult{
+		Results: []types.RetrievedChunk{{Content: "The election was in 2024."}},
+		Trace:   []types.TraceStep{},
+	}}
+	h := newAnswerRouter(service.NewAnswerService(retrieval, chat.Generator(chatClient), nil, nil))
+
+	rec := postJSON(t, h, "/answer", `{"query":"question-content-marker"}`, "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want 200", rec.Code, rec.Body)
+	}
+
+	assertNoContentAttributes(t, recorder.Ended())
+	spantest.AssertNoContent(t, recorder.Ended(), "question-content-marker", "Answer [1].")
 }

@@ -78,6 +78,16 @@ func TestAnEmbedBatchIsOneSpanWithItsUsageAndCost(t *testing.T) {
 	if _, ok := spantest.Attribute(ended, "gen_ai.usage.cost"); !ok {
 		t.Error("a priced embedding span carries no cost")
 	}
+	for _, key := range []string{
+		"langfuse.observation.input",
+		"langfuse.observation.output",
+		"langfuse.trace.input",
+		"langfuse.trace.output",
+	} {
+		if value, ok := spantest.Attribute(ended, key); ok {
+			t.Errorf("an embedding span carries %s = %q, want no content", key, value.AsString())
+		}
+	}
 	spantest.AssertNoContent(t, spans, "input-content-marker")
 }
 

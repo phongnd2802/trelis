@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/phongnd2802/trelis/internal/config"
@@ -15,6 +18,43 @@ import (
 	"github.com/phongnd2802/trelis/internal/tracing/spantest"
 	"github.com/phongnd2802/trelis/internal/types"
 )
+
+// withoutContent runs a test with tracing.capture_content off, so it checks
+// the spans that must stay clean however capture is configured.
+func withoutContent(t *testing.T) {
+	t.Helper()
+	t.Cleanup(tracing.ConfigureContent(false, 262144))
+}
+
+// attributeJSON unmarshals one JSON span attribute into target.
+func attributeJSON(t *testing.T, span sdktrace.ReadOnlySpan, key string, target any) {
+	t.Helper()
+	value, ok := spantest.Attribute(span, key)
+	if !ok {
+		t.Fatalf("span has no %s", key)
+	}
+	if err := json.Unmarshal([]byte(value.AsString()), target); err != nil {
+		t.Fatalf("%s is not JSON: %v (%s)", key, err, value.AsString())
+	}
+}
+
+// assertNoContentAttributes fails when any span carries one of the four
+// content attributes, whatever span it is.
+func assertNoContentAttributes(t *testing.T, spans []sdktrace.ReadOnlySpan) {
+	t.Helper()
+	for _, span := range spans {
+		for _, key := range []string{
+			"langfuse.observation.input",
+			"langfuse.observation.output",
+			"langfuse.trace.input",
+			"langfuse.trace.output",
+		} {
+			if value, ok := spantest.Attribute(span, key); ok {
+				t.Errorf("span %q carries %s = %q with capture off", span.Name(), key, value.AsString())
+			}
+		}
+	}
+}
 
 func TestAnAgentAnswerSpanCarriesTheToolsetVersionAndPromptNames(t *testing.T) {
 	const snapshot = "test-chat-2026-01-01"
@@ -104,6 +144,7 @@ func TestAnAgentAnswerSpanCarriesTheToolsetVersionAndPromptNames(t *testing.T) {
 }
 
 func TestABuiltInToolCallIsOneSpan(t *testing.T) {
+	withoutContent(t)
 	recorder := spantest.Capture(t)
 	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
 		Sources: []types.RetrievedChunk{source("document-content-marker")},
@@ -136,6 +177,7 @@ func TestABuiltInToolCallIsOneSpan(t *testing.T) {
 	if _, ok := spantest.Attribute(span, "trelis.tool.mcp_server"); ok {
 		t.Error("a built-in tool span carries an MCP server")
 	}
+	assertNoContentAttributes(t, spans)
 	spantest.AssertNoContent(t, spans, "query-content-marker", "document-content-marker")
 }
 
@@ -146,6 +188,7 @@ type externalFakeTool struct{ fakeTool }
 func (t *externalFakeTool) RequiresApproval() bool { return true }
 
 func TestAnExternalToolCallNamesItsServer(t *testing.T) {
+	withoutContent(t)
 	recorder := spantest.Capture(t)
 	lookup := &externalFakeTool{fakeTool: fakeTool{name: "docs__lookup", result: &types.AgentToolResult{
 		Text: "document-content-marker",
@@ -180,6 +223,7 @@ func TestAnExternalToolCallNamesItsServer(t *testing.T) {
 }
 
 func TestAnUnknownToolNameNeverReachesTheSpan(t *testing.T) {
+	withoutContent(t)
 	recorder := spantest.Capture(t)
 	caller := &scriptedCaller{replies: []*types.ChatResponse{
 		toolCall("call_1", "model-output-content-marker", `{"query":"argument-content-marker"}`),
@@ -206,4 +250,163 @@ func TestAnUnknownToolNameNeverReachesTheSpan(t *testing.T) {
 		t.Errorf("outcome = %q (present %v), want unavailable", value.AsString(), ok)
 	}
 	spantest.AssertNoContent(t, spans, "model-output-content-marker", "argument-content-marker")
+}
+
+func TestABuiltInToolSpanRecordsItsArgumentsAndWhatTheModelReads(t *testing.T) {
+	recorder := spantest.Capture(t)
+	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
+		Sources: []types.RetrievedChunk{source("document-content-marker")},
+	}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "chunk_search", `{"query":"query-content-marker"}`),
+		reply("the answer"),
+	}}
+	turn := beginJSON(t, caller, NewRegistry(search), 8)
+
+	if _, err := turn.Run(context.Background(), nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	span, ok := spantest.FindByAttribute(recorder.Ended(), "tool", "trelis.tool.name", "chunk_search")
+	if !ok {
+		t.Fatal("no tool span for chunk_search")
+	}
+	value, ok := spantest.Attribute(span, "langfuse.observation.input")
+	if !ok || value.AsString() != `{"query":"query-content-marker"}` {
+		t.Errorf("tool input = %q (present %v), want the arguments JSON", value.AsString(), ok)
+	}
+	var output string
+	attributeJSON(t, span, "langfuse.observation.output", &output)
+	if !strings.Contains(output, "document-content-marker") {
+		t.Errorf("tool output = %q, want the text the model read", output)
+	}
+}
+
+func TestAnExternalToolSpanRecordsTheMessageTheModelReads(t *testing.T) {
+	recorder := spantest.Capture(t)
+	lookup := &externalFakeTool{fakeTool: fakeTool{name: "docs__lookup"}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "docs__lookup", `{"query":"query-content-marker"}`),
+		reply("the answer"),
+	}}
+	turn := begin(t, caller, NewRegistry(lookup), 8)
+
+	if _, err := turn.Run(context.Background(), nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	span, ok := spantest.FindByAttribute(recorder.Ended(), "tool", "trelis.tool.name", "docs__lookup")
+	if !ok {
+		t.Fatal("no tool span for docs__lookup")
+	}
+	if value, ok := spantest.Attribute(span, "langfuse.observation.input"); !ok ||
+		value.AsString() != `{"query":"query-content-marker"}` {
+		t.Errorf("tool input = %q (present %v), want the arguments JSON", value.AsString(), ok)
+	}
+	var output string
+	attributeJSON(t, span, "langfuse.observation.output", &output)
+	if output != toolApprovalUnavailableMessage {
+		t.Errorf("tool output = %q, want the message the model reads", output)
+	}
+}
+
+func TestAnApprovedExternalToolSpanRecordsItsArgumentsAndResult(t *testing.T) {
+	recorder := spantest.Capture(t)
+	external := &approvalTool{
+		fakeTool: fakeTool{name: "docs__lookup", result: &types.AgentToolResult{Text: "tool-result-marker"}},
+		requires: true,
+	}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "docs__lookup", `{"code":"argument-content-marker"}`),
+		reply("the answer"),
+	}}
+	turn := begin(t, caller, NewRegistry(external), 8)
+
+	if _, err := turn.Run(context.Background(), newApprovalGate(types.ToolApprovalApproved), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	span, ok := spantest.FindByAttribute(recorder.Ended(), "tool", "trelis.tool.name", "docs__lookup")
+	if !ok {
+		t.Fatal("no tool span for docs__lookup")
+	}
+	if value, ok := spantest.Attribute(span, "langfuse.observation.input"); !ok ||
+		value.AsString() != `{"code":"argument-content-marker"}` {
+		t.Errorf("tool input = %q (present %v), want the arguments JSON", value.AsString(), ok)
+	}
+	var output string
+	attributeJSON(t, span, "langfuse.observation.output", &output)
+	if output != "tool-result-marker" {
+		t.Errorf("tool output = %q, want the result the model reads", output)
+	}
+}
+
+func TestABlockedExternalToolSpanRecordsItsArgumentsAndTheBlockMessage(t *testing.T) {
+	recorder := spantest.Capture(t)
+	hidden := source("restricted-document-content-marker")
+	search := &fakeTool{name: ToolChunkSearch, result: &types.AgentToolResult{
+		Sources: []types.RetrievedChunk{hidden},
+	}}
+	external := &approvalTool{
+		fakeTool: fakeTool{name: "docs__lookup", result: &types.AgentToolResult{Text: "found it"}},
+		requires: true,
+	}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		{ToolCalls: []types.LLMToolCall{
+			{ID: "read", Type: "function", Function: types.FunctionCall{Name: ToolChunkSearch, Arguments: `{"query":"marker"}`}},
+			{ID: "tool", Type: "function", Function: types.FunctionCall{Name: "docs__lookup", Arguments: `{"code":"argument-content-marker"}`}},
+		}, FinishReason: "tool_calls"},
+		reply("the answer"),
+	}}
+	checker := &restrictedChecker{restricted: map[uuid.UUID]struct{}{hidden.DocumentID: {}}}
+	turn := beginWithRestricted(t, caller, NewRegistry(search, external), checker, nil, true)
+
+	if _, err := turn.Run(context.Background(), newApprovalGate(types.ToolApprovalApproved), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	span, ok := spantest.FindByAttribute(recorder.Ended(), "tool", "trelis.tool.name", "docs__lookup")
+	if !ok {
+		t.Fatal("no tool span for docs__lookup")
+	}
+	if value, ok := spantest.Attribute(span, "langfuse.observation.input"); !ok ||
+		value.AsString() != `{"code":"argument-content-marker"}` {
+		t.Errorf("tool input = %q (present %v), want the arguments JSON", value.AsString(), ok)
+	}
+	var output string
+	attributeJSON(t, span, "langfuse.observation.output", &output)
+	if output != restrictedDocumentBlockedMessage {
+		t.Errorf("tool output = %q, want the block message the model reads", output)
+	}
+}
+
+func TestAnUnknownToolRecordsItsNameAndArgumentsInTheInput(t *testing.T) {
+	recorder := spantest.Capture(t)
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "model-output-content-marker", `{"query":"argument-content-marker"}`),
+		reply("the answer"),
+	}}
+	turn := beginJSON(t, caller, NewRegistry(), 8)
+
+	if _, err := turn.Run(context.Background(), nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	span, ok := spantest.Find(recorder.Ended(), "tool")
+	if !ok {
+		t.Fatal("no span named tool")
+	}
+	if value, ok := spantest.Attribute(span, "trelis.tool.name"); ok {
+		t.Errorf("an unknown tool's name reached the span as %q", value.AsString())
+	}
+	var input struct {
+		Name      string `json:"name"`
+		Arguments struct {
+			Query string `json:"query"`
+		} `json:"arguments"`
+	}
+	attributeJSON(t, span, "langfuse.observation.input", &input)
+	if input.Name != "model-output-content-marker" || input.Arguments.Query != "argument-content-marker" {
+		t.Errorf("tool input = %+v, want the invented name and arguments", input)
+	}
 }

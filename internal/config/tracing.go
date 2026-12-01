@@ -30,6 +30,15 @@ type Tracing struct {
 	ServiceName string `mapstructure:"service_name"`
 	// SampleRatio is the head-sampling ratio for root spans, from 0 to 1.
 	SampleRatio float64 `mapstructure:"sample_ratio"`
+	// CaptureContent records prompts, completions and tool input/output on a
+	// span, so whoever can read the tracing backend can read every Document,
+	// Restricted ones included (ADR-0017). It only matters while Enabled is
+	// true. Default true.
+	CaptureContent bool `mapstructure:"capture_content"`
+	// MaxContentBytes is the most bytes kept of one content attribute; the
+	// rest is cut at a UTF-8 boundary and ends with the number of bytes cut.
+	// Default 262144; at least 1024 so the suffix fits.
+	MaxContentBytes int `mapstructure:"max_content_bytes"`
 	// PublicKey and SecretKey are the Langfuse credentials read from
 	// TRELIS_TRACING_PUBLIC_KEY and TRELIS_TRACING_SECRET_KEY. They are never
 	// read from YAML and never logged.
@@ -52,6 +61,12 @@ func (t Tracing) validate() []error {
 	}
 	if strings.TrimSpace(t.ServiceName) == "" {
 		errs = append(errs, fmt.Errorf("tracing.service_name must not be blank"))
+	}
+	// The truncation suffix carries a byte count, so a tiny limit could not
+	// say how much was cut; 1024 leaves room for it and a useful prefix.
+	if t.MaxContentBytes < 1024 {
+		errs = append(errs, fmt.Errorf(
+			"tracing.max_content_bytes must be at least 1024, got %d", t.MaxContentBytes))
 	}
 	if t.Endpoint != "" {
 		errs = append(errs, validateTracingEndpoint(t.Endpoint)...)

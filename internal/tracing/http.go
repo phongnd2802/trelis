@@ -9,6 +9,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/phongnd2802/trelis/internal/buildinfo"
 	"github.com/phongnd2802/trelis/internal/prompts"
@@ -18,6 +19,23 @@ import (
 // sanitized copy, so the inner handler can hand the router the original while
 // keeping otelhttp's span context.
 type originalRequestKey struct{}
+
+// requestSpanKey carries the HTTP middleware's server span. The service
+// layer reads it to reach the request's root observation even while a child
+// answer span is active.
+type requestSpanKey struct{}
+
+// RequestSpan returns the HTTP request's server span that HTTPMiddleware
+// stored in ctx. When ctx carries none — a unit test without the middleware,
+// or tracing disabled — it returns a non-recording span, so callers write
+// nothing. It never falls back to SpanFromContext: the answer's own span is
+// usually the active one there.
+func RequestSpan(ctx context.Context) trace.Span {
+	if span, ok := ctx.Value(requestSpanKey{}).(trace.Span); ok && span != nil {
+		return span
+	}
+	return noop.Span{}
+}
 
 // HTTPMiddleware wraps the router so every request is a server span. It is
 // installed as the router's first middleware, so it must be a chi-compatible
@@ -44,11 +62,14 @@ func HTTPMiddleware(next http.Handler) http.Handler {
 			)
 		}
 		original, ok := r.Context().Value(originalRequestKey{}).(*http.Request)
+		// Hand the server span to the service layer: an answer's own span is
+		// active while it runs, so SpanFromContext would not find the request's.
+		requestCtx := context.WithValue(r.Context(), requestSpanKey{}, trace.SpanFromContext(r.Context()))
 		if !ok {
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(requestCtx))
 			return
 		}
-		next.ServeHTTP(w, original.WithContext(r.Context()))
+		next.ServeHTTP(w, original.WithContext(requestCtx))
 	}), "",
 		otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator()),
 		otelhttp.WithFilter(traceRequest),
