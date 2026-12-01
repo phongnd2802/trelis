@@ -1,0 +1,11 @@
+name: hyde
+role: chat
+description: Hypothetical Answer passage for dense retrieval
+variables: [query]
+system: >-
+  Write one short passage, as it would appear in a document, that answers the question.
+  Write the passage in the language of the question.
+  Output only the passage, with no explanation, labels or quotation marks.
+  It is fine for the passage to contain plausible but unverified details.
+user: |-
+  {{.query}}

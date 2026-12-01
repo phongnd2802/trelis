@@ -463,8 +463,12 @@ func (s *answerService) Answer(ctx context.Context, req *types.AnswerRequest) (r
 		trace        = retrieved.Trace
 	)
 	if len(retrieved.Results) > 0 {
+		turns, err := answerTurns(retrieved.Query, retrieved.Results)
+		if err != nil {
+			return nil, fmt.Errorf("build pipeline answer prompt: %w", err)
+		}
 		start := time.Now()
-		reply, err := s.generator.Generate(ctx, answerTurns(retrieved.Query, retrieved.Results))
+		reply, err := s.generator.Generate(ctx, turns)
 		duration := time.Since(start)
 		if err != nil {
 			return nil, fmt.Errorf("generate pipeline answer: %w", err)

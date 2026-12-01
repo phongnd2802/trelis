@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/types"
 )
 
@@ -98,9 +99,16 @@ func TestCompactTurnsCarriesTheOlderTurnsOldestFirst(t *testing.T) {
 		{Seq: 1, Question: "first", Answer: strings.Repeat("a", types.ConversationAnswerMaxRunes+10)},
 		{Seq: 2, Question: "second", Answer: "short"},
 	}
-	turns := compactTurns(older)
+	turns, err := compactTurns(older)
+	if err != nil {
+		t.Fatalf("compactTurns: %v", err)
+	}
+	system, _, err := prompts.Render(promptCompact, map[string]any{"history": promptHistory(older)})
+	if err != nil {
+		t.Fatalf("render the compact prompt: %v", err)
+	}
 
-	if len(turns) != 2 || turns[0].Role != types.ChatRoleSystem || turns[0].Content != compactSystemPrompt {
+	if len(turns) != 2 || turns[0].Role != types.ChatRoleSystem || turns[0].Content != system {
 		t.Fatalf("compact turns = %+v, want the system prompt", turns)
 	}
 	user := turns[1].Content

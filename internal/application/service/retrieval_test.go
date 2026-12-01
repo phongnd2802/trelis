@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -1909,7 +1910,12 @@ func TestRetrieveCompactsOlderTurnsWhenTheHistoryExceedsTheBudget(t *testing.T) 
 		t.Errorf("rewrite prompt %q does not carry only the kept turn", rewritePrompt)
 	}
 
-	if chat.allTurns[0][0].Content != compactSystemPrompt {
+	older, _ := splitHistory(compactionHistory(), 1000)
+	compactionSystem, _, err := prompts.Render(promptCompact, map[string]any{"history": promptHistory(older)})
+	if err != nil {
+		t.Fatalf("render the compact prompt: %v", err)
+	}
+	if chat.allTurns[0][0].Content != compactionSystem {
 		t.Errorf("compaction system prompt = %q, want the compaction prompt", chat.allTurns[0][0].Content)
 	}
 	if chunks.bm25Query != "rewritten query" {

@@ -136,6 +136,16 @@ _Avoid_: Plugin, integration, MCP tool (when meaning only outside ones)
 A Principal's yes or no to one External Tool call, given before the call runs.
 _Avoid_: Confirmation, consent
 
+### Prompts
+
+**Prompt Version**:
+The first 8 hex characters of the sha256 over one prompt's parsed name, system, user and variables, so a comment or formatting edit leaves it unchanged and a text edit changes it.
+_Avoid_: Prompt revision, prompt hash
+
+**Prompt Set Version**:
+The hash over the sorted (prompt, Prompt Version) pairs of every prompt in the build, logged once at startup.
+_Avoid_: Model version, prompt revision
+
 ### Corpora and evaluation
 
 **Corpus**:

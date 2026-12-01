@@ -16,10 +16,21 @@ import (
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/logger"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
+
+// The embedded prompts an Agent Answer renders.
+const (
+	promptAgent         = "agent"
+	promptAgentMaxSteps = "agent_max_steps"
+)
+
+// renderPrompt renders one embedded prompt. A test replaces it to force a
+// render error; the embedded set is validated at startup.
+var renderPrompt = prompts.Render
 
 // historyCitationMarker matches the citation form the prompts produce — one
 // to three digits, optionally repeated back to back, such as [2] or [1][3] —
@@ -115,6 +126,17 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 	if e.chat == nil {
 		return nil, errors.New("agent answer: no chat model")
 	}
+	summary := ""
+	if history != nil {
+		summary = history.Summary
+	}
+	system, user, err := renderPrompt(promptAgent, map[string]any{
+		"summary": summary,
+		"query":   req.Query,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("agent answer: %w", err)
+	}
 	registry, release := e.toolRegistry()
 	t := &turn{
 		engine:                e,
@@ -124,13 +146,13 @@ func (e *Engine) Begin(ctx context.Context, req *types.AnswerRequest,
 		offerApprovalRequired: offerApprovalRequired,
 		markers:               make(map[uuid.UUID]int),
 		messages: []types.ChatMessage{
-			{Role: types.ChatRoleSystem, Content: agentSystemPrompt},
+			{Role: types.ChatRoleSystem, Content: system},
 		},
 	}
 	if history != nil {
 		t.addHistory(history)
 	}
-	t.messages = append(t.messages, types.ChatMessage{Role: types.ChatRoleUser, Content: req.Query})
+	t.messages = append(t.messages, types.ChatMessage{Role: types.ChatRoleUser, Content: user})
 	if err := t.blockOnRestrictedDocuments(ctx, historySourceDocumentIDs(t.req.History)); err != nil {
 		t.releaseTools()
 		return nil, err
@@ -158,13 +180,11 @@ func (e *Engine) toolRegistry() (*Registry, func()) {
 }
 
 // addHistory puts the prepared Conversation History into the chat messages:
-// the summary after the system prompt, then each kept turn as its question and
-// answer, oldest first. The compaction step and its usage come first in the
-// answer's trace and usage, because the call ran before the first chat step.
+// each kept turn as its question and answer, oldest first. The summary is
+// already part of the rendered system message. The compaction step and its
+// usage come first in the answer's trace and usage, because the call ran
+// before the first chat step.
 func (t *turn) addHistory(history *types.CompactedHistory) {
-	if history.Summary != "" {
-		t.messages[0].Content += "\n\nSummary of the earlier conversation: " + history.Summary
-	}
 	for _, earlier := range history.Turns {
 		t.messages = append(t.messages,
 			types.ChatMessage{Role: types.ChatRoleUser, Content: earlier.Question},
@@ -309,9 +329,13 @@ func (t *turn) Run(ctx context.Context, gate interfaces.ToolApprovalGate,
 			}
 		}
 		if t.step >= t.engine.maxSteps {
+			_, instruction, err := renderPrompt(promptAgentMaxSteps, nil)
+			if err != nil {
+				return nil, fmt.Errorf("agent answer: %w", err)
+			}
 			t.messages = append(t.messages, types.ChatMessage{
 				Role:    types.ChatRoleUser,
-				Content: maxStepsAnswerInstruction,
+				Content: instruction,
 			})
 			if err := t.call(ctx, false); err != nil {
 				return nil, err

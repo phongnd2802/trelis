@@ -54,6 +54,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/models/rerank"
 	"github.com/phongnd2802/trelis/internal/parser"
 	"github.com/phongnd2802/trelis/internal/parser/docling"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/router"
 	"github.com/phongnd2802/trelis/internal/secrets"
 	"github.com/phongnd2802/trelis/internal/tracing"
@@ -232,6 +233,14 @@ func run(configPath string, args []string) (err error) {
 	// After the first signal, restore default handling so a second one
 	// force-quits instead of waiting out the drain.
 	go func() { <-ctx.Done(); stop() }()
+
+	// The prompts are validated before anything sends one: an invalid set must
+	// stop the service rather than reach a model with a missing variable.
+	registry, err := prompts.Load()
+	if err != nil {
+		return err
+	}
+	logger.Ctx(ctx).Info("prompts loaded", zap.String("prompt_set_version", registry.SetVersion()))
 
 	pool, err := db.Open(ctx, cfg.Postgres.DSN())
 	if err != nil {

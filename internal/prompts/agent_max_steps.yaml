@@ -1,0 +1,7 @@
+name: agent_max_steps
+role: chat
+description: Final user message when the agent step limit is reached
+variables: []
+user: >-
+  You have reached the tool call limit.
+  Answer the question now using only the sources the tools already returned, and cite them with their source numbers.

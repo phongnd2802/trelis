@@ -1,0 +1,1 @@
+Split the question into 2 to 4 self-contained sub-questions that together cover what it needs. Each sub-question must be answerable from one source on its own. Write the sub-questions in the language of the question. Output only a JSON array of strings, with no explanation, labels or code fence.

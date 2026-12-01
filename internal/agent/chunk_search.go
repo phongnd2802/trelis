@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -14,24 +15,25 @@ import (
 // can read.
 const ToolChunkSearch = "chunk_search"
 
+// promptChunkSearch is the embedded prompt that describes the tool.
+const promptChunkSearch = "chunk_search"
+
 // chunkSearchTool searches the caller's readable Documents with the answer
 // request's retrieval settings.
 type chunkSearchTool struct {
-	retrieval interfaces.RetrievalService
+	retrieval   interfaces.RetrievalService
+	description string
 }
 
 // NewChunkSearchTool returns the chunk_search tool over retrieval.
 func NewChunkSearchTool(retrieval interfaces.RetrievalService) interfaces.AgentTool {
-	return &chunkSearchTool{retrieval: retrieval}
+	description, _ := prompts.MustRender(promptChunkSearch, nil)
+	return &chunkSearchTool{retrieval: retrieval, description: description}
 }
 
 func (t *chunkSearchTool) Name() string { return ToolChunkSearch }
 
-func (t *chunkSearchTool) Description() string {
-	return "Search the Documents the caller can read for Chunks matching a query. " +
-		"Returns the best-ranked Chunks as numbered sources, each naming its document_id, " +
-		"which document_read can expand into the Document's consecutive Chunks."
-}
+func (t *chunkSearchTool) Description() string { return t.description }
 
 func (t *chunkSearchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
