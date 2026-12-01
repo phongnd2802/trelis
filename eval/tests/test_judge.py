@@ -12,7 +12,7 @@ API_KEY = "judge-key-never-logged"
 MODEL = "judge-model"
 
 
-def make_judge(handler, *, sleeps=None, max_attempts=3):
+def make_judge(handler, *, sleeps=None, max_attempts=3, params=None):
     def sleep(seconds):
         if sleeps is not None:
             sleeps.append(seconds)
@@ -21,6 +21,7 @@ def make_judge(handler, *, sleeps=None, max_attempts=3):
         BASE_URL,
         API_KEY,
         MODEL,
+        params=params,
         transport=httpx.MockTransport(handler),
         max_attempts=max_attempts,
         sleep=sleep,
@@ -201,6 +202,35 @@ def test_a_non_json_success_body_is_a_judge_error_with_the_reply_text():
 
     assert "not JSON" in str(caught.value)
     assert "<html>not json</html>" in str(caught.value)
+
+
+def test_a_spec_params_mapping_replaces_the_temperature_and_adds_its_fields():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=chat_reply("same answer"))
+
+    with make_judge(handler, params={"temperature": 0, "seed": 7}) as judge:
+        judge.complete("Compare these answers.")
+
+    assert seen["body"] == {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Compare these answers."}],
+        "temperature": 0,
+        "seed": 7,
+    }
+
+
+def test_params_must_be_a_mapping():
+    with pytest.raises(ValueError, match="mapping"):
+        JudgeClient(BASE_URL, API_KEY, MODEL, params=["temperature"])
+
+
+@pytest.mark.parametrize("key", ["model", "messages"])
+def test_params_must_not_override_the_body_owned_fields(key):
+    with pytest.raises(ValueError, match=key):
+        JudgeClient(BASE_URL, API_KEY, MODEL, params={key: "someone-else"})
 
 
 def test_a_judge_requires_a_key_a_model_and_at_least_one_attempt():

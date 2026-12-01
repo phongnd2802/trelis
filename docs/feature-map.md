@@ -12,6 +12,6 @@ Status: **done** (built, tested, reachable), **partial** (code exists but nothin
 - [Model clients](features/model-clients.md): the chat, embedding and rerank roles, their protocols and the fake provider for tests.
 - [HTTP API and developer surface](features/http-api.md): probes, graceful shutdown, the response envelope and errors, Swagger, request logging.
 - [Frontend](features/frontend.md): the web app under `web/`.
-- [Eval harness](features/eval-harness.md): the Python harness under `eval/`: Benchmark Corpus, Golden Sets, Ablation Runs, the record/replay proxy, the smoke eval and gate, baselines, the Ablation Matrix report, Graders, calibration, Leakage.
+- [Eval harness](features/eval-harness.md): the Python harness under `eval/`: Benchmark Corpus, Golden Sets, Ablation Runs, the record/replay proxy, the smoke eval and gate, baselines, the Ablation Matrix report, Graders, versioned Judge Specs and their Judge Fingerprints, per-fingerprint Calibration, Leakage.
 - [Platform](features/platform.md): config, logging, Postgres and migrations, the local stack, CI, integration tests, tracing.
 - [Planned areas](features/planned.md): one line per roadmap milestone and the issues still open in it.

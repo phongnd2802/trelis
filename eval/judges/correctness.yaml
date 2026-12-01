@@ -1,0 +1,11 @@
+name: correctness
+major: 1
+model: qwen3.8-flash
+params: {temperature: 0}
+parser: verdict-v1
+prompt: |-
+  You check whether a candidate answer says the same thing as the expected answer.
+  Question: {question}
+  Expected answer: {expected_answer}
+  Candidate answer: {answer}
+  Reply with JSON only, no prose and no code fence, in this shape: {{"correct": true, "rationale": "one short sentence"}}; set correct to false when the answers disagree.

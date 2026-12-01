@@ -6,6 +6,7 @@ import json
 import os
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from calibration_fixtures import (
@@ -22,8 +23,14 @@ from calibration_fixtures import (
     not_applicable,
     ok,
 )
+from fakes import VERSION
 
-from trelis_eval.ablation_run import QuestionStatus
+from trelis_eval.ablation_run import (
+    QuestionStatus,
+    file_sha256,
+    load_ablation_run,
+    write_ablation_run,
+)
 from trelis_eval.calibration import (
     LabelEntry,
     LabelFileError,
@@ -33,11 +40,15 @@ from trelis_eval.calibration import (
     check_resume,
     cohens_kappa,
     eligible_questions,
+    load_calibration,
     load_label_file,
     new_label_file,
     sample_questions,
+    store_calibration,
     write_label_file,
 )
+from trelis_eval.graders import judge_grader_names
+from trelis_eval.judge_specs import JudgeSpecError, default_judge_specs
 
 
 def write_and_load_label_file(tmp_path, run_file, labels, **kwargs):
@@ -417,3 +428,209 @@ def test_check_resume_rejects_a_changed_run_size_or_seed():
         check_resume(label_file, run_file, LabelSample(size=59, seed=1))
     with pytest.raises(LabelFileError, match="seed"):
         check_resume(label_file, run_file, LabelSample(size=60, seed=2))
+
+
+# Stored calibration
+
+
+def store_inputs(
+    tmp_path,
+    *,
+    judge_model="qwen3.8-flash",
+    grader_versions=None,
+    fingerprints=None,
+    labels_sha256=None,
+):
+    """Write one answer run and its label file, as `calibrate store` reads them."""
+    questions = [
+        answer_question(f"q{index}", grades={"faithfulness": ok(float(index % 2 == 0))})
+        for index in range(4)
+    ]
+    run_file = answer_run_file(
+        questions,
+        judge_model=judge_model,
+        grader_versions=grader_versions or {"faithfulness": 2},
+        grader_fingerprints=fingerprints,
+        server=VERSION,
+    )
+    run_path = tmp_path / "run.jsonl"
+    write_ablation_run(run_path, run_file)
+    loaded = load_ablation_run(run_path)
+    label_file = make_label_file(
+        loaded,
+        {f"q{index}": {"faithfulness": index % 2 == 0} for index in range(4)},
+        graders=("faithfulness",),
+        run_path=str(run_path),
+    )
+    if labels_sha256 is not None:
+        label_file = replace(label_file, run=replace(label_file.run, sha256=labels_sha256))
+    labels_path = tmp_path / "labels.jsonl"
+    write_label_file(labels_path, label_file)
+    return labels_path, run_path, tmp_path / "calibration.jsonl"
+
+
+def test_store_calibration_infers_the_current_fingerprint_from_model_and_major(tmp_path):
+    labels, run_path, calibration_path = store_inputs(tmp_path)
+
+    store_calibration(labels, calibration_path)
+
+    [entry] = load_calibration(calibration_path)
+    spec = default_judge_specs()["faithfulness"]
+    assert entry.grader == "faithfulness"
+    assert entry.major == 2
+    assert entry.fingerprint == spec.fingerprint
+    assert entry.model == spec.model
+    assert entry.inferred is True
+    assert entry.n == 4
+    assert entry.agreement == pytest.approx(1.0)
+    assert entry.accuracy == entry.agreement
+    assert entry.accuracy_ci == entry.agreement_ci
+    assert entry.kappa == pytest.approx(1.0)
+    assert entry.labels.path == str(labels)
+    assert entry.run.path == str(run_path)
+    assert entry.run.sha256 == file_sha256(run_path)
+    assert entry.recorded_at
+
+
+def test_store_calibration_uses_the_run_fingerprint_when_it_has_one(tmp_path):
+    labels, _, calibration_path = store_inputs(
+        tmp_path, fingerprints={"faithfulness": "abc123abc123"}
+    )
+
+    store_calibration(labels, calibration_path)
+
+    [entry] = load_calibration(calibration_path)
+    assert entry.fingerprint == "abc123abc123"
+    assert entry.major == 2
+    assert entry.inferred is False
+
+
+def test_store_calibration_resolves_a_missing_judge_model_from_one_fingerprint(tmp_path):
+    labels, _, calibration_path = store_inputs(
+        tmp_path,
+        judge_model=None,
+        fingerprints={"faithfulness": default_judge_specs()["faithfulness"].fingerprint},
+    )
+
+    store_calibration(labels, calibration_path)
+
+    [entry] = load_calibration(calibration_path)
+    assert entry.model == default_judge_specs()["faithfulness"].model
+
+
+def test_store_calibration_refuses_a_fingerprint_it_cannot_resolve_to_one_model(tmp_path):
+    labels, _, calibration_path = store_inputs(
+        tmp_path, judge_model=None, fingerprints={"faithfulness": "abc123abc123"}
+    )
+
+    with pytest.raises(ValueError, match="names no judge_model"):
+        store_calibration(labels, calibration_path)
+
+
+def test_store_calibration_accepts_a_label_file_for_the_pre_regrade_digest(tmp_path):
+    labels_path, run_path, calibration_path = store_inputs(tmp_path)
+    original_sha256 = "a" * 64
+    loaded = load_ablation_run(run_path)
+    regraded = replace(
+        loaded,
+        regraded_at=CLOCK,
+        regraded_from="original.jsonl",
+        regraded_from_sha256=original_sha256,
+    )
+    write_ablation_run(run_path, regraded)
+    loaded = load_ablation_run(run_path)
+    header = json.loads(labels_path.read_text(encoding="utf-8").splitlines()[0])
+    header["run"]["sha256"] = original_sha256
+    lines = labels_path.read_text(encoding="utf-8").splitlines()
+    labels_path.write_text(
+        json.dumps(header) + "\n" + "\n".join(lines[1:]) + "\n", encoding="utf-8"
+    )
+
+    store_calibration(labels_path, calibration_path)
+
+    [entry] = load_calibration(calibration_path)
+    assert entry.run.sha256 == loaded.sha256
+    assert entry.fingerprint == default_judge_specs()["faithfulness"].fingerprint
+
+
+def test_store_calibration_refuses_when_the_judge_specs_are_not_pinned(tmp_path, monkeypatch):
+    labels, _, calibration_path = store_inputs(tmp_path)
+
+    def refuse():
+        raise JudgeSpecError("gpt-4o is not pinned")
+
+    monkeypatch.setattr("trelis_eval.calibration.default_judge_specs", refuse)
+
+    with pytest.raises(JudgeSpecError, match="not pinned"):
+        store_calibration(labels, calibration_path)
+
+    assert not calibration_path.exists()
+
+
+def test_load_calibration_rejects_a_blank_line(tmp_path):
+    _, _, calibration_path = store_inputs(tmp_path)
+    store_calibration(tmp_path / "labels.jsonl", calibration_path)
+    calibration_path.write_text(
+        calibration_path.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="blank line"):
+        load_calibration(calibration_path)
+
+
+def test_load_calibration_rejects_a_duplicate_entry(tmp_path):
+    _, _, calibration_path = store_inputs(tmp_path)
+    store_calibration(tmp_path / "labels.jsonl", calibration_path)
+    line = calibration_path.read_text(encoding="utf-8").strip()
+    calibration_path.write_text(line + "\n" + line + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate calibration"):
+        load_calibration(calibration_path)
+
+
+@pytest.mark.parametrize(
+    ("judge_model", "grader_versions", "match"),
+    [
+        ("another-judge", {"faithfulness": 2}, "another-judge"),
+        ("qwen3.8-flash", {"faithfulness": 1}, "version 1"),
+    ],
+)
+def test_store_calibration_refuses_an_older_run_it_cannot_attribute(
+    tmp_path, judge_model, grader_versions, match
+):
+    labels, _, calibration_path = store_inputs(
+        tmp_path, judge_model=judge_model, grader_versions=grader_versions
+    )
+
+    with pytest.raises(ValueError, match=match) as caught:
+        store_calibration(labels, calibration_path)
+
+    message = str(caught.value)
+    assert "faithfulness" in message
+    assert default_judge_specs()["faithfulness"].fingerprint in message
+    assert not calibration_path.exists()
+
+
+def test_store_calibration_refuses_a_label_file_for_another_run_digest(tmp_path):
+    labels, _, calibration_path = store_inputs(tmp_path, labels_sha256="f" * 64)
+
+    with pytest.raises(ValueError, match="different results file"):
+        store_calibration(labels, calibration_path)
+
+
+def test_store_calibration_upserts_one_entry_for_the_same_labels(tmp_path):
+    labels, _, calibration_path = store_inputs(tmp_path)
+
+    store_calibration(labels, calibration_path)
+    store_calibration(labels, calibration_path)
+
+    assert len(load_calibration(calibration_path)) == 1
+    assert len(calibration_path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_the_committed_calibration_file_loads_for_every_grader():
+    path = Path(__file__).resolve().parents[1] / "judges" / "calibration.jsonl"
+
+    entries = load_calibration(path)
+
+    assert {entry.grader for entry in entries} == set(judge_grader_names())

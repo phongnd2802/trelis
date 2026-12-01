@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 import httpx
@@ -21,6 +21,8 @@ MAX_ATTEMPTS = 3
 _BASE_DELAY = 0.5
 _MAX_DELAY = 10.0
 _MAX_RETRY_AFTER = 60.0
+JUDGE_BODY_FIELDS = frozenset({"model", "messages"})
+"""The request-body fields a Judge Spec's parameters must not override."""
 
 
 class Judge(Protocol):
@@ -48,6 +50,7 @@ class JudgeClient:
         api_key: str,
         model: str,
         *,
+        params: Mapping[str, Any] | None = None,
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 60.0,
@@ -62,6 +65,7 @@ class JudgeClient:
             raise ValueError(f"a judge needs at least one attempt, got {max_attempts!r}")
         if client is not None and transport is not None:
             raise ValueError("pass either an httpx.Client or a transport, not both")
+        self._params = _request_params(params)
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._max_attempts = max_attempts
@@ -98,7 +102,7 @@ class JudgeClient:
                     json={
                         "model": self._model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0,
+                        **self._params,
                     },
                 )
             except httpx.TransportError as exc:
@@ -135,6 +139,19 @@ class JudgeClient:
 
         assert last_error is not None
         raise last_error
+
+
+def _request_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return the request-body parameters, defaulting to the historical body."""
+    if params is None:
+        return {"temperature": 0}
+    if not isinstance(params, Mapping):
+        raise ValueError(f"judge params must be a mapping, got {type(params).__name__}")
+    result = dict(params)
+    forbidden = sorted(JUDGE_BODY_FIELDS & set(result))
+    if forbidden:
+        raise ValueError(f"judge params must not set {forbidden[0]!r}")
+    return result
 
 
 def _retryable(status_code: int) -> bool:

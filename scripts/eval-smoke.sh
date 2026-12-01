@@ -27,7 +27,8 @@
 # record needs the chat and judge providers in .local/models.env and
 # .local/eval.env (the same files `make dev` and scripts/eval-stack.sh use) and
 # is run by a human. replay needs no provider key: it sets dummy keys and
-# reads the chat and judge model names from the recorded fixtures.
+# reads the chat model from the recorded fixtures; the judge model comes from
+# the Judge Specs in eval/judges.
 #
 # Needs `make dev-up` for Postgres, Temporal and object storage, plus `jq`.
 # Logs and pids live in .scratch/eval-smoke/.
@@ -186,7 +187,6 @@ if [ "$mode" = record ]; then
   }
   require_record_var TRELIS_MODELS_CHAT_MODEL "the chat model"
   require_record_var TRELIS_MODELS_CHAT_API_KEY "the chat provider key"
-  require_record_var TRELIS_EVAL_JUDGE_MODEL "the judge model"
   require_record_var TRELIS_EVAL_JUDGE_API_KEY "the judge provider key"
   if [ -z "$chat_upstream" ]; then
     echo "eval-smoke.sh: record needs the chat provider in EVAL_CHAT_UPSTREAM or TRELIS_MODELS_CHAT_BASE_URL" >&2
@@ -209,12 +209,10 @@ fixture_json=$(eval/.venv/bin/trelis-eval proxy fixtures --json --fixtures "$fix
 
 if [ "$mode" = record ]; then
   chat_model=$TRELIS_MODELS_CHAT_MODEL
-  judge_model=$TRELIS_EVAL_JUDGE_MODEL
   chat_key=$TRELIS_MODELS_CHAT_API_KEY
   judge_key=$TRELIS_EVAL_JUDGE_API_KEY
 else
   chat_model=$(fixture_model chat smoke-chat)
-  judge_model=$(fixture_model judge smoke-judge)
   chat_key=smoke-replay
   judge_key=smoke-replay
 fi
@@ -271,7 +269,6 @@ fi
 export TRELIS_BASE_URL="$base_url"
 export TRELIS_EVAL_MODEL_MODE="$mode"
 export TRELIS_EVAL_JUDGE_BASE_URL="http://$proxy_addr/judge"
-export TRELIS_EVAL_JUDGE_MODEL="$judge_model"
 export TRELIS_EVAL_JUDGE_API_KEY="$judge_key"
 
 uv run --project eval trelis-eval multihop fetch

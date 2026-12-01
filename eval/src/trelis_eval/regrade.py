@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -44,6 +45,9 @@ from .graders import (
     validate_grader_names,
 )
 from .judge import Judge
+
+if TYPE_CHECKING:
+    from .judge_specs import JudgeSpec
 
 SOURCE_GRADERS = frozenset({FAITHFULNESS, CITATION_PRECISION})
 """The Graders that read the cited Chunks, so a regrade must fetch them."""
@@ -150,10 +154,11 @@ def required_grader_names(
 def regrade_targets(
     targets: Sequence[RegradeTarget],
     graders: Sequence[str] | None,
-    judge: Judge | None,
+    judge: Judge | Mapping[str, Judge] | None,
     fetch_chunk: Callable[[str], Chunk],
     *,
     judge_model: str | None,
+    specs: Mapping[str, JudgeSpec] | None = None,
     concurrency: int = 1,
 ) -> list[RegradeOutcome]:
     """Re-grade and write every target, returning one outcome per results file."""
@@ -161,7 +166,7 @@ def regrade_targets(
     for target in targets:
         names = target.grader_names(graders)
         try:
-            built = build_graders(names, judge)
+            built = build_graders(names, judge, specs=specs)
         except ValueError as exc:
             raise ValueError(f"{target.path}: {exc}") from exc
         try:
@@ -239,6 +244,10 @@ def regrade_answer_run(
     all_names = tuple(dict.fromkeys((*run.graders, *names)))
     grader_versions = {name: run.grader_version(name) for name in all_names}
     grader_versions.update({grader.name: grader.version for grader in graders})
+    grader_fingerprints = dict(run.grader_fingerprints)
+    grader_fingerprints.update(
+        {grader.name: grader.fingerprint for grader in graders if grader.fingerprint is not None}
+    )
     summary = replace(
         run.summary,
         grades={name: GradeSummary.from_questions(name, questions) for name in all_names},
@@ -256,6 +265,7 @@ def regrade_answer_run(
             judge_model=judge_model if judge_model is not None else run.judge_model,
             graders=all_names,
             grader_versions=grader_versions,
+            grader_fingerprints=grader_fingerprints,
         ),
         regraded_at=now(),
         regraded_from=regraded_from,

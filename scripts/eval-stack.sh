@@ -49,7 +49,7 @@
 #                            .local/eval.env before `up`). `up` then prints the
 #                            TRELIS_EVAL_JUDGE_BASE_URL the harness must use;
 #                            the harness still sends TRELIS_EVAL_JUDGE_API_KEY.
-#   TRELIS_EVAL_JUDGE_MODEL  the judge model `up` reports for --judge
+#                            The judge model comes from the Judge Specs in eval/judges.
 #   TRELIS_MODELS_<ROLE>_MODEL  the model Trelis will send for a routed role;
 #                            `up` reports it, falling back to that role's
 #                            `model:` under `models:` in config/trelis.yaml
@@ -114,11 +114,12 @@ wait_for() {
 # role_model <role> prints the model Trelis will send for one role:
 # TRELIS_MODELS_<ROLE>_MODEL when the environment names one, otherwise the
 # role's `model:` under `models:` in config/trelis.yaml, otherwise nothing.
+# The harness's judge is not a Trelis role, so its model comes from the
+# committed eval/judges specs.
 role_model() {
   local name value
   if [ "$1" = judge ]; then
-    # The harness's judge, not the service's models.judge role.
-    printf '%s\n' "${TRELIS_EVAL_JUDGE_MODEL:-}"
+    judge_spec_models
     return
   fi
   name="TRELIS_MODELS_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')_MODEL"
@@ -128,6 +129,17 @@ role_model() {
   else
     configured_model "$1"
   fi
+}
+
+# judge_spec_models prints the distinct judge models the committed Judge Specs
+# name, comma-separated; one line of output is the normal case. It asks the
+# harness rather than parsing YAML.
+judge_spec_models() {
+  eval/.venv/bin/python -I -c '
+from trelis_eval.judge_specs import default_judge_specs
+
+print(", ".join(sorted({spec.model for spec in default_judge_specs().values()})))
+'
 }
 
 # configured_model <role> prints models.<role>.model from config/trelis.yaml,

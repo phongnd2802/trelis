@@ -9,8 +9,9 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -46,9 +47,11 @@ from .calibration import (
     DEFAULT_SAMPLE_SIZE,
     LabelSample,
     check_resume,
+    load_calibration,
     load_label_file,
     new_label_file,
     sample_questions,
+    store_calibration,
 )
 from .client import TrelisClient, TrelisError
 from .gate import DEFAULT_MAX_DROP, DEFAULT_METRICS, evaluate_gate, format_gate
@@ -56,6 +59,7 @@ from .golden import GoldenQuestion, GoldenSetError, load_golden_set, write_golde
 from .graders import build_graders, default_grader_names, graders_need_judge
 from .ingest import IngestRecord, IngestStatus, ingest, write_manifest
 from .judge import Judge, JudgeClient
+from .judge_specs import JudgeSpec, default_judge_specs
 from .labelling import label_questions
 from .model_proxy import (
     DEFAULT_FAKE_DIMENSIONS,
@@ -88,6 +92,9 @@ DEFAULT_DATA_DIR = Path("eval/data/multihop-rag")
 DEFAULT_BASE_URL = "http://localhost:8080"
 DEFAULT_PRICES = Path(__file__).resolve().parents[2] / "prices.toml"
 """The committed price table, resolved from the eval project directory."""
+
+DEFAULT_CALIBRATION = Path(__file__).resolve().parents[2] / "judges" / "calibration.jsonl"
+"""The committed Calibration file, keyed by Judge Fingerprint."""
 
 MODEL_MODE_ENV = "TRELIS_EVAL_MODEL_MODE"
 """The environment variable a run reads its model mode from."""
@@ -238,12 +245,8 @@ def _build_parser() -> argparse.ArgumentParser:
     answer_run.add_argument(
         "--judge-base-url",
         default=None,
-        help="judge base URL (default: $TRELIS_EVAL_JUDGE_BASE_URL)",
-    )
-    answer_run.add_argument(
-        "--judge-model",
-        default=None,
-        help="judge model (default: $TRELIS_EVAL_JUDGE_MODEL)",
+        help="judge base URL (default: $TRELIS_EVAL_JUDGE_BASE_URL); the model comes "
+        "from each Grader's Judge Spec in eval/judges",
     )
     answer_run.set_defaults(handler=_run_answer)
 
@@ -283,12 +286,8 @@ def _build_parser() -> argparse.ArgumentParser:
     answer_regrade.add_argument(
         "--judge-base-url",
         default=None,
-        help="judge base URL (default: $TRELIS_EVAL_JUDGE_BASE_URL)",
-    )
-    answer_regrade.add_argument(
-        "--judge-model",
-        default=None,
-        help="judge model (default: $TRELIS_EVAL_JUDGE_MODEL)",
+        help="judge base URL (default: $TRELIS_EVAL_JUDGE_BASE_URL); the model comes "
+        "from each Grader's Judge Spec in eval/judges",
     )
     answer_regrade.add_argument(
         "--concurrency",
@@ -423,6 +422,35 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     label_command.set_defaults(handler=_run_calibrate_label)
 
+    store_command = calibrate_commands.add_parser(
+        "store",
+        help="store a label file's agreement under each Judge Fingerprint",
+        epilog=(
+            "A run written by schema 4 names its Graders' fingerprints; an older "
+            "run is attributed to the current spec only when its judge_model and "
+            "recorded Grader version match, and the entry is marked inferred."
+        ),
+    )
+    store_command.add_argument(
+        "--labels", type=Path, required=True, help="label file to measure and store"
+    )
+    store_command.add_argument(
+        "--calibration",
+        type=Path,
+        default=DEFAULT_CALIBRATION,
+        help=f"Calibration file to upsert (default: {DEFAULT_CALIBRATION})",
+    )
+    store_command.add_argument(
+        "--seed", type=_non_negative_int, default=1, help="bootstrap RNG seed (default: 1)"
+    )
+    store_command.add_argument(
+        "--resamples",
+        type=_positive_int,
+        default=10000,
+        help="bootstrap resamples per Grader (default: 10000)",
+    )
+    store_command.set_defaults(handler=_run_calibrate_store)
+
     report_command = commands.add_parser(
         "report",
         help="build the Ablation Matrix report from Ablation Run results files",
@@ -460,7 +488,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="FILE",
-        help="label file to add a Judge calibration table for (repeatable)",
+        help="label file to add a Judge Calibration table for (repeatable)",
+    )
+    report_command.add_argument(
+        "--calibration",
+        type=Path,
+        default=None,
+        help=f"Calibration file for the Judges table (default: {DEFAULT_CALIBRATION})",
+    )
+    report_command.add_argument(
+        "--calibration-tolerance",
+        type=_non_negative_float,
+        default=0.05,
+        help="agreement drop below the previous major's best that reads as regressed "
+        "(default: 0.05)",
     )
     report_command.add_argument(
         "--out-dir",
@@ -723,7 +764,7 @@ PerConfigRun = Callable[
     ],
     AblationRun,
 ]
-JudgeContextFactory = Callable[[], AbstractContextManager[Judge | None]]
+JudgeContextFactory = Callable[[], AbstractContextManager[Mapping[str, Judge] | None]]
 
 
 def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
@@ -731,7 +772,7 @@ def _run_retrieval(args: argparse.Namespace, transport: httpx.BaseTransport | No
     model_mode = _model_mode(args)
     configs = _run_configs(args, allow_agent=False)
 
-    def make_run(_judge: Judge | None) -> PerConfigRun:
+    def make_run(_judge: Mapping[str, Judge] | None) -> PerConfigRun:
         def run_one(
             client: TrelisClient,
             principal_clients: Mapping[str, TrelisClient],
@@ -768,15 +809,22 @@ def _run_answer(args: argparse.Namespace, transport: httpx.BaseTransport | None)
     model_mode = _model_mode(args)
     configs = _run_configs(args, allow_agent=True)
     selected = _grader_names(args.graders)
-    judge_base_url, judge_model, judge_key = _judge_settings(args, selected)
+    judge_setup = _judge_settings(args, selected)
 
-    def judge_context() -> AbstractContextManager[Judge | None]:
-        if judge_base_url is None:
+    def judge_context() -> AbstractContextManager[Mapping[str, Judge] | None]:
+        if judge_setup is None:
             return nullcontext(None)
-        return JudgeClient(judge_base_url, judge_key, judge_model, timeout=args.request_timeout)
+        return _open_judges(
+            judge_setup.base_url,
+            judge_setup.api_key,
+            judge_setup.specs,
+            args.request_timeout,
+        )
 
-    def make_run(judge: Judge | None) -> PerConfigRun:
-        graders = build_graders(selected, judge)
+    def make_run(judges: Mapping[str, Judge] | None) -> PerConfigRun:
+        specs = None if judge_setup is None else judge_setup.specs
+        judge_model = _shared_judge_model(specs)
+        graders = build_graders(selected, judges, specs=specs)
 
         def run_one(
             client: TrelisClient,
@@ -821,24 +869,34 @@ def _run_answer_regrade(args: argparse.Namespace, transport: httpx.BaseTransport
     recorded = required_grader_names(targets, explicit)
     if not recorded:
         raise CliError("the run(s) record no Grader to re-run")
-    judge_base_url, judge_model, judge_key = _judge_settings(args, recorded)
+    judge_setup = _judge_settings(args, recorded)
 
     base_url, api_key = _connection(args.base_url, args.api_key_env)
     with ExitStack() as stack:
-        judge: Judge | None = None
-        if judge_base_url is not None:
-            judge = stack.enter_context(
-                JudgeClient(judge_base_url, judge_key, judge_model, timeout=args.request_timeout)
+        judges: Mapping[str, Judge] | None = None
+        specs = None
+        judge_model = None
+        if judge_setup is not None:
+            judges = stack.enter_context(
+                _open_judges(
+                    judge_setup.base_url,
+                    judge_setup.api_key,
+                    judge_setup.specs,
+                    args.request_timeout,
+                )
             )
+            specs = judge_setup.specs
+            judge_model = _shared_judge_model(specs)
         client = stack.enter_context(
             TrelisClient(base_url, api_key, transport=transport, timeout=args.request_timeout)
         )
         outcomes = regrade_targets(
             targets,
             explicit,
-            judge,
+            judges,
             client.get_chunk,
             judge_model=judge_model,
+            specs=specs,
             concurrency=args.concurrency,
         )
     for outcome in outcomes:
@@ -899,11 +957,24 @@ def _run_calibrate_label(args: argparse.Namespace, transport: httpx.BaseTranspor
     return 0
 
 
+def _run_calibrate_store(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Store a label file's agreement under each Judge Fingerprint."""
+    entries = store_calibration(
+        args.labels,
+        args.calibration,
+        seed=args.seed,
+        resamples=args.resamples,
+    )
+    noun = "entry" if len(entries) == 1 else "entries"
+    print(f"calibration now has {len(entries)} {noun} -> {args.calibration}")
+    return 0
+
+
 def _execute_run(
     args: argparse.Namespace,
     transport: httpx.BaseTransport | None,
     configs: Sequence[RetrievalConfig],
-    make_run: Callable[[Judge | None], PerConfigRun],
+    make_run: Callable[[Mapping[str, Judge] | None], PerConfigRun],
     *,
     judge_context: JudgeContextFactory,
 ) -> int:
@@ -1008,29 +1079,84 @@ def _grader_names(value: str | None) -> tuple[str, ...]:
     return names
 
 
-def _judge_settings(
-    args: argparse.Namespace, selected: Sequence[str]
-) -> tuple[str | None, str | None, str | None]:
-    """Resolve the judge config, refusing to run a judge-based Grader without it."""
+@dataclass(frozen=True)
+class JudgeSetup:
+    """The judge endpoint, key and selected Judge Specs for one command."""
+
+    base_url: str
+    api_key: str
+    specs: Mapping[str, JudgeSpec]
+
+
+def _judge_settings(args: argparse.Namespace, selected: Sequence[str]) -> JudgeSetup | None:
+    """Resolve the judge endpoint and the selected Graders' Judge Specs.
+
+    The model inside each Judge Spec is the only source of the judge model;
+    the endpoint and key still come from --judge-base-url and the environment.
+    """
     if not graders_need_judge(selected):
-        return None, None, None
+        return None
+    specs = default_judge_specs()
+    missing_specs = [name for name in selected if name not in specs]
+    if missing_specs:
+        raise CliError(
+            "Grader(s) "
+            + ", ".join(missing_specs)
+            + " have no Judge Spec in eval/judges; add one before grading"
+        )
     base_url = args.judge_base_url or os.environ.get("TRELIS_EVAL_JUDGE_BASE_URL")
-    model = args.judge_model or os.environ.get("TRELIS_EVAL_JUDGE_MODEL")
     api_key = os.environ.get("TRELIS_EVAL_JUDGE_API_KEY")
     missing = []
     if not base_url:
         missing.append("TRELIS_EVAL_JUDGE_BASE_URL (or --judge-base-url)")
-    if not model:
-        missing.append("TRELIS_EVAL_JUDGE_MODEL (or --judge-model)")
     if not api_key:
         missing.append("TRELIS_EVAL_JUDGE_API_KEY")
     if missing:
         raise CliError(
-            f"Grader(s) {', '.join(selected)} need a judge model; set "
+            f"Grader(s) {', '.join(selected)} need a judge endpoint; set "
             + ", ".join(missing)
-            + " (the key is read from the environment, never a flag)"
+            + " (the model comes from eval/judges and the key is read from the "
+            "environment, never a flag)"
         )
-    return base_url, model, api_key
+    return JudgeSetup(
+        base_url=base_url,
+        api_key=api_key,
+        specs={name: specs[name] for name in selected},
+    )
+
+
+@contextmanager
+def _open_judges(
+    base_url: str,
+    api_key: str,
+    specs: Mapping[str, JudgeSpec],
+    timeout: float,
+) -> Iterator[dict[str, Judge]]:
+    """Open one judge client per distinct spec model, with that model's params."""
+    params_by_model: dict[str, Mapping[str, object]] = {}
+    for spec in specs.values():
+        seen = params_by_model.setdefault(spec.model, spec.params)
+        if seen != spec.params:
+            raise CliError(
+                f"Graders sharing judge model {spec.model!r} have different params; "
+                "one client cannot send both"
+            )
+    with ExitStack() as stack:
+        judges = {
+            model: stack.enter_context(
+                JudgeClient(base_url, api_key, model, params=params, timeout=timeout)
+            )
+            for model, params in params_by_model.items()
+        }
+        yield judges
+
+
+def _shared_judge_model(specs: Mapping[str, JudgeSpec] | None) -> str | None:
+    """Return the one judge model every selected spec uses, or None when mixed."""
+    if not specs:
+        return None
+    models = {spec.model for spec in specs.values()}
+    return next(iter(models)) if len(models) == 1 else None
 
 
 _REPORT_GOLDEN_SHA256 = re.compile(r"^- Golden Set sha256: `([0-9a-f]{64})`$", re.MULTILINE)
@@ -1059,12 +1185,19 @@ def _run_report(args: argparse.Namespace, transport: httpx.BaseTransport | None)
     """Build the Ablation Matrix report from results files alone."""
     del transport
     paths = _results_files(args.results)
+    calibration_path = args.calibration or DEFAULT_CALIBRATION
+    if args.calibration is None and not calibration_path.is_file():
+        calibration = ()
+    else:
+        calibration = load_calibration(calibration_path)
     matrix = build_matrix(
         [load_ablation_run(path) for path in paths],
         seed=args.seed,
         resamples=args.resamples,
         prices=_prices(args.prices),
         labels=[load_label_file(path) for path in args.labels],
+        calibration=calibration,
+        calibration_tolerance=args.calibration_tolerance,
     )
     markdown_path = args.out_dir / "ablation-matrix.md"
     html_path = args.out_dir / "ablation-matrix.html"

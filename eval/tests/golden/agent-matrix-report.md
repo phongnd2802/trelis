@@ -52,3 +52,9 @@ Cost covers every chat call the answer made, as Trelis's debug usage reports: a 
 | --- | --- | --- | --- | --- | --- | --- |
 | All | 2 | 0 (0%) | 1 (50%) | 0 (0%) | 0 (0%) | 1 (50%) |
 | inference_query | 2 | 0 (0%) | 1 (50%) | 0 (0%) | 0 (0%) | 1 (50%) |
+
+## Judges
+
+| Grader | Major | Fingerprint | Model | Agreement | Cohen's kappa | Flag |
+| --- | --- | --- | --- | --- | --- | --- |
+| Correctness | 1 | unknown | judge-model | — | — | uncalibrated |
