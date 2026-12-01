@@ -253,7 +253,10 @@ source_models_env() {
         done
       '
     ) || { echo "eval-stack.sh: cannot read .local/models.env" >&2; exit 1; }
-    eval "$models_env"
+    # `declare -p` prints `declare -x NAME=...`; inside this function a plain
+    # `declare` would make each variable local and drop it on return, so the
+    # import is made global with -g.
+    eval "${models_env//declare -/declare -g -}"
   fi
 }
 
