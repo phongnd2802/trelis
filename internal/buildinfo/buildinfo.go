@@ -31,6 +31,8 @@ func Describe(models config.Models, registry *prompts.Registry, chunking config.
 			Strategy:        chunking.Strategy,
 			ChunkSize:       chunking.ChunkSize,
 			ChunkOverlap:    chunking.ChunkOverlap,
+			MergePeers:      chunking.MergePeers,
+			MinChunkSize:    chunking.MinChunkSize,
 			ParentChild:     chunking.ParentChild,
 			ParentChunkSize: chunking.ParentChunkSize,
 		},

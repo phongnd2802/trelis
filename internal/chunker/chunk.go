@@ -11,6 +11,9 @@
 // whole within a Chunk. A table too large for one Chunk is split at row
 // boundaries, and the Chunks after the first carry its header in
 // ContextHeader. Overlap between Chunks starts at a semantic boundary.
+// Adjacent Chunks of one section that are under MinChunkSize are fused when
+// merge_peers is on (the default), never across a section boundary, a
+// protected span or a table split at rows.
 //
 // SplitParentChild packs the child Chunks Split returns into wider parent
 // Chunks, never embedded.

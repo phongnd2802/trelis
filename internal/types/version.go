@@ -18,6 +18,8 @@ type ChunkingInfo struct {
 	Strategy        string `json:"strategy"`
 	ChunkSize       int    `json:"chunk_size"`
 	ChunkOverlap    int    `json:"chunk_overlap"`
+	MergePeers      bool   `json:"merge_peers"`
+	MinChunkSize    int    `json:"min_chunk_size"`
 	ParentChild     bool   `json:"parent_child"`
 	ParentChunkSize int    `json:"parent_chunk_size"`
 }

@@ -55,14 +55,16 @@ type splitCaps struct {
 // protected spans at cfg.Separators, highest priority first, going down a
 // level only for pieces still over ChunkSize; cuts what is left over by
 // force; splits a table over ChunkSize at its rows; keeps other protected
-// spans as whole units; and then packs consecutive units into Chunks of at
-// most ChunkSize runes, each starting with the overlap from the one before.
-// cfg must have its defaults applied.
+// spans as whole units; packs consecutive units into Chunks of at most
+// ChunkSize runes, each starting with the overlap from the one before; and
+// finally fuses undersized adjacent Chunks (see mergePeers), the whole text
+// counting as one section. cfg must have its defaults applied.
 func splitRecursive(text string, cfg SplitterConfig) []Chunk {
-	return splitRecursiveLimited(text, cfg, splitCaps{
+	chunks := splitRecursiveLimited(text, cfg, splitCaps{
 		protected: protectedLimit(cfg, text),
 		table:     cfg.ChunkSize,
 	})
+	return mergePeers(text, chunks, cfg, emptyHeader)
 }
 
 // splitRecursiveLimited is splitRecursive with the Document-level caps

@@ -20,6 +20,9 @@ const (
 const (
 	DefaultChunkSize    = 512
 	DefaultChunkOverlap = 80
+	// DefaultMinChunkSize is the default size below which merge_peers fuses
+	// a Chunk with an adjacent one, in the same unit as ChunkSize.
+	DefaultMinChunkSize = 128
 	// DefaultParentChunkSize is the default size of a Parent Chunk in
 	// parent-child mode.
 	DefaultParentChunkSize = 2048
@@ -48,6 +51,16 @@ type SplitterConfig struct {
 	// Languages hints the language for token estimates. Empty means
 	// detect it from the text.
 	Languages []string
+	// MergePeers fuses adjacent undersized Chunks of the same section after
+	// the tier splits it, so short paragraphs under one heading do not
+	// become fragment Chunks. The fused Chunk is the exact rune slice from
+	// the first Chunk's Start to the second's End. A literal config leaves
+	// it off; DefaultConfig turns it on.
+	MergePeers bool
+	// MinChunkSize is the Content size in runes below which a Chunk is
+	// undersized for MergePeers. It applies only while MergePeers is on and
+	// is kept below ChunkSize.
+	MinChunkSize int
 	// ParentChunkSize turns on parent-child splitting when over 0: Parent Chunks
 	// pack consecutive Chunks into groups of at most this many runes.
 	// NormalizeSplitterConfig raises a set value below twice ChunkSize,
@@ -62,6 +75,8 @@ func DefaultConfig() SplitterConfig {
 		ChunkSize:    DefaultChunkSize,
 		ChunkOverlap: DefaultChunkOverlap,
 		Separators:   defaultSeparators(),
+		MergePeers:   true,
+		MinChunkSize: DefaultMinChunkSize,
 	}
 }
 
@@ -71,11 +86,12 @@ func defaultSeparators() []string {
 	return []string{"\n\n", "\n", "。", ". ", "? ", "! ", "; "}
 }
 
-// NormalizeSplitterConfig fills unset size, overlap and separator fields
-// with the defaults, caps the overlap, and raises a set ParentChunkSize to
-// at least twice ChunkSize, the same way Split does, so callers that store
-// or show a config see what will run. Split further lowers ChunkSize to fit
-// TokenLimit, which can depend on the text.
+// NormalizeSplitterConfig fills unset size, overlap, separator and merge
+// fields with the defaults, caps the overlap, keeps MinChunkSize below
+// ChunkSize, and raises a set ParentChunkSize to at least twice ChunkSize,
+// the same way Split does, so callers that store or show a config see what
+// will run. Split further lowers ChunkSize to fit TokenLimit, which can
+// depend on the text, and caps MinChunkSize again.
 func NormalizeSplitterConfig(cfg SplitterConfig) SplitterConfig {
 	if cfg.ChunkSize <= 0 {
 		// A config that sets neither size nor overlap wants both defaults;
@@ -91,11 +107,24 @@ func NormalizeSplitterConfig(cfg SplitterConfig) SplitterConfig {
 	if len(cfg.Separators) == 0 {
 		cfg.Separators = defaultSeparators()
 	}
+	if cfg.MergePeers && cfg.MinChunkSize <= 0 {
+		cfg.MinChunkSize = DefaultMinChunkSize
+	}
 	cfg.ParentChunkSize = max(cfg.ParentChunkSize, 0)
 	if cfg.ParentChunkSize > 0 {
 		cfg.ParentChunkSize = max(cfg.ParentChunkSize, 2*cfg.ChunkSize)
 	}
-	return capOverlap(cfg)
+	return capMergePeers(capOverlap(cfg))
+}
+
+// capMergePeers keeps MinChunkSize below ChunkSize, so an undersized Chunk
+// always has room to grow. Split calls it again after a TokenLimit lowers
+// ChunkSize.
+func capMergePeers(cfg SplitterConfig) SplitterConfig {
+	if cfg.MergePeers {
+		cfg.MinChunkSize = min(cfg.MinChunkSize, cfg.ChunkSize-1)
+	}
+	return cfg
 }
 
 // capOverlap keeps overlap at most half a Chunk: more makes most Chunks
@@ -114,7 +143,7 @@ func ensureDefaults(cfg SplitterConfig, text string) SplitterConfig {
 			cfg.ChunkSize = budget
 		}
 	}
-	return capOverlap(cfg)
+	return capMergePeers(capOverlap(cfg))
 }
 
 // tokenLanguage is the language token estimates use: the first hint in
