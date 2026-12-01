@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import pytest
+from fakes import VERSION
 
 from trelis_eval.ablation_run import (
     AblationRun,
@@ -17,6 +21,7 @@ from trelis_eval.ablation_run import (
     load_ablation_run,
     write_ablation_run,
 )
+from trelis_eval.client import ServerVersion
 from trelis_eval.gate import DEFAULT_METRICS, evaluate_gate, format_gate, gate_metric
 
 SHA256 = "a" * 64
@@ -126,6 +131,7 @@ def _file(
             judge_model="judge" if kind is RunKind.ANSWER else None,
             graders=graders,
             grader_versions=dict(grader_versions or {}),
+            server=ServerVersion.from_json(VERSION),
         ),
     )
 
@@ -488,3 +494,72 @@ def test_format_gate_prints_both_numbers_and_the_drop(tmp_path):
 
 def test_default_metrics_are_recall_10_and_faithfulness():
     assert DEFAULT_METRICS == ("recall@10", "faithfulness")
+
+
+def downgrade_to_v2(path):
+    """Rewrite a results file as a version-2 one, as an older harness wrote it."""
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for record in records:
+        record["schema_version"] = 2
+    for name in ("server", "server_end", "response_models", "invalid_reason"):
+        records[0].pop(name, None)
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_an_invalid_run_fails_the_gate_with_its_reason(tmp_path, side):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    reason = "server changed mid-run: revision a1b2c3d -> e4f5a6b"
+    baseline_file = retrieval_file(0.80)
+    candidate_file = retrieval_file(0.80)
+    target = baseline_file if side == "baseline" else candidate_file
+    marked = replace(target, run=replace(target.run, invalid_reason=reason))
+    if side == "baseline":
+        baseline_file = marked
+    else:
+        candidate_file = marked
+    write_ablation_run(baseline / "bm25.jsonl", baseline_file)
+    write_ablation_run(candidate / "bm25.jsonl", candidate_file)
+
+    result = evaluate_gate(loaded_results(baseline), loaded_results(candidate))
+
+    assert result.failed
+    [row] = [row for row in result.rows if row.metric == "server"]
+    assert row.config == "bm25"
+    assert row.note == f"{side} run is invalid: {reason}"
+    assert "FAIL" in format_gate(result)
+    assert reason in format_gate(result)
+
+
+def test_an_invalid_candidate_with_no_baseline_fails_and_says_why(tmp_path):
+    reason = "server changed mid-run: revision a1b2c3d -> e4f5a6b"
+    candidate = tmp_path / "candidate"
+    file = retrieval_file(0.80)
+    file = replace(file, run=replace(file.run, invalid_reason=reason))
+    write_ablation_run(candidate / "bm25.jsonl", file)
+
+    result = evaluate_gate([], loaded_results(candidate))
+
+    assert result.failed
+    rendered = format_gate(result)
+    assert "no baseline yet" not in rendered
+    assert "FAIL" in rendered
+    assert reason in rendered
+
+
+def test_a_version_2_baseline_still_gates_against_a_version_3_candidate(tmp_path):
+    baseline = tmp_path / "baseline"
+    candidate = tmp_path / "candidate"
+    write_ablation_run(baseline / "bm25.jsonl", retrieval_file(0.80))
+    downgrade_to_v2(baseline / "bm25.jsonl")
+    write_ablation_run(candidate / "bm25.jsonl", retrieval_file(0.79))
+
+    baseline_file = load_ablation_run(baseline / "bm25.jsonl")
+    candidate_file = load_ablation_run(candidate / "bm25.jsonl")
+    result = evaluate_gate([baseline_file], [candidate_file])
+
+    assert baseline_file.run.server is None
+    assert candidate_file.run.server is not None
+    assert not result.failed
+    assert {row.metric for row in result.rows} == {"errors", "recall@10", "scored"}

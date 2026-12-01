@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from fakes import USAGE, AnswerServer, ScriptedJudge
+from fakes import USAGE, VERSION, AnswerServer, ScriptedJudge, serving_version, version_response
 
 from trelis_eval.ablation_run import (
     HARNESS_VERSION,
@@ -37,7 +37,15 @@ from trelis_eval.ablation_run import (
     step_latencies,
     write_ablation_run,
 )
-from trelis_eval.client import ParentExpansion, QueryEvidence, TraceStep, TrelisClient, Usage
+from trelis_eval.client import (
+    ParentExpansion,
+    QueryEvidence,
+    ServerVersion,
+    TraceStep,
+    TrelisClient,
+    TrelisError,
+    Usage,
+)
 from trelis_eval.golden import Evidence, GoldenQuestion, write_golden_set
 from trelis_eval.graders import CorrectnessGrader, FaithfulnessGrader, Grade, GradeStatus
 from trelis_eval.ingest import DocumentAccess
@@ -193,8 +201,12 @@ class RetrievalServer:
         )
 
 
-def make_client(handler):
-    return TrelisClient(BASE_URL, API_KEY, transport=httpx.MockTransport(handler))
+def make_client(handler, versions=(VERSION,)):
+    return TrelisClient(
+        BASE_URL,
+        API_KEY,
+        transport=httpx.MockTransport(serving_version(handler, versions)),
+    )
 
 
 def scripted_clock(values):
@@ -397,7 +409,9 @@ def test_a_named_principal_question_is_asked_with_that_principals_client():
 
     with (
         TrelisClient(
-            BASE_URL, "default-key", transport=httpx.MockTransport(default_handler)
+            BASE_URL,
+            "default-key",
+            transport=httpx.MockTransport(serving_version(default_handler)),
         ) as client,
         TrelisClient(BASE_URL, "alice-key", transport=httpx.MockTransport(alice_handler)) as alice,
     ):
@@ -1056,7 +1070,7 @@ def test_parse_retrieval_config_rejects_an_unknown_mode_prefix():
         parse_retrieval_config("deep:dense")
 
 
-def build_run_file(tmp_path, golden, server):
+def build_run_file(tmp_path, golden, server, *, versions=(VERSION,), clock=None):
     manifest_path = write_manifest_lines(
         tmp_path / "manifest.jsonl",
         [
@@ -1074,13 +1088,13 @@ def build_run_file(tmp_path, golden, server):
     golden_path = tmp_path / "golden.jsonl"
     write_golden_set(golden_path, golden)
 
-    with make_client(server) as client:
+    with make_client(server, versions) as client:
         run = run_ablation(
             client,
             golden,
             manifest,
             RetrievalConfig(name="dense", techniques=("dense",)),
-            clock=scripted_clock([0.0, 0.007]),
+            clock=scripted_clock([0.0, 0.007]) if clock is None else clock,
         )
 
     return AblationRunFile(
@@ -1126,7 +1140,11 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "# Header" not in raw
     lines = [json.loads(line) for line in raw.splitlines()]
     assert [line["type"] for line in lines] == ["run", "question", "summary"]
-    assert {line["schema_version"] for line in lines} == {2}
+    assert {line["schema_version"] for line in lines} == {3}
+    assert lines[0]["server"] == VERSION
+    assert lines[0]["response_models"] == {}
+    assert "server_end" not in lines[0]
+    assert "invalid_reason" not in lines[0]
     assert lines[0]["kind"] == "retrieval"
     assert "grades" not in lines[-1]
     assert lines[0]["golden_set"] == {
@@ -1145,6 +1163,377 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "context_header" not in lines[1]["retrieved"][0]
     assert "leakage" not in lines[1]
     assert "leakage" not in lines[-1]
+
+
+def test_a_retrieval_run_records_the_server_and_each_response_model_role(tmp_path):
+    golden = [
+        question("q1", ["https://example.com/a"]),
+        question("q2", ["https://example.com/a"]),
+        question("q3", []),
+    ]
+
+    def handler(request):
+        body = json.loads(request.content)
+        if body["query"] == "Question q1?":
+            trace = [
+                {
+                    "step": "rewrite_query",
+                    "duration_ms": 5,
+                    "model": "chat-model",
+                    "response_model": "gpt-4o-2024-08-06",
+                },
+                {
+                    "step": "generate_hypothetical",
+                    "technique": "hyde",
+                    "duration_ms": 5,
+                    "model": "chat-model",
+                    "response_model": "gpt-4o-2024-08-06",
+                },
+                {
+                    "step": "agent_step",
+                    "duration_ms": 5,
+                    "model": "chat-model",
+                    "response_model": "gpt-4o-2024-08-06",
+                },
+                {"step": "vision", "duration_ms": 5, "response_model": "vision-model"},
+            ]
+        else:
+            trace = [{"step": "search", "technique": "dense", "duration_ms": 1}]
+        return httpx.Response(200, json={"success": True, "data": {"results": [], "trace": trace}})
+
+    run_file = build_run_file(tmp_path, golden, handler, clock=scripted_clock([0.0, 1.0, 2.0, 3.0]))
+    path = tmp_path / "runs" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+    loaded = load_ablation_run(path)
+
+    assert loaded == run_file
+    assert loaded.run.server == ServerVersion.from_json(VERSION)
+    assert loaded.run.response_models == {
+        "chat": ("gpt-4o-2024-08-06",),
+        "other": ("vision-model",),
+    }
+    assert loaded.run.invalid_reason is None
+    assert loaded.run.server_end is None
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["server"] == VERSION
+    assert lines[0]["response_models"] == {
+        "chat": ["gpt-4o-2024-08-06"],
+        "other": ["vision-model"],
+    }
+    assert lines[1]["trace"][0]["response_model"] == "gpt-4o-2024-08-06"
+    assert "response_model" not in lines[2]["trace"][0]
+
+
+def test_an_answer_run_records_the_server_and_its_response_models(tmp_path):
+    golden = [answer_question("q1"), answer_question("q2")]
+    server = AnswerServer(
+        {
+            "Question q1?": {
+                "answer": "Paris",
+                "results": [chunk("doc-a", "c1")],
+                "trace": [
+                    {
+                        "step": "generate",
+                        "duration_ms": 900,
+                        "model": "chat-model",
+                        "response_model": "gpt-4o-2024-08-06",
+                    }
+                ],
+            },
+            "Question q2?": {"answer": "Paris", "results": [chunk("doc-a", "c2")]},
+        }
+    )
+    run_file = build_answer_run_file(
+        tmp_path,
+        golden,
+        server,
+        ScriptedJudge(),
+        clock=scripted_clock([0.0, 1.0, 2.0, 3.0]),
+    )
+    path = tmp_path / "runs" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+    loaded = load_ablation_run(path)
+
+    assert loaded.run.server == ServerVersion.from_json(VERSION)
+    assert loaded.run.response_models == {"chat": ("gpt-4o-2024-08-06",)}
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["response_models"] == {"chat": ["gpt-4o-2024-08-06"]}
+    assert lines[1]["trace"][0]["response_model"] == "gpt-4o-2024-08-06"
+
+
+def test_a_changed_server_between_the_start_and_end_calls_invalidates_the_run(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    changed = {
+        **VERSION,
+        "revision": "e4f5a6b",
+        "prompts": {**VERSION["prompts"], "answer": "9f8e7d6c"},
+    }
+    run_file = build_run_file(
+        tmp_path,
+        golden,
+        RetrievalServer({"Question q1?": []}),
+        versions=[VERSION, changed],
+    )
+    run = run_file.run
+
+    assert run.server is not None
+    assert run.server.raw == VERSION
+    assert run.server_end is not None
+    assert run.server_end.raw == changed
+    assert run.invalid_reason == (
+        "server changed mid-run: revision a1b2c3d -> e4f5a6b; prompt answer 1a2b3c4d -> 9f8e7d6c"
+    )
+    path = tmp_path / "runs" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert header["server"] == VERSION
+    assert header["server_end"] == changed
+    assert header["invalid_reason"] == run.invalid_reason
+    assert load_ablation_run(path).run.invalid_reason == run.invalid_reason
+
+
+def test_a_failing_version_call_raises_before_any_question():
+    golden = [question("q1", ["https://example.com/a"])]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+
+    def handler(request):
+        if request.url.path == "/version":
+            return httpx.Response(
+                503,
+                json={
+                    "success": False,
+                    "error": {"code": 1000, "message": "version unavailable", "details": None},
+                },
+            )
+        pytest.fail("no question may be asked when GET /version fails")
+
+    with (
+        TrelisClient(BASE_URL, API_KEY, transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(TrelisError, match="version unavailable"),
+    ):
+        run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            clock=lambda: 0.0,
+        )
+
+
+def test_a_failing_end_version_call_keeps_the_finished_run():
+    golden = [question("q1", ["https://example.com/a"])]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+    version_calls = 0
+
+    def handler(request):
+        nonlocal version_calls
+        if request.url.path == "/version":
+            version_calls += 1
+            if version_calls == 2:
+                return httpx.Response(
+                    503,
+                    json={
+                        "success": False,
+                        "error": {
+                            "code": 1000,
+                            "message": "version unavailable",
+                            "details": None,
+                        },
+                    },
+                )
+            return version_response()
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": [chunk("doc-a", "c1")], "trace": []}},
+        )
+
+    with TrelisClient(BASE_URL, API_KEY, transport=httpx.MockTransport(handler)) as client:
+        run = run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    assert version_calls == 2
+    assert run.questions[0].status is QuestionStatus.SCORED
+    assert run.server is not None
+    assert run.server_end is None
+    assert run.invalid_reason == "server could not be confirmed at the end: HTTP 503 (code 1000)"
+
+
+def test_a_transport_error_on_the_end_version_call_keeps_the_finished_run():
+    golden = [question("q1", ["https://example.com/a"])]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+    version_calls = 0
+
+    def handler(request):
+        nonlocal version_calls
+        if request.url.path == "/version":
+            version_calls += 1
+            if version_calls == 2:
+                raise httpx.ConnectError("connection refused")
+            return version_response()
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": [chunk("doc-a", "c1")], "trace": []}},
+        )
+
+    with TrelisClient(BASE_URL, API_KEY, transport=httpx.MockTransport(handler)) as client:
+        run = run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    assert run.questions[0].status is QuestionStatus.SCORED
+    assert run.server_end is None
+    assert run.invalid_reason == "server could not be confirmed at the end: ConnectError"
+
+
+def test_a_malformed_end_version_payload_keeps_the_finished_run():
+    golden = [question("q1", ["https://example.com/a"])]
+    manifest = Manifest(
+        source_by_document={"doc-a": "https://example.com/a"},
+        completed_source_ids=frozenset({"https://example.com/a"}),
+    )
+    version_calls = 0
+
+    def handler(request):
+        nonlocal version_calls
+        if request.url.path == "/version":
+            version_calls += 1
+            if version_calls == 2:
+                return httpx.Response(200, json={"success": True, "data": {"revision": "r"}})
+            return version_response()
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"results": [chunk("doc-a", "c1")], "trace": []}},
+        )
+
+    with TrelisClient(BASE_URL, API_KEY, transport=httpx.MockTransport(handler)) as client:
+        run = run_ablation(
+            client,
+            golden,
+            manifest,
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            clock=lambda: 0.0,
+        )
+
+    assert run.questions[0].status is QuestionStatus.SCORED
+    assert run.server_end is None
+    assert run.invalid_reason == (
+        "server could not be confirmed at the end: malformed version: "
+        "field 'prompts' must map prompt names to versions"
+    )
+
+
+def test_a_change_only_in_an_unparsed_version_field_still_invalidates_the_run(tmp_path):
+    changed = {**VERSION, "build_time": "2026-01-01T00:00:00Z"}
+    run_file = build_run_file(
+        tmp_path,
+        [question("q1", ["https://example.com/a"])],
+        RetrievalServer({"Question q1?": []}),
+        versions=[VERSION, changed],
+    )
+
+    assert run_file.run.invalid_reason == "server changed mid-run: the /version response changed"
+    assert run_file.run.server_end is not None
+    assert run_file.run.server_end.raw == changed
+
+
+def test_a_server_change_names_an_added_prompt_a_removed_role_and_a_protocol(tmp_path):
+    start = {
+        **VERSION,
+        "prompts": {"answer": "1a2b3c4d"},
+        "models": {
+            "chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"},
+            "embedding": {"model": "text-embedding-3-small"},
+        },
+    }
+    end = {
+        **start,
+        "prompts": {**start["prompts"], "hyde": "9f8e7d6c"},
+        "models": {"chat": {"model": "gpt-4o-mini"}},
+    }
+    run_file = build_run_file(
+        tmp_path,
+        [question("q1", ["https://example.com/a"])],
+        RetrievalServer({"Question q1?": []}),
+        versions=[start, end],
+    )
+
+    assert run_file.run.invalid_reason == (
+        "server changed mid-run: prompt hyde (absent) -> 9f8e7d6c; "
+        "models.chat gpt-4o-mini (openai_completions) -> gpt-4o-mini; "
+        "models.embedding text-embedding-3-small -> (absent)"
+    )
+
+
+def run_header_with(version, **fields):
+    header = {
+        "schema_version": version,
+        "type": "run",
+        "kind": "retrieval",
+        "mode": "pipeline",
+        "model_mode": "live",
+        "run_id": "run",
+        "config": {"name": "dense", "techniques": ["dense"]},
+        "top_k": 10,
+        "concurrency": 1,
+        "golden_set": {"path": "golden.jsonl", "sha256": "0" * 64, "questions": 0},
+        "manifest": {"path": "manifest.jsonl", "sha256": "0" * 64},
+        "base_url": BASE_URL,
+        "harness_version": HARNESS_VERSION,
+        "started_at": "2026-01-01T00:00:00+00:00",
+    }
+    header.update(fields)
+    return header
+
+
+def summary_with(version):
+    return {
+        "schema_version": version,
+        "type": "summary",
+        "metrics": {"recall@5": None, "recall@10": None, "mrr": None, "ndcg@10": None},
+        "counts": {"scored": 0, "skipped": 0, "error": 0},
+        "latency_ms": {"p50": None, "p95": None},
+        "finished_at": "2026-01-01T00:00:01+00:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("header", "match"),
+    [
+        (run_header_with(3, response_models={}), "server"),
+        (run_header_with(3, server=VERSION), "response_models"),
+        (run_header_with(2, server=VERSION, response_models={}), "server"),
+    ],
+)
+def test_a_server_field_is_required_by_version_three_and_refused_before(tmp_path, header, match):
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(header["schema_version"])) + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=match):
+        load_ablation_run(path)
 
 
 def write_leakage_manifest(tmp_path):
@@ -1700,7 +2089,7 @@ def test_jsonl_reader_rejects_a_bad_schema_or_record_order(tmp_path):
         return path
 
     cases = [
-        ([{**good_header, "schema_version": 3}, good_summary], "schema_version"),
+        ([{**good_header, "schema_version": 4}, good_summary], "schema_version"),
         ([{**good_header, "schema_version": 2}, good_summary], "kind"),
         ([{**good_header, "kind": "retrieval"}, good_summary], "kind"),
         ([{**good_header, "model_mode": "live"}, good_summary], "model_mode"),
@@ -1905,6 +2294,11 @@ def test_a_version_2_header_without_a_model_mode_loads_as_unknown(tmp_path):
     )
 
     assert load_ablation_run(path).run.model_mode is ModelMode.UNKNOWN
+    loaded = load_ablation_run(path)
+    assert loaded.run.server is None
+    assert loaded.run.response_models == {}
+    assert loaded.run.invalid_reason is None
+    assert loaded.run.server_end is None
 
 
 def test_step_latencies_split_the_trace_by_technique_and_step():
@@ -2255,12 +2649,17 @@ def test_a_version_2_pipeline_file_without_mode_loads_as_pipeline(tmp_path):
     path = tmp_path / "runs" / "pipeline" / "dense.jsonl"
     write_ablation_run(path, run_file)
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for line in lines:
+        line["schema_version"] = 2
+    for name in ("server", "response_models", "invalid_reason", "server_end"):
+        lines[0].pop(name, None)
     del lines[0]["mode"]
     path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
 
     loaded = load_ablation_run(path)
 
     assert loaded.run.mode is AnswerMode.PIPELINE
+    assert loaded.run.server is None
     assert loaded.run.summary.recall_at_5 == run_file.run.summary.recall_at_5
 
 
@@ -2318,7 +2717,7 @@ def test_repeated_answer_question_errors_abort_the_run():
     assert len(server.requests) == 2
 
 
-def build_answer_run_file(tmp_path, golden, server, judge, graders=None):
+def build_answer_run_file(tmp_path, golden, server, judge, graders=None, *, clock=None):
     manifest_path = write_manifest_lines(
         tmp_path / "manifest.jsonl",
         [
@@ -2344,7 +2743,7 @@ def build_answer_run_file(tmp_path, golden, server, judge, graders=None):
             RetrievalConfig(name="dense", techniques=("dense",)),
             [CorrectnessGrader(judge)] if graders is None else graders,
             judge_model="judge-model",
-            clock=scripted_clock([0.0, 0.007]),
+            clock=scripted_clock([0.0, 0.007]) if clock is None else clock,
         )
 
     return AblationRunFile(
@@ -2381,7 +2780,7 @@ def test_an_answer_jsonl_round_trips_losslessly(tmp_path):
 
     assert load_ablation_run(path) == run_file
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert lines[0]["schema_version"] == 2
+    assert lines[0]["schema_version"] == 3
     assert lines[0]["kind"] == "answer"
     assert lines[0]["judge_model"] == "judge-model"
     assert lines[0]["graders"] == ["correctness"]
@@ -2616,6 +3015,9 @@ def test_a_version_1_file_loads_as_a_retrieval_run(tmp_path):
     loaded = load_ablation_run(path)
 
     assert loaded.run.kind is RunKind.RETRIEVAL
+    assert loaded.run.server is None
+    assert loaded.run.response_models == {}
+    assert loaded.run.invalid_reason is None
     assert loaded.run.model_mode is ModelMode.UNKNOWN
     assert loaded.run.judge_model is None
     assert loaded.run.graders == ()

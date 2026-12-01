@@ -109,7 +109,9 @@ def evaluate_gate(
     the baseline lacks it too, a metric only the baseline carries also fails,
     and a candidate run with no baseline run passes with a note. When both
     runs list a gated Grader under different versions, its rows pass with a
-    not-comparable note instead; a candidate Grader error still fails.
+    not-comparable note instead; a candidate Grader error still fails. A run
+    the harness marked invalid fails the gate with its reason and is not
+    compared.
     """
     if not metrics:
         raise ValueError("the gate needs at least one metric")
@@ -120,9 +122,25 @@ def evaluate_gate(
     candidate_index = _index(candidate, "candidate")
     rows: list[GateRow] = []
 
-    for key in sorted(candidate_index, key=_sort_key):
-        candidate_file = candidate_index[key]
+    for key in sorted(set(baseline_index) | set(candidate_index), key=_sort_key):
         baseline_file = baseline_index.get(key)
+        candidate_file = candidate_index.get(key)
+        invalid_rows = []
+        if baseline_file is not None and baseline_file.run.invalid_reason is not None:
+            invalid_rows.append(_invalid_row(key, "baseline", baseline_file))
+        if candidate_file is not None and candidate_file.run.invalid_reason is not None:
+            invalid_rows.append(_invalid_row(key, "candidate", candidate_file))
+        if invalid_rows:
+            rows.extend(invalid_rows)
+            continue
+        if candidate_file is None:
+            for metric in metrics:
+                if not _applies(metric, key.kind):
+                    continue
+                baseline_value = gate_metric(baseline_file.run, metric)
+                if baseline_value is not None:
+                    rows.append(_missing_candidate_row(key, metric, baseline_value))
+            continue
         if baseline_file is None:
             for metric in metrics:
                 if not _applies(metric, key.kind):
@@ -132,15 +150,6 @@ def evaluate_gate(
                     rows.append(_no_baseline_row(key, metric, candidate_value))
             continue
         rows.extend(_pair_rows(key, baseline_file, candidate_file, metrics, max_drop))
-
-    for key in sorted(set(baseline_index) - set(candidate_index), key=_sort_key):
-        baseline_file = baseline_index[key]
-        for metric in metrics:
-            if not _applies(metric, key.kind):
-                continue
-            baseline_value = gate_metric(baseline_file.run, metric)
-            if baseline_value is not None:
-                rows.append(_missing_candidate_row(key, metric, baseline_value))
 
     return GateResult(rows=tuple(rows), no_baseline=not baseline)
 
@@ -216,6 +225,19 @@ def _pair_rows(
         if grader_row is not None:
             rows.append(grader_row)
     return rows
+
+
+def _invalid_row(key: RunKey, side: str, run_file: AblationRunFile) -> GateRow:
+    """Fail one side of a pair that the harness marked invalid."""
+    return _row(
+        key,
+        "server",
+        None,
+        None,
+        False,
+        f"{side} run is invalid: {run_file.run.invalid_reason}",
+        decimals=0,
+    )
 
 
 def _golden_set_row(
@@ -352,7 +374,7 @@ def _is_grader_metric(metric: str) -> bool:
 
 def format_gate(result: GateResult) -> str:
     """Render the gate's rows as one small table per matching run pair."""
-    if result.no_baseline:
+    if result.no_baseline and not result.failed:
         return "no baseline yet: no Ablation Run results to compare; the gate passes."
     if not result.rows:
         return "no gated metric in these results; the gate passes."

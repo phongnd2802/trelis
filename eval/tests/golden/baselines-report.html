@@ -60,6 +60,13 @@ th, td {
 thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 .note { font-size: 0.9rem; }
+.banner {
+  border-left: 4px solid #b26a00;
+  background: var(--head);
+  color: var(--ink);
+  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+}
 
 </style>
 </head>
@@ -80,6 +87,9 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <caption>Point estimate [95% confidence interval]. Latency is in milliseconds.</caption>
 <thead><tr>
 <th>Retrieval Config</th>
+<th>Revision</th>
+<th>Prompt Set Version</th>
+<th>Chat model</th>
 <th class="num">Recall@5</th>
 <th class="num">Recall@10</th>
 <th class="num">MRR</th>
@@ -94,10 +104,10 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <th class="num">Concurrency</th>
 </tr></thead>
 <tbody>
-<tr><td>bm25+dense+rerank</td><td class="num">0.736 [0.710, 0.757]</td><td class="num">0.840 [0.820, 0.863]</td><td class="num">0.895 [0.872, 0.927]</td><td class="num">0.774 [0.748, 0.795]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
-<tr><td>bm25+dense</td><td class="num">0.666 [0.640, 0.690]</td><td class="num">0.811 [0.786, 0.828]</td><td class="num">0.828 [0.802, 0.859]</td><td class="num">0.714 [0.688, 0.735]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
-<tr><td>bm25</td><td class="num">0.621 [0.595, 0.660]</td><td class="num">0.744 [0.718, 0.766]</td><td class="num">0.780 [0.759, 0.827]</td><td class="num">0.658 [0.635, 0.680]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
-<tr><td>dense</td><td class="num">0.630 [0.599, 0.651]</td><td class="num">0.779 [0.759, 0.796]</td><td class="num">0.797 [0.768, 0.820]</td><td class="num">0.678 [0.661, 0.701]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
+<tr><td>bm25+dense+rerank</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">0.736 [0.710, 0.757]</td><td class="num">0.840 [0.820, 0.863]</td><td class="num">0.895 [0.872, 0.927]</td><td class="num">0.774 [0.748, 0.795]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
+<tr><td>bm25+dense</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">0.666 [0.640, 0.690]</td><td class="num">0.811 [0.786, 0.828]</td><td class="num">0.828 [0.802, 0.859]</td><td class="num">0.714 [0.688, 0.735]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
+<tr><td>bm25</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">0.621 [0.595, 0.660]</td><td class="num">0.744 [0.718, 0.766]</td><td class="num">0.780 [0.759, 0.827]</td><td class="num">0.658 [0.635, 0.680]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
+<tr><td>dense</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">0.630 [0.599, 0.651]</td><td class="num">0.779 [0.759, 0.796]</td><td class="num">0.797 [0.768, 0.820]</td><td class="num">0.678 [0.661, 0.701]</td><td class="num">unknown</td><td class="num">unknown</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">4</td></tr>
 </tbody>
 </table>
 </div>

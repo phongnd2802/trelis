@@ -15,6 +15,8 @@ from trelis_eval.client import (
     QueryEvidence,
     RetrievalAnswer,
     RetrievedChunk,
+    ServerModel,
+    ServerVersion,
     TraceStep,
     TrelisClient,
     TrelisError,
@@ -59,6 +61,84 @@ def test_me_sends_the_bearer_key_and_reads_the_bare_principal():
         "method": "GET",
         "url": f"{BASE_URL}/me",
     }
+
+
+VERSION_DATA = {
+    "revision": "a1b2c3d",
+    "prompt_set": "11111111",
+    "prompts": {"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"},
+    "models": {
+        "chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"},
+        "embedding": {"model": "text-embedding-3-small"},
+    },
+}
+
+
+def test_version_reads_the_revision_prompt_versions_and_models():
+    seen = {}
+
+    def handler(request):
+        seen["authorization"] = request.headers["authorization"]
+        seen["method"] = request.method
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={"success": True, "data": VERSION_DATA})
+
+    with make_client(handler) as client:
+        version = client.version()
+
+    assert version == ServerVersion(
+        revision="a1b2c3d",
+        prompt_set="11111111",
+        prompts={"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"},
+        models={
+            "chat": ServerModel(model="gpt-4o-mini", protocol="openai_completions"),
+            "embedding": ServerModel(model="text-embedding-3-small"),
+        },
+        raw=VERSION_DATA,
+    )
+    assert seen == {
+        "authorization": f"Bearer {API_KEY}",
+        "method": "GET",
+        "url": f"{BASE_URL}/version",
+    }
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"prompt_set": "s", "prompts": {}, "models": {}},
+        {"revision": "r", "prompts": {}, "models": {}},
+        {"revision": "r", "prompt_set": "s", "prompts": [], "models": {}},
+        {"revision": "r", "prompt_set": "s", "prompts": {"answer": 1}, "models": {}},
+        {"revision": "r", "prompt_set": "s", "prompts": {}, "models": []},
+        {"revision": "r", "prompt_set": "s", "prompts": {}, "models": {"chat": "gpt"}},
+        {"revision": "r", "prompt_set": "s", "prompts": {}, "models": {"chat": {}}},
+        {
+            "revision": "r",
+            "prompt_set": "s",
+            "prompts": {},
+            "models": {"chat": {"model": "gpt", "protocol": 1}},
+        },
+    ],
+)
+def test_version_rejects_a_malformed_answer(data):
+    def handler(request):
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    with make_client(handler) as client, pytest.raises(TrelisError, match="malformed version"):
+        client.version()
+
+
+def test_version_ignores_an_unknown_field():
+    data = {**VERSION_DATA, "build_time": "2026-01-01T00:00:00Z"}
+
+    def handler(request):
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    with make_client(handler) as client:
+        version = client.version()
+
+    assert version.raw == data
 
 
 def test_upload_document_sends_multipart_file_and_comma_joined_access_list():
@@ -589,6 +669,26 @@ def test_a_trace_step_keeps_the_compaction_summary():
     assert step.expanded is None
 
 
+def test_a_trace_step_keeps_the_response_model():
+    step = TraceStep.from_json(
+        {
+            "step": "generate",
+            "technique": None,
+            "duration_ms": 900,
+            "model": "chat-model",
+            "response_model": "gpt-4o-2024-08-06",
+        }
+    )
+
+    assert step.response_model == "gpt-4o-2024-08-06"
+    assert (
+        TraceStep.from_json(
+            {"step": "generate", "technique": None, "duration_ms": 900, "model": "chat-model"}
+        ).response_model
+        is None
+    )
+
+
 def test_a_trace_step_ignores_an_unknown_field():
     step = TraceStep.from_json(
         {"step": "search", "duration_ms": 1, "candidates": 2, "future_field": {"x": 1}}
@@ -604,6 +704,7 @@ def test_a_trace_step_ignores_an_unknown_field():
         {"hypothetical": 7},
         {"summary": 7},
         {"tool": 7},
+        {"response_model": 7},
         {"compacted_turns": "three"},
         {"queries": "nope"},
         {"queries": [{"query": "q", "chunk_ids": "nope"}]},

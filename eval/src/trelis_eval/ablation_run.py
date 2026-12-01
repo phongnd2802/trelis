@@ -41,6 +41,8 @@ from .client import (
     ParentExpansion,
     QueryEvidence,
     RetrievedChunk,
+    ServerModel,
+    ServerVersion,
     TraceStep,
     TrelisClient,
     TrelisError,
@@ -67,7 +69,20 @@ from .metrics import (
     reciprocal_rank,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+RESPONSE_MODEL_ROLES = {
+    "generate": "chat",
+    "agent_step": "chat",
+    "rewrite_query": "chat",
+    "decompose_query": "chat",
+    "generate_hypothetical": "chat",
+    "compact_history": "chat",
+}
+"""The role each chat-calling trace step's response model belongs to.
+
+A step outside the table that names a response model goes under ``other``.
+"""
 
 MAX_CONCURRENCY = 32
 """The most questions one Ablation Run keeps in flight at once."""
@@ -413,7 +428,15 @@ class RunSummary:
 
 @dataclass(frozen=True)
 class AblationRun:
-    """One Golden Set scored under one Retrieval Config."""
+    """One Golden Set scored under one Retrieval Config.
+
+    ``server`` is the identity GET /version reported when the run started, and
+    ``response_models`` groups the models the provider named in the run's chat
+    calls by role. When the end identity differs or cannot be confirmed,
+    ``invalid_reason`` says what happened and ``server_end`` keeps the end
+    identity when there was one; a report refuses such a run and the gate fails
+    it.
+    """
 
     config: RetrievalConfig
     top_k: int
@@ -440,6 +463,16 @@ class AblationRun:
     # an earlier version's. A file written before this field reads every
     # Grader as version 1.
     grader_versions: dict[str, int] = field(default_factory=dict)
+    # What GET /version reported when the run started; None in a version-1 or
+    # version-2 file, which did not record it.
+    server: ServerVersion | None = None
+    # The server identity when the run finished, kept only when it changed, so
+    # an invalid file shows both sides of the change.
+    server_end: ServerVersion | None = None
+    # Role to sorted distinct response model values seen in the run's traces.
+    response_models: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Why the run cannot be compared with another one; None when it can.
+    invalid_reason: str | None = None
 
     def grader_version(self, name: str) -> int:
         """Return the version recorded for a Grader, 1 when the run has none."""
@@ -474,7 +507,10 @@ def run_ablation(
     ``principal_clients``; one without a Principal uses ``client``. With
     ``concurrency`` above 1, that many questions are in flight at once; errors
     are counted in the order their results arrive, the results keep Golden Set
-    order, and an abort cancels the questions not yet sent.
+    order, and an abort cancels the questions not yet sent. GET /version runs
+    before the first question and after the last; a start call that fails
+    raises, while a changed or unconfirmed end answer keeps the finished run
+    and marks it invalid with the reason.
     """
     _check_run_options(top_k, concurrency, max_consecutive_errors)
     clients = _check_principals(golden, principal_clients)
@@ -483,6 +519,7 @@ def run_ablation(
     client_for = _client_for(client, clients)
 
     started_at = utc_now()
+    server = client.version()
     results = _score_questions(
         lambda question: _score_retrieval_question(
             client_for(question.principal), question, manifest, config, top_k, clock
@@ -491,6 +528,7 @@ def run_ablation(
         concurrency,
         max_consecutive_errors,
     )
+    server_end, invalid_reason = _end_server_version(client, server)
     finished_at = utc_now()
     return AblationRun(
         config=config,
@@ -501,6 +539,10 @@ def run_ablation(
         summary=_summarize(results, (), AnswerMode.PIPELINE),
         concurrency=concurrency,
         model_mode=model_mode,
+        server=server,
+        server_end=server_end,
+        response_models=_response_models(results),
+        invalid_reason=invalid_reason,
     )
 
 
@@ -528,7 +570,8 @@ def run_answer_ablation(
     excluded from the means; a Grader's own failure is a ``grader_error``
     Grade and never a question error. The concurrency, abort-after-repeated-
     errors, evidence, Principal and forbidden-Document rules are the retrieval
-    run's.
+    run's, as is the GET /version check before the first question and after the
+    last; an end check that fails keeps the finished run and marks it invalid.
     """
     _check_run_options(top_k, concurrency, max_consecutive_errors)
     clients = _check_principals(golden, principal_clients)
@@ -539,6 +582,7 @@ def run_answer_ablation(
     validate_grader_names(names)
 
     started_at = utc_now()
+    server = client.version()
     results = _score_questions(
         lambda question: _score_answer_question(
             client_for(question.principal), question, manifest, config, top_k, graders, clock
@@ -547,6 +591,7 @@ def run_answer_ablation(
         concurrency,
         max_consecutive_errors,
     )
+    server_end, invalid_reason = _end_server_version(client, server)
     finished_at = utc_now()
     return AblationRun(
         config=config,
@@ -562,6 +607,10 @@ def run_answer_ablation(
         judge_model=judge_model,
         graders=names,
         grader_versions={grader.name: grader.version for grader in graders},
+        server=server,
+        server_end=server_end,
+        response_models=_response_models(results),
+        invalid_reason=invalid_reason,
     )
 
 
@@ -585,6 +634,86 @@ def _check_run_options(top_k: int, concurrency: int, max_consecutive_errors: int
         raise ValueError(
             f"max_consecutive_errors must be a non-negative integer, got {max_consecutive_errors!r}"
         )
+
+
+def _response_models(results: Sequence[QuestionResult]) -> dict[str, tuple[str, ...]]:
+    """Group each scored trace step's response model under its role."""
+    values: dict[str, set[str]] = {}
+    for result in results:
+        if result.status is not QuestionStatus.SCORED:
+            continue
+        for step in result.trace:
+            if not step.response_model:
+                continue
+            role = RESPONSE_MODEL_ROLES.get(step.step, "other")
+            values.setdefault(role, set()).add(step.response_model)
+    return {role: tuple(sorted(models)) for role, models in sorted(values.items())}
+
+
+def _server_change(start: ServerVersion, end: ServerVersion) -> str | None:
+    """Name every way GET /version changed between a run's start and end."""
+    if start.raw == end.raw:
+        return None
+    changes = []
+    if start.revision != end.revision:
+        changes.append(f"revision {start.revision} -> {end.revision}")
+    if start.prompt_set != end.prompt_set:
+        changes.append(f"prompt set {start.prompt_set} -> {end.prompt_set}")
+    for name in sorted(set(start.prompts) | set(end.prompts)):
+        before = start.prompts.get(name)
+        after = end.prompts.get(name)
+        if before != after:
+            changes.append(f"prompt {name} {_shown(before)} -> {_shown(after)}")
+    for role in sorted(set(start.models) | set(end.models)):
+        before = start.models.get(role)
+        after = end.models.get(role)
+        if before != after:
+            changes.append(f"models.{role} {_model_name(before)} -> {_model_name(after)}")
+    if not changes:
+        changes.append("the /version response changed")
+    return "server changed mid-run: " + "; ".join(changes)
+
+
+def _shown(value: str | None) -> str:
+    """Render an absent prompt version distinctly from an empty one."""
+    return "(absent)" if value is None else value
+
+
+def _end_server_version(
+    client: TrelisClient, server: ServerVersion
+) -> tuple[ServerVersion | None, str | None]:
+    """Read the end identity, keeping a finished run when the call fails.
+
+    The end identity is returned only when it differs from the start, so the
+    run and its header carry no redundant ``server_end``.
+    """
+    try:
+        end = client.version()
+    except TrelisError as exc:
+        return None, f"server could not be confirmed at the end: {_brief_error(exc)}"
+    except httpx.HTTPError as exc:
+        return None, f"server could not be confirmed at the end: {type(exc).__name__}"
+    reason = _server_change(server, end)
+    return (end, reason) if reason is not None else (None, None)
+
+
+def _brief_error(exc: TrelisError) -> str:
+    """Name a failed call by its status and code, never its response message."""
+    if exc.status >= 400:
+        detail = f"HTTP {exc.status}"
+        if exc.code is not None:
+            detail += f" (code {exc.code})"
+        return detail
+    return exc.message
+
+
+def _model_name(model: ServerModel | None) -> str:
+    """Render one role's model and protocol, marking a removed role."""
+    if model is None:
+        return "(absent)"
+    if model.protocol is None:
+        return model.model
+    return f"{model.model} ({model.protocol})"
 
 
 def _summarize(
@@ -1144,6 +1273,10 @@ class _RunHeader:
     judge_model: str | None
     graders: tuple[str, ...]
     grader_versions: dict[str, int]
+    server: ServerVersion | None
+    server_end: ServerVersion | None
+    response_models: dict[str, tuple[str, ...]]
+    invalid_reason: str | None
     regraded_at: str | None = None
     regraded_from: str | None = None
     regraded_from_sha256: str | None = None
@@ -1172,22 +1305,28 @@ class AblationRunFile:
 
 
 def write_ablation_run(path: str | Path, run_file: AblationRunFile) -> None:
-    """Write a run, its questions and its summary as versioned JSONL."""
+    """Write a run, its questions and its summary as versioned JSONL.
+
+    A run with a server identity writes schema 3; one without it, such as a
+    loaded version-1 or version-2 file being regraded, keeps the schema-2 shape
+    and loads back as before.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     run = run_file.run
+    version = SCHEMA_VERSION if run.server is not None else 2
     with path.open("w", encoding="utf-8") as out:
-        out.write(_dump(_run_record(run_file)) + "\n")
+        out.write(_dump(_run_record(run_file, version)) + "\n")
         for question in run.questions:
-            out.write(_dump(_question_record(question, run.kind)) + "\n")
-        out.write(_dump(_summary_record(run)) + "\n")
+            out.write(_dump(_question_record(question, run.kind, version)) + "\n")
+        out.write(_dump(_summary_record(run, version)) + "\n")
 
 
-def _run_record(run_file: AblationRunFile) -> dict[str, Any]:
+def _run_record(run_file: AblationRunFile, version: int) -> dict[str, Any]:
     """Build the header line of a results file."""
     run = run_file.run
     record: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": version,
         "type": "run",
         "kind": run.kind.value,
         "mode": run.mode.value,
@@ -1212,6 +1351,15 @@ def _run_record(run_file: AblationRunFile) -> dict[str, Any]:
         "harness_version": run_file.harness_version,
         "started_at": run.started_at,
     }
+    if version == SCHEMA_VERSION:
+        record["server"] = run.server.raw
+        record["response_models"] = {
+            role: list(models) for role, models in sorted(run.response_models.items())
+        }
+        if run.server_end is not None:
+            record["server_end"] = run.server_end.raw
+        if run.invalid_reason is not None:
+            record["invalid_reason"] = run.invalid_reason
     if run.kind is RunKind.ANSWER:
         record["judge_model"] = run.judge_model
         record["graders"] = list(run.graders)
@@ -1228,10 +1376,10 @@ def _run_record(run_file: AblationRunFile) -> dict[str, Any]:
     return record
 
 
-def _question_record(result: QuestionResult, kind: RunKind) -> dict[str, Any]:
+def _question_record(result: QuestionResult, kind: RunKind, version: int) -> dict[str, Any]:
     """Build one question line of a results file."""
     record: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": version,
         "type": "question",
         "id": result.id,
         "slices": list(result.slices),
@@ -1300,6 +1448,8 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
     }
     if step.model is not None:
         record["model"] = step.model
+    if step.response_model is not None:
+        record["response_model"] = step.response_model
     if step.candidates is not None:
         record["candidates"] = step.candidates
     if step.tool is not None:
@@ -1333,10 +1483,10 @@ def _trace_record(step: TraceStep) -> dict[str, Any]:
     return record
 
 
-def _summary_record(run: AblationRun) -> dict[str, Any]:
+def _summary_record(run: AblationRun, version: int) -> dict[str, Any]:
     """Build the summary line of a results file."""
     record: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": version,
         "type": "summary",
         "metrics": (
             {RECALL_ALL: run.summary.recall_all}
@@ -1417,6 +1567,10 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             judge_model=header.judge_model,
             graders=header.graders,
             grader_versions=header.grader_versions,
+            server=header.server,
+            server_end=header.server_end,
+            response_models=header.response_models,
+            invalid_reason=header.invalid_reason,
         ),
         sha256=file_sha256(path),
         regraded_at=header.regraded_at,
@@ -1437,8 +1591,10 @@ def _decode_line(path: Path, number: int, raw_line: str) -> tuple[str, dict[str,
     if not isinstance(value, dict):
         raise ValueError(f"{where}: expected a JSON object")
     version = value.get("schema_version")
-    if version not in (1, SCHEMA_VERSION):
-        raise ValueError(f"{where}: schema_version must be 1 or {SCHEMA_VERSION}, got {version!r}")
+    if version not in (1, 2, SCHEMA_VERSION):
+        raise ValueError(
+            f"{where}: schema_version must be 1, 2 or {SCHEMA_VERSION}, got {version!r}"
+        )
     return where, value
 
 
@@ -1470,6 +1626,10 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             "regraded_at",
             "regraded_from",
             "regraded_from_sha256",
+            "server",
+            "server_end",
+            "response_models",
+            "invalid_reason",
         },
         where,
         required=required,
@@ -1487,8 +1647,42 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         "regraded_at" in value or "regraded_from" in value or "regraded_from_sha256" in value
     ):
         raise ValueError(f"{where}: a version-1 run must not carry regrade fields")
-    if version == SCHEMA_VERSION and "kind" not in value:
-        raise ValueError(f"{where}: a version-{SCHEMA_VERSION} run needs 'kind'")
+    if version in (2, SCHEMA_VERSION) and "kind" not in value:
+        raise ValueError(f"{where}: a version-{version} run needs 'kind'")
+    if version == SCHEMA_VERSION:
+        missing_server_fields = sorted({"server", "response_models"} - set(value))
+        if missing_server_fields:
+            raise ValueError(
+                f"{where}: a version-{SCHEMA_VERSION} run needs field(s): "
+                + ", ".join(repr(name) for name in missing_server_fields)
+            )
+        server = _parse_server_version(value.get("server"), f"{where}: server")
+        response_models = _parse_response_models(
+            value.get("response_models"), f"{where}: response_models"
+        )
+        invalid_reason = optional_string_field(value, "invalid_reason", where)
+        if invalid_reason is not None and not invalid_reason.strip():
+            raise ValueError(f"{where}: 'invalid_reason' must not be empty")
+        server_end = (
+            _parse_server_version(value["server_end"], f"{where}: server_end")
+            if "server_end" in value
+            else None
+        )
+    else:
+        carried = sorted(
+            name
+            for name in ("server", "server_end", "response_models", "invalid_reason")
+            if name in value
+        )
+        if carried:
+            raise ValueError(
+                f"{where}: a version-{version} run must not carry "
+                + ", ".join(repr(name) for name in carried)
+            )
+        server = None
+        server_end = None
+        response_models = {}
+        invalid_reason = None
     kind = _parse_run_kind(value, where)
     config = _parse_config(value.get("config"), f"{where}: config")
     mode = _parse_answer_mode(value, where)
@@ -1561,6 +1755,10 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         judge_model=judge_model,
         graders=graders,
         grader_versions=grader_versions,
+        server=server,
+        server_end=server_end,
+        response_models=response_models,
+        invalid_reason=invalid_reason,
         regraded_at=regraded_at,
         regraded_from=regraded_from,
         regraded_from_sha256=regraded_from_sha256,
@@ -1603,6 +1801,35 @@ def _parse_grader_versions(
             + ", ".join(repr(name) for name in unknown)
         )
     return {name: versions[name] for name in graders}
+
+
+def _parse_server_version(value: Any, where: str) -> ServerVersion:
+    """Validate a server identity object recorded from GET /version."""
+    try:
+        return ServerVersion.from_json(value)
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
+def _parse_response_models(value: Any, where: str) -> dict[str, tuple[str, ...]]:
+    """Validate the role-to-response-models map of a run header."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}: expected a JSON object")
+    models: dict[str, tuple[str, ...]] = {}
+    for role, raw_models in value.items():
+        item_where = f"{where}[{role!r}]"
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError(f"{where}: role names must be non-empty strings")
+        if not isinstance(raw_models, list) or not raw_models:
+            raise ValueError(f"{item_where}: expected a non-empty list of model names")
+        if not all(isinstance(model, str) and model.strip() for model in raw_models):
+            raise ValueError(f"{item_where}: model names must be non-empty strings")
+        if len(set(raw_models)) != len(raw_models):
+            raise ValueError(f"{item_where}: model names must be distinct")
+        if raw_models != sorted(raw_models):
+            raise ValueError(f"{item_where}: model names must be in sorted order")
+        models[role] = tuple(raw_models)
+    return models
 
 
 def _parse_run_kind(value: dict[str, Any], where: str) -> RunKind:
@@ -1963,6 +2190,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 "summary",
                 "compacted_turns",
                 "tool",
+                "response_model",
             },
             item_where,
             required={"step", "technique", "duration_ms"},
@@ -2013,6 +2241,7 @@ def _parse_trace(value: Any, where: str) -> tuple[TraceStep, ...]:
                 summary=summary,
                 compacted_turns=compacted_turns,
                 tool=optional_string_field(item, "tool", item_where),
+                response_model=optional_string_field(item, "response_model", item_where),
             )
         )
     return tuple(steps)

@@ -10,12 +10,12 @@ Built from 4 Ablation Run results files and the price table alone: the same file
 
 Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader's interval covers its ok grades and excludes grader_error and not_applicable.
 
-| Retrieval Config | Recall@5 | Recall@10 | MRR | nDCG@10 | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer (USD) | Scored | Skipped | Error | Concurrency |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| bm25+dense+rerank | 0.736 [0.710, 0.757] | 0.840 [0.820, 0.863] | 0.895 [0.872, 0.927] | 0.774 [0.748, 0.795] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
-| bm25+dense | 0.666 [0.640, 0.690] | 0.811 [0.786, 0.828] | 0.828 [0.802, 0.859] | 0.714 [0.688, 0.735] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
-| bm25 | 0.621 [0.595, 0.660] | 0.744 [0.718, 0.766] | 0.780 [0.759, 0.827] | 0.658 [0.635, 0.680] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
-| dense | 0.630 [0.599, 0.651] | 0.779 [0.759, 0.796] | 0.797 [0.768, 0.820] | 0.678 [0.661, 0.701] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
+| Retrieval Config | Revision | Prompt Set Version | Chat model | Recall@5 | Recall@10 | MRR | nDCG@10 | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer (USD) | Scored | Skipped | Error | Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| bm25+dense+rerank | unknown | unknown | unknown | 0.736 [0.710, 0.757] | 0.840 [0.820, 0.863] | 0.895 [0.872, 0.927] | 0.774 [0.748, 0.795] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
+| bm25+dense | unknown | unknown | unknown | 0.666 [0.640, 0.690] | 0.811 [0.786, 0.828] | 0.828 [0.802, 0.859] | 0.714 [0.688, 0.735] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
+| bm25 | unknown | unknown | unknown | 0.621 [0.595, 0.660] | 0.744 [0.718, 0.766] | 0.780 [0.759, 0.827] | 0.658 [0.635, 0.680] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
+| dense | unknown | unknown | unknown | 0.630 [0.599, 0.651] | 0.779 [0.759, 0.796] | 0.797 [0.768, 0.820] | 0.678 [0.661, 0.701] | unknown | unknown | — | — | 441 | 59 | 0 | 4 |
 
 Latency is reported only for live and passthrough runs: a record run mixes recorded upstream calls with replayed ones, so its latency measures neither the provider nor the replay; a replay run replays every call, and a run from before model modes is unknown, so those cells show replayed or unknown.
 

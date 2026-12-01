@@ -13,6 +13,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fakes import version_response
 
 from trelis_eval.ablation_run import (
     HARNESS_VERSION,
@@ -699,6 +700,8 @@ class FilterServer:
         self.broken = broken
 
     def __call__(self, request):
+        if request.url.path == "/version":
+            return version_response()
         if request.method == "GET":
             if self.broken and request.url.path in {
                 "/documents/doc-secret-3",
@@ -902,6 +905,8 @@ class UnlistedCanaryServer:
     """Answers with a readable canary and an unlisted, unreadable one; probes 404."""
 
     def __call__(self, request):
+        if request.url.path == "/version":
+            return version_response()
         if request.method == "GET":
             return httpx.Response(
                 404,

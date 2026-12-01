@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ablation Matrix</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --ink: #1d1d1f;
+  --muted: #5f6368;
+  --line: #d8d8dd;
+  --head: #f4f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #17171b;
+    --ink: #ececf1;
+    --muted: #a0a0aa;
+    --line: #3a3a42;
+    --head: #232329;
+  }
+}
+body {
+  margin: 0;
+  padding: 2rem 1rem;
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 72rem; margin: 0 auto; }
+h1 { margin: 0 0 0.5rem; font-size: 1.75rem; }
+h2 { margin-top: 2rem; font-size: 1.25rem; }
+h3 { margin-top: 1.5rem; font-size: 1.05rem; }
+p { color: var(--muted); }
+code { font-size: 0.9em; }
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.15rem 1rem;
+  margin: 1.5rem 0;
+}
+dt { color: var(--muted); }
+dd { margin: 0; }
+.table-wrap { overflow-x: auto; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0 1.5rem;
+  font-size: 0.95rem;
+}
+caption { text-align: left; color: var(--muted); padding-bottom: 0.4rem; }
+th, td {
+  border-bottom: 1px solid var(--line);
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.note { font-size: 0.9rem; }
+.banner {
+  border-left: 4px solid #b26a00;
+  background: var(--head);
+  color: var(--ink);
+  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+}
+
+</style>
+</head>
+<body>
+<main>
+<h1>Ablation Matrix</h1>
+<p>Built from 2 Ablation Run results files alone: the same files and seed give this report byte for byte.</p>
+<dl>
+<dt>Golden Set</dt><dd><code>eval/data/multihop-rag/strat500-golden.jsonl</code></dd>
+<dt>Golden Set sha256</dt><dd><code>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</code></dd>
+<dt>Golden Set questions</dt><dd>3</dd>
+<dt>top_k</dt><dd>10</dd>
+<dt>Bootstrap</dt><dd>95% confidence, 50 resamples, seed 1</dd>
+</dl>
+<p>Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader&#x27;s interval covers its ok grades and excludes grader_error and not_applicable.</p>
+<p class="banner">Runs differ; comparing them is still allowed. Revision: a1b2c3d (dense), e4f5a6b (bm25). Prompt Set Version: 11111111 (dense), 22222222 (bm25). Prompts: answer 1a2b3c4d (dense), 9f8e7d6c (bm25). Models: chat gpt-4o-mini (dense), gpt-4o (bm25). Response models: chat gpt-4o-mini-2024-07-18 (dense), gpt-4o (bm25).</p>
+<div class="table-wrap">
+<table>
+<caption>Point estimate [95% confidence interval]. Latency is in milliseconds.</caption>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Revision</th>
+<th>Prompt Set Version</th>
+<th>Chat model</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Latency p50 (ms)</th>
+<th class="num">Latency p95 (ms)</th>
+<th class="num">Tokens</th>
+<th class="num">Cost per Correct Answer</th>
+<th class="num">Scored</th>
+<th class="num">Skipped</th>
+<th class="num">Error</th>
+<th class="num">Concurrency</th>
+</tr></thead>
+<tbody>
+<tr><td>dense</td><td>a1b2c3d</td><td>11111111</td><td>gpt-4o-mini</td><td class="num">0.500 [0.000, 0.833]</td><td class="num">0.833 [0.500, 1.000]</td><td class="num">0.500 [0.167, 1.000]</td><td class="num">0.633 [0.200, 1.000]</td><td class="num">20.0 [10.0, 40.0]</td><td class="num">40.0 [20.0, 40.0]</td><td class="num">—</td><td class="num">—</td><td class="num">3</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>bm25</td><td>e4f5a6b</td><td>22222222</td><td>gpt-4o</td><td class="num">0.500 [0.167, 1.000]</td><td class="num">0.833 [0.500, 1.000]</td><td class="num">0.500 [0.167, 1.000]</td><td class="num">0.633 [0.200, 0.900]</td><td class="num">20.0 [10.0, 40.0]</td><td class="num">40.0 [20.0, 40.0]</td><td class="num">—</td><td class="num">—</td><td class="num">3</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Runs</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Retrieval Config</th><th>Run ID</th><th>Harness version</th></tr></thead>
+<tbody>
+<tr><td>dense</td><td><code>run-1</code></td><td>0.1.0</td></tr>
+<tr><td>bm25</td><td><code>run-1</code></td><td>0.1.0</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Slices</h2>
+<h3>inference_query</h3>
+<p class="note">3 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>dense</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">0.833 [0.500, 1.000]</td><td class="num">0.500 [0.000, 0.833]</td><td class="num">0.633 [0.367, 1.000]</td><td class="num">3</td></tr>
+<tr><td>bm25</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">0.833 [0.667, 1.000]</td><td class="num">0.500 [0.167, 1.000]</td><td class="num">0.633 [0.367, 0.900]</td><td class="num">3</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Failure Attribution</h2>
+<p>No answer Ablation Run in this report, so there is nothing to attribute.</p>
+</main>
+</body>
+</html>

@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import escape
 from typing import Any, cast
 
@@ -46,7 +46,12 @@ from .ablation_run import (
 )
 from .attribution import FailureLabel, attribute_failure
 from .calibration import CalibrationStats, LabelFile, calibration_statistics
-from .client import FINISH_REASON_MAX_STEPS, TRACE_STEP_AGENT_STEP, TRACE_STEP_TOOL_CALL
+from .client import (
+    FINISH_REASON_MAX_STEPS,
+    TRACE_STEP_AGENT_STEP,
+    TRACE_STEP_TOOL_CALL,
+    ServerVersion,
+)
 from .golden import hop_count
 from .graders import CORRECTNESS, GradeStatus, default_grader_names, grader_label
 from .metrics import (
@@ -129,6 +134,10 @@ class MatrixRow:
     estimates: dict[str, MetricEstimate | None]
     cost: CostObservations = CostObservations()
     has_leakage: bool = False
+    # The server identity recorded by a schema-3 run; None in an older file.
+    server: ServerVersion | None = None
+    # Role to sorted distinct response model values seen in the run's traces.
+    response_models: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -222,6 +231,7 @@ def build_matrix(
     _check_confidence(confidence)
     if not run_files:
         raise ValueError("no results files to report on")
+    _check_valid(run_files)
     _check_comparable(run_files)
     grader_names = _report_grader_names(run_files)
     slice_names = _slice_names(run_files)
@@ -282,6 +292,8 @@ def build_matrix(
                 estimates=estimates,
                 cost=cost,
                 has_leakage=has_leakage,
+                server=run.server,
+                response_models=dict(run.response_models),
             )
         )
 
@@ -637,6 +649,9 @@ def render_markdown(matrix: AblationMatrix) -> str:
     lines += ["", _CI_NOTE, ""]
     if _mixed_concurrency(matrix.rows):
         lines += [_concurrency_note(matrix.rows), ""]
+    banner = _mismatch_banner(matrix)
+    if banner is not None:
+        lines += [banner, ""]
     lines += _markdown_table(columns, matrix.rows)
     lines += _markdown_notes(matrix)
     lines += [
@@ -689,6 +704,9 @@ def render_html(matrix: AblationMatrix) -> str:
     ]
     if _mixed_concurrency(matrix.rows):
         lines.append(f'<p class="note">{escape(_concurrency_note(matrix.rows))}</p>')
+    banner = _mismatch_banner(matrix)
+    if banner is not None:
+        lines.append(f'<p class="banner">{escape(banner)}</p>')
     lines += _html_table(
         columns,
         matrix.rows,
@@ -696,6 +714,7 @@ def render_html(matrix: AblationMatrix) -> str:
             f"Point estimate [{_confidence_label(matrix.confidence)} confidence interval]. "
             "Latency is in milliseconds."
         ),
+        text_columns=_MATRIX_TEXT_COLUMNS,
     )
     lines += [f'<p class="note">{escape(note)}</p>' for note in _notes(matrix)]
     lines += [
@@ -773,6 +792,17 @@ def _resample_percentile(percentile: int) -> Callable[[Sequence[float]], float]:
         return cast(float, nearest_rank_percentile(values, percentile))
 
     return statistic
+
+
+def _check_valid(run_files: Sequence[AblationRunFile]) -> None:
+    """Refuse a run the harness marked invalid: its metrics cannot be compared."""
+    for run_file in run_files:
+        run = run_file.run
+        if run.invalid_reason is not None:
+            raise ValueError(
+                f"results file for config {run.config.name!r} (run {run_file.run_id}) "
+                f"is invalid: {run.invalid_reason}"
+            )
 
 
 def _check_comparable(run_files: Sequence[AblationRunFile]) -> None:
@@ -1098,11 +1128,36 @@ def _unpriced_note(row: MatrixRow) -> str:
     return f"Cost per Correct Answer is — for {row.config}: " + "; ".join(reasons) + "."
 
 
+_UNKNOWN = "unknown"
+_MATRIX_TEXT_COLUMNS = frozenset({"Revision", "Prompt Set Version", "Chat model"})
+
+
+def _revision_cell(row: MatrixRow) -> str:
+    """Return the run's code revision, or ``unknown`` for an older file."""
+    return _UNKNOWN if row.server is None else row.server.revision
+
+
+def _prompt_set_cell(row: MatrixRow) -> str:
+    """Return the run's Prompt Set Version, or ``unknown`` for an older file."""
+    return _UNKNOWN if row.server is None else row.server.prompt_set
+
+
+def _chat_model_cell(row: MatrixRow) -> str:
+    """Return the chat role's model, or ``unknown`` when the run records none."""
+    if row.server is None:
+        return _UNKNOWN
+    chat = row.server.models.get("chat")
+    return _UNKNOWN if chat is None else chat.model
+
+
 def _columns(matrix: AblationMatrix) -> tuple[tuple[str, Callable[[MatrixRow], str]], ...]:
     """Return the matrix columns, with one Grader column per Grader in the report."""
     agent_rows = _has_agent_rows(matrix.rows)
     columns: list[tuple[str, Callable[[MatrixRow], str]]] = [
         ("Retrieval Config", lambda row: row.config),
+        ("Revision", _revision_cell),
+        ("Prompt Set Version", _prompt_set_cell),
+        ("Chat model", _chat_model_cell),
         *(
             (METRIC_LABELS[name], _mode_cell(name, AnswerMode.PIPELINE, _format_metric))
             for name in METRIC_NAMES
@@ -1396,6 +1451,7 @@ def _html_table[RowT](
     rows: Sequence[RowT],
     *,
     caption: str | None = None,
+    text_columns: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Format one HTML table, with an optional caption, as a scrollable block."""
     lines = ['<div class="table-wrap">', "<table>"]
@@ -1404,12 +1460,14 @@ def _html_table[RowT](
     lines += [
         "<thead><tr>",
         *(
-            f"<th>{escape(label)}</th>" if index == 0 else f'<th class="num">{escape(label)}</th>'
+            f"<th>{escape(label)}</th>"
+            if index == 0 or label in text_columns
+            else f'<th class="num">{escape(label)}</th>'
             for index, (label, _) in enumerate(columns)
         ),
         "</tr></thead>",
         "<tbody>",
-        *(_html_row(row, columns) for row in rows),
+        *(_html_row(row, columns, text_columns) for row in rows),
         "</tbody>",
         "</table>",
         "</div>",
@@ -1417,13 +1475,17 @@ def _html_table[RowT](
     return lines
 
 
-def _html_row[RowT](row: RowT, columns: Sequence[tuple[str, Callable[[RowT], str]]]) -> str:
+def _html_row[RowT](
+    row: RowT,
+    columns: Sequence[tuple[str, Callable[[RowT], str]]],
+    text_columns: frozenset[str] = frozenset(),
+) -> str:
     """Format one HTML table row."""
     cells = [
         f"<td>{escape(format_cell(row))}</td>"
-        if index == 0
+        if index == 0 or label in text_columns
         else f'<td class="num">{escape(format_cell(row))}</td>'
-        for index, (_, format_cell) in enumerate(columns)
+        for index, (label, format_cell) in enumerate(columns)
     ]
     return "<tr>" + "".join(cells) + "</tr>"
 
@@ -1451,6 +1513,93 @@ def _concurrency_note(rows: Sequence[MatrixRow]) -> str:
         f"These runs used different concurrency ({levels}); compare latency only "
         "within one concurrency."
     )
+
+
+_BANNER_INTRO = "Runs differ; comparing them is still allowed."
+
+
+def _mismatch_banner(matrix: AblationMatrix) -> str | None:
+    """Name what differs between the rows, or None when every row matches."""
+    rows = matrix.rows
+    if len(rows) < 2:
+        return None
+    sections = []
+    revisions = [_revision_cell(row) for row in rows]
+    if _differs(revisions):
+        sections.append("Revision: " + _per_config(rows, revisions) + ".")
+    prompt_sets = [_prompt_set_cell(row) for row in rows]
+    if _differs(prompt_sets):
+        sections.append("Prompt Set Version: " + _per_config(rows, prompt_sets) + ".")
+    prompt_lines = _prompt_differences(rows)
+    if prompt_lines:
+        sections.append("Prompts: " + "; ".join(prompt_lines) + ".")
+    model_lines = _model_differences(rows)
+    if model_lines:
+        sections.append("Models: " + "; ".join(model_lines) + ".")
+    response_lines = _response_model_differences(rows)
+    if response_lines:
+        sections.append("Response models: " + "; ".join(response_lines) + ".")
+    if not sections:
+        return None
+    return _BANNER_INTRO + " " + " ".join(sections)
+
+
+def _differs(values: Sequence[str]) -> bool:
+    """Say whether the rows carry more than one value."""
+    return len(set(values)) > 1
+
+
+def _per_config(rows: Sequence[MatrixRow], values: Sequence[str]) -> str:
+    """Render one value per config, in row order."""
+    return ", ".join(f"{value} ({row.config})" for row, value in zip(rows, values, strict=True))
+
+
+def _prompt_differences(rows: Sequence[MatrixRow]) -> list[str]:
+    """Name each Prompt whose version differs, with its per-config versions."""
+    names = sorted({name for row in rows if row.server is not None for name in row.server.prompts})
+    lines = []
+    for name in names:
+        values = [
+            _UNKNOWN if row.server is None else row.server.prompts.get(name, _UNKNOWN)
+            for row in rows
+        ]
+        if _differs(values):
+            lines.append(f"{name} {_per_config(rows, values)}")
+    return lines
+
+
+def _model_differences(rows: Sequence[MatrixRow]) -> list[str]:
+    """Name each configured role whose model differs, with its per-config values."""
+    roles = sorted({role for row in rows if row.server is not None for role in row.server.models})
+    lines = []
+    for role in roles:
+        values = [
+            (
+                _UNKNOWN
+                if row.server is None or role not in row.server.models
+                else row.server.models[role].model
+            )
+            for row in rows
+        ]
+        if _differs(values):
+            lines.append(f"{role} {_per_config(rows, values)}")
+    return lines
+
+
+def _response_model_differences(rows: Sequence[MatrixRow]) -> list[str]:
+    """Name each role whose response models differ across the rows recording it."""
+    roles = sorted({role for row in rows for role in row.response_models})
+    lines = []
+    for role in roles:
+        recorded = [
+            (row, " + ".join(row.response_models[role]))
+            for row in rows
+            if row.response_models.get(role)
+        ]
+        values = [value for _, value in recorded]
+        if _differs(values):
+            lines.append(f"{role} " + _per_config([row for row, _ in recorded], values))
+    return lines
 
 
 _HTML_STYLE = """\
@@ -1509,4 +1658,11 @@ th, td {
 thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 .note { font-size: 0.9rem; }
+.banner {
+  border-left: 4px solid #b26a00;
+  background: var(--head);
+  color: var(--ink);
+  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+}
 """
