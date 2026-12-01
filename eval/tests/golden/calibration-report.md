@@ -10,9 +10,9 @@ Built from 1 Ablation Run results file alone: the same files and seed give this 
 
 Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader's interval covers its ok grades and excludes grader_error and not_applicable.
 
-| Retrieval Config | Recall@5 | Recall@10 | MRR | nDCG@10 | Correctness | Faithfulness | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer | Scored | Skipped | Error | Concurrency |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| dense | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.625 [0.125, 1.000] · 1 error | 1.000 [1.000, 1.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | 2.0 [2.0, 2.0] | — | 5 | 0 | 0 | 1 |
+| Retrieval Config | Revision | Prompt Set Version | Chat model | Recall@5 | Recall@10 | MRR | nDCG@10 | Correctness | Faithfulness | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer | Scored | Skipped | Error | Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dense | unknown | unknown | unknown | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.625 [0.125, 1.000] · 1 error | 1.000 [1.000, 1.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | 2.0 [2.0, 2.0] | — | 5 | 0 | 0 | 1 |
 
 No price table was given, so Cost per Correct Answer is —; pass --prices with a price for each model the generate step names.
 

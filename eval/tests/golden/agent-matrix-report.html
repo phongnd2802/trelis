@@ -60,6 +60,13 @@ th, td {
 thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 .note { font-size: 0.9rem; }
+.banner {
+  border-left: 4px solid #b26a00;
+  background: var(--head);
+  color: var(--ink);
+  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+}
 
 </style>
 </head>
@@ -80,6 +87,9 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <caption>Point estimate [95% confidence interval]. Latency is in milliseconds.</caption>
 <thead><tr>
 <th>Retrieval Config</th>
+<th>Revision</th>
+<th>Prompt Set Version</th>
+<th>Chat model</th>
 <th class="num">Recall@5</th>
 <th class="num">Recall@10</th>
 <th class="num">MRR</th>
@@ -99,8 +109,8 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <th class="num">Concurrency</th>
 </tr></thead>
 <tbody>
-<tr><td>dense</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">—</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">12.0 [12.0, 12.0]</td><td class="num">8.000e-05 [4.000e-05, ∞]</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
-<tr><td>agent:dense</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">1.5 [1.0, 2.0]</td><td class="num">0.5 [0.0, 1.0]</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">10.0 [10.0, 20.0]</td><td class="num">20.0 [10.0, 20.0]</td><td class="num">12.0 [12.0, 12.0]</td><td class="num">8.000e-05 [4.000e-05, ∞]</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>dense</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">1.000 [1.000, 1.000]</td><td class="num">—</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">10.0 [10.0, 10.0]</td><td class="num">12.0 [12.0, 12.0]</td><td class="num">8.000e-05 [4.000e-05, ∞]</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>agent:dense</td><td>unknown</td><td>unknown</td><td>unknown</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">1.5 [1.0, 2.0]</td><td class="num">0.5 [0.0, 1.0]</td><td class="num">0.500 [0.000, 1.000]</td><td class="num">10.0 [10.0, 20.0]</td><td class="num">20.0 [10.0, 20.0]</td><td class="num">12.0 [12.0, 12.0]</td><td class="num">8.000e-05 [4.000e-05, ∞]</td><td class="num">2</td><td class="num">0</td><td class="num">0</td><td class="num">1</td></tr>
 </tbody>
 </table>
 </div>

@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import mean as statistics_mean
 
 import pytest
+from fakes import VERSION
 
 from trelis_eval.ablation_run import (
     METRIC_NAMES,
@@ -47,7 +48,7 @@ from trelis_eval.calibration import (
     write_label_file,
 )
 from trelis_eval.cli import DEFAULT_PRICES
-from trelis_eval.client import TraceStep, Usage
+from trelis_eval.client import ServerVersion, TraceStep, Usage
 from trelis_eval.graders import CITATION_PRECISION, CORRECTNESS, Grade, GradeStatus
 from trelis_eval.leakage import Leakage
 from trelis_eval.metrics import bootstrap_ci, mean, nearest_rank_percentile
@@ -538,6 +539,32 @@ def table_cells(line):
     return [cell.strip() for cell in line.strip().strip("|").split(" | ")]
 
 
+def running_server(**overrides):
+    """Build a /version identity like the fake server's, with overrides."""
+    return ServerVersion.from_json({**VERSION, **overrides})
+
+
+def versioned_run(
+    file,
+    *,
+    server=None,
+    response_models=None,
+    invalid_reason=None,
+    server_end=None,
+):
+    """Attach a server identity, response models and a verdict to a results file."""
+    return replace(
+        file,
+        run=replace(
+            file.run,
+            server=running_server() if server is None else server,
+            response_models={} if response_models is None else response_models,
+            invalid_reason=invalid_reason,
+            server_end=server_end,
+        ),
+    )
+
+
 def leakage_question(index, leaked, slices=("direct_request", "hops-0")):
     """Build one scored retrieval question with a Leakage verdict."""
     result = scored_question(index, (1.0, 1.0, 1.0, 1.0), 10.0)
@@ -723,7 +750,7 @@ def test_an_answer_run_with_all_three_graders_gets_three_columns_in_registry_ord
         for line in render_markdown(matrix).splitlines()
         if line.startswith("| Retrieval Config")
     )
-    assert header.split(" | ")[5:8] == [
+    assert header.split(" | ")[8:11] == [
         "Correctness",
         "Faithfulness",
         "Citation precision",
@@ -796,7 +823,7 @@ def test_a_grader_cell_with_no_failures_has_no_trailing_counts():
         if line.startswith("| dense |")
     )
 
-    cell = table_row.split(" | ")[5]
+    cell = table_row.split(" | ")[8]
     assert "[" in cell
     assert "·" not in cell
 
@@ -842,7 +869,7 @@ def test_a_retrieval_row_shows_a_dash_in_the_correctness_column():
         line for line in render_markdown(matrix).splitlines() if line.startswith("| bm25 |")
     )
     # The cell after nDCG@10 is the correctness column.
-    assert table_row.split(" | ")[5] == "—"
+    assert table_row.split(" | ")[8] == "—"
 
 
 def test_a_report_mixes_a_retrieval_row_and_an_answer_row():
@@ -856,7 +883,7 @@ def test_a_report_mixes_a_retrieval_row_and_an_answer_row():
     retrieval_row = next(line for line in markdown.splitlines() if line.startswith("| bm25 |"))
     answer_row = next(line for line in markdown.splitlines() if line.startswith("| dense |"))
 
-    assert retrieval_row.split(" | ")[5] == "—"
+    assert retrieval_row.split(" | ")[8] == "—"
     assert "0.500 [" in answer_row
 
 
@@ -1045,6 +1072,194 @@ def test_the_leakage_matrix_render_is_golden():
     assert_golden("leakage-matrix-report.html", render_html(matrix))
 
 
+def test_a_versioned_row_shows_the_revision_prompt_set_and_chat_model():
+    matrix = build_matrix([versioned_run(run_file("dense"))], seed=1, resamples=20)
+
+    lines = render_markdown(matrix).splitlines()
+    header = next(line for line in lines if line.startswith("| Retrieval Config"))
+    assert header.split(" | ")[1:4] == ["Revision", "Prompt Set Version", "Chat model"]
+    row = next(line for line in lines if line.startswith("| dense |"))
+    assert table_cells(row)[1:4] == [
+        "a1b2c3d",
+        VERSION["prompt_set"],
+        "gpt-4o-mini",
+    ]
+    assert matrix.rows[0].server == running_server()
+    html = render_html(matrix)
+    assert "<th>Revision</th>" in html
+    assert "<th>Prompt Set Version</th>" in html
+    assert "<th>Chat model</th>" in html
+    assert '<th class="num">Revision</th>' not in html
+
+
+def test_an_older_row_shows_unknown_for_the_three_new_columns():
+    matrix = build_matrix([run_file("dense")], seed=1, resamples=20)
+
+    row = next(
+        line for line in render_markdown(matrix).splitlines() if line.startswith("| dense |")
+    )
+    assert table_cells(row)[1:4] == ["unknown", "unknown", "unknown"]
+    assert matrix.rows[0].server is None
+    assert matrix.rows[0].response_models == {}
+
+
+def test_a_versioned_row_without_a_chat_role_shows_unknown_for_the_chat_model():
+    server = running_server(models={"embedding": {"model": "text-embedding-3-small"}})
+    matrix = build_matrix([versioned_run(run_file("dense"), server=server)], seed=1, resamples=20)
+
+    row = next(
+        line for line in render_markdown(matrix).splitlines() if line.startswith("| dense |")
+    )
+    assert table_cells(row)[1:4] == ["a1b2c3d", VERSION["prompt_set"], "unknown"]
+
+
+def test_a_banner_names_every_way_the_runs_differ():
+    other = running_server(
+        revision="e4f5a6b",
+        prompt_set="22222222",
+        prompts={"answer": "9f8e7d6c", "rewrite": "5e6f7a8b"},
+        models={
+            "chat": {"model": "gpt-4o", "protocol": "openai_completions"},
+            "embedding": {"model": "text-embedding-3-small"},
+        },
+    )
+    matrix = build_matrix(
+        [
+            versioned_run(
+                run_file("dense"),
+                response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+            ),
+            versioned_run(
+                run_file("bm25"),
+                server=other,
+                response_models={"chat": ("gpt-4o",)},
+            ),
+        ],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    assert "Runs differ; comparing them is still allowed." in markdown
+    assert "Revision: a1b2c3d (dense), e4f5a6b (bm25)." in markdown
+    assert f"Prompt Set Version: {VERSION['prompt_set']} (dense), 22222222 (bm25)." in markdown
+    assert "Prompts: answer 1a2b3c4d (dense), 9f8e7d6c (bm25)." in markdown
+    assert "Models: chat gpt-4o-mini (dense), gpt-4o (bm25)." in markdown
+    assert "Response models: chat gpt-4o-mini-2024-07-18 (dense), gpt-4o (bm25)." in markdown
+    assert 'class="banner"' in render_html(matrix)
+
+
+def test_a_banner_appears_when_an_older_run_is_mixed_with_a_versioned_one():
+    matrix = build_matrix(
+        [run_file("dense"), versioned_run(run_file("bm25"))],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    assert "Revision: unknown (dense), a1b2c3d (bm25)." in markdown
+    assert f"Prompt Set Version: unknown (dense), {VERSION['prompt_set']} (bm25)." in markdown
+    assert "Models: chat unknown (dense), gpt-4o-mini (bm25);" in markdown
+    assert "embedding unknown (dense), text-embedding-3-small (bm25)." in markdown
+
+
+def test_no_banner_appears_when_every_run_matches():
+    matrix = build_matrix(
+        [
+            versioned_run(
+                run_file("dense"),
+                response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+            ),
+            versioned_run(
+                run_file("bm25"),
+                response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+            ),
+        ],
+        seed=1,
+        resamples=20,
+    )
+
+    markdown = render_markdown(matrix)
+    assert "Runs differ" not in markdown
+    assert 'class="banner"' not in render_html(matrix)
+
+
+def test_a_retrieval_row_with_no_chat_calls_does_not_make_a_response_model_banner():
+    server = running_server()
+    retrieval = versioned_run(run_file("dense"), server=server)
+    answer = versioned_run(
+        answer_run_file("bm25", [1.0]),
+        server=server,
+        response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+    )
+
+    markdown = render_markdown(build_matrix([retrieval, answer], seed=1, resamples=20))
+
+    assert "Runs differ" not in markdown
+    assert "Response models" not in markdown
+
+
+def test_two_answer_rows_with_different_response_models_show_the_banner():
+    server = running_server()
+    first = versioned_run(
+        answer_run_file("dense", [1.0]),
+        server=server,
+        response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+    )
+    second = versioned_run(
+        answer_run_file("bm25", [1.0]),
+        server=server,
+        response_models={"chat": ("gpt-4o",)},
+    )
+
+    markdown = render_markdown(build_matrix([first, second], seed=1, resamples=20))
+
+    assert "Response models: chat gpt-4o-mini-2024-07-18 (dense), gpt-4o (bm25)." in markdown
+
+
+def test_an_invalid_run_makes_the_report_raise_with_its_reason():
+    run = versioned_run(
+        run_file("dense"),
+        invalid_reason="server changed mid-run: revision a1b2c3d -> e4f5a6b",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"dense.*invalid: server changed mid-run: revision a1b2c3d -> e4f5a6b",
+    ):
+        build_matrix([run], seed=1, resamples=20)
+
+
+def test_the_server_mismatch_matrix_render_is_golden():
+    other = running_server(
+        revision="e4f5a6b",
+        prompt_set="22222222",
+        prompts={"answer": "9f8e7d6c", "rewrite": "5e6f7a8b"},
+        models={
+            "chat": {"model": "gpt-4o", "protocol": "openai_completions"},
+            "embedding": {"model": "text-embedding-3-small"},
+        },
+    )
+    matrix = build_matrix(
+        [
+            versioned_run(
+                run_file("dense"),
+                response_models={"chat": ("gpt-4o-mini-2024-07-18",)},
+            ),
+            versioned_run(
+                run_file("bm25"),
+                server=other,
+                response_models={"chat": ("gpt-4o",)},
+            ),
+        ],
+        seed=1,
+        resamples=50,
+    )
+
+    assert_golden("server-matrix-report.md", render_markdown(matrix))
+    assert_golden("server-matrix-report.html", render_html(matrix))
+
+
 def test_one_column_per_grader_in_registry_order_then_sorted_unknown_names():
     full = multi_grader_answer_run_file(
         "dense",
@@ -1064,13 +1279,13 @@ def test_one_column_per_grader_in_registry_order_then_sorted_unknown_names():
     assert matrix.graders == ("correctness", "alpha", "zeta")
     lines = render_markdown(matrix).splitlines()
     header = next(line for line in lines if line.startswith("| Retrieval Config"))
-    assert header.split(" | ")[5:8] == ["Correctness", "alpha", "zeta"]
+    assert header.split(" | ")[8:11] == ["Correctness", "alpha", "zeta"]
     full_cells = next(line for line in lines if line.startswith("| dense |")).split(" | ")
     partial_cells = next(line for line in lines if line.startswith("| bm25 |")).split(" | ")
-    assert "0.500 [" in full_cells[6]
-    assert "0.500 [" in full_cells[7]
-    assert partial_cells[6] == "—"
-    assert partial_cells[7] == "—"
+    assert "0.500 [" in full_cells[9]
+    assert "0.500 [" in full_cells[10]
+    assert partial_cells[9] == "—"
+    assert partial_cells[10] == "—"
     assert matrix.rows[0].grader_outcomes == {
         "correctness": GradeOutcomes(scores=(1.0, 0.0), grader_error=0, not_applicable=0),
         "alpha": GradeOutcomes(scores=(0.0, 1.0), grader_error=0, not_applicable=0),

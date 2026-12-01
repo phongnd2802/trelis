@@ -209,6 +209,22 @@ with the next one; any other request error, including a 502 from a model
 provider that rejected the call, is recorded on the question and excluded from
 the means, not scored as zero. Errors alone do not change the exit code.
 
+Each results file also records what `GET /version` reported when the run
+started — the code revision, the Prompt Set Version, every Prompt Version and
+each configured model role — and, for every chat call, the response model the
+provider named. A run asks for `/version` before its first question and again
+after its last; if the two answers differ the file keeps both identities and
+is marked invalid with the reason, because the server changed under the run.
+If the end call fails, the finished run is kept and marked invalid the same
+way, with the status instead of a change; a start call that fails writes
+nothing. `trelis-eval report` refuses such a file and the gate fails it. The Ablation
+Matrix shows the revision, Prompt Set Version and chat model in three columns
+and puts a banner above the table when the compared runs differ, including
+when an older file has no server identity; a role's response models are
+compared only across the runs that recorded that role, so a retrieval run with
+no chat call does not make a banner. The banner is a warning, not an error:
+comparing two models or prompt sets is a valid use.
+
 ## Run an answer ablation
 
 An answer Ablation Run asks `POST /answer` with `debug: true`, computes the

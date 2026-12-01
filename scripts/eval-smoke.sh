@@ -255,7 +255,7 @@ export TRELIS_MODELS_CHAT_API_KEY="$chat_key"
 export TRELIS_MODELS_CHAT_PROTOCOL=openai-completions
 
 # Its own session, so teardown can kill the whole `go run` process tree.
-nohup setsid go run ./cmd/server -config config/trelis.yaml >"$state/trelis.log" 2>&1 &
+nohup setsid go run -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" ./cmd/server -config config/trelis.yaml >"$state/trelis.log" 2>&1 &
 echo $! > "$state/trelis.pid"
 wait_for 180 "Trelis at $base_url/readyz" curl -fsS -m 2 "$base_url/readyz"
 

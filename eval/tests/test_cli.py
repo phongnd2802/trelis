@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from fakes import AnswerServer
+from fakes import VERSION, AnswerServer, VersionResponder, serving_version
 
 from trelis_eval.ablation_run import (
     AblationRun,
@@ -26,7 +26,7 @@ from trelis_eval.ablation_run import (
     write_ablation_run,
 )
 from trelis_eval.cli import DEFAULT_PRICES, main
-from trelis_eval.client import Citation
+from trelis_eval.client import Citation, ServerVersion
 from trelis_eval.golden import (
     Evidence,
     GoldenQuestion,
@@ -327,7 +327,7 @@ def retrieval_chunk(document_id, chunk_id):
 
 
 class RetrievalServer:
-    """A MockTransport handler for POST /retrieve."""
+    """A MockTransport handler for POST /retrieve and GET /version."""
 
     def __init__(
         self,
@@ -336,14 +336,18 @@ class RetrievalServer:
         failing_queries=(),
         failure_status=400,
         trace=(),
+        versions=(VERSION,),
     ):
         self.results_by_query = results_by_query
         self.failing_queries = set(failing_queries)
         self.failure_status = failure_status
         self.trace = list(trace)
+        self.version = VersionResponder(versions)
         self.requests = []
 
     def __call__(self, request):
+        if request.url.path == "/version":
+            return self.version(request)
         body = json.loads(request.content)
         self.requests.append(body)
         if body["query"] in self.failing_queries:
@@ -517,7 +521,7 @@ def test_retrieval_run_asks_a_principal_question_with_its_key(tmp_path, monkeypa
             "--config",
             "dense",
         ],
-        transport=httpx.MockTransport(handler),
+        transport=httpx.MockTransport(serving_version(handler)),
     )
 
     assert code == 0
@@ -765,7 +769,7 @@ def test_retrieval_run_exits_one_when_no_question_was_scored(tmp_path, monkeypat
             "--model-mode",
             "passthrough",
         ],
-        transport=httpx.MockTransport(should_not_be_called),
+        transport=httpx.MockTransport(serving_version(should_not_be_called)),
     )
 
     assert code == 1
@@ -873,7 +877,7 @@ def test_retrieval_run_aborts_one_config_and_continues_with_the_next(tmp_path, m
     code, out_dir = run_retrieval(
         tmp_path,
         monkeypatch,
-        httpx.MockTransport(handler),
+        httpx.MockTransport(serving_version(handler)),
         "--config",
         "bm25",
         "--config",
@@ -912,7 +916,7 @@ def test_retrieval_run_aborts_a_config_after_repeated_question_errors(
     code, out_dir = run_retrieval(
         tmp_path,
         monkeypatch,
-        httpx.MockTransport(handler),
+        httpx.MockTransport(serving_version(handler)),
         "--max-consecutive-errors",
         "2",
     )
@@ -943,7 +947,7 @@ def test_retrieval_run_zero_max_consecutive_errors_keeps_the_question_errors(
     code, out_dir = run_retrieval(
         tmp_path,
         monkeypatch,
-        httpx.MockTransport(handler),
+        httpx.MockTransport(serving_version(handler)),
         "--max-consecutive-errors",
         "0",
     )
@@ -1593,6 +1597,7 @@ def write_gate_run(root: Path, recall: float) -> None:
             latency_p50=1.0,
             latency_p95=2.0,
         ),
+        server=ServerVersion.from_json(VERSION),
     )
     write_ablation_run(
         root / "bm25.jsonl",
@@ -2283,6 +2288,7 @@ def write_answer_results(
                 kind=RunKind.ANSWER,
                 judge_model=judge_model,
                 graders=tuple(graders),
+                server=ServerVersion.from_json(VERSION),
             ),
         ),
     )

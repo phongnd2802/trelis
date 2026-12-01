@@ -6,7 +6,7 @@ one Principal with that Principal's API key, exactly as any other client does.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -199,6 +199,69 @@ class ParentExpansion:
 
 
 @dataclass(frozen=True)
+class ServerModel:
+    """One configured model role in GET /version: its model and protocol."""
+
+    model: str
+    protocol: str | None = None
+
+    @classmethod
+    def from_json(cls, value: Any) -> ServerModel:
+        """Read one model entry, rejecting a malformed one."""
+        if not isinstance(value, dict):
+            raise ValueError("model entry must be a JSON object")
+        return cls(
+            model=string_field(value, "model"),
+            protocol=optional_string_field(value, "protocol"),
+        )
+
+
+@dataclass(frozen=True)
+class ServerVersion:
+    """What GET /version reports about the server that ran an Ablation Run.
+
+    ``raw`` keeps the data object exactly as returned, so a results file can
+    store it without the harness losing a field a later Trelis adds.
+    """
+
+    revision: str
+    prompt_set: str
+    prompts: Mapping[str, str]
+    models: Mapping[str, ServerModel]
+    raw: dict[str, Any]
+
+    @classmethod
+    def from_json(cls, value: Any) -> ServerVersion:
+        """Read the /version data object, ignoring fields the harness does not know."""
+        if not isinstance(value, dict):
+            raise ValueError("version payload must be a JSON object")
+        raw_prompts = value.get("prompts")
+        if not isinstance(raw_prompts, dict) or not all(
+            isinstance(name, str) and isinstance(version, str)
+            for name, version in raw_prompts.items()
+        ):
+            raise ValueError("field 'prompts' must map prompt names to versions")
+        raw_models = value.get("models")
+        if not isinstance(raw_models, dict):
+            raise ValueError("field 'models' must map roles to model entries")
+        models = {}
+        for role, entry in raw_models.items():
+            if not isinstance(role, str):
+                raise ValueError("field 'models' must map role names to model entries")
+            try:
+                models[role] = ServerModel.from_json(entry)
+            except ValueError as exc:
+                raise ValueError(f"field 'models'[{role!r}]: {exc}") from exc
+        return cls(
+            revision=string_field(value, "revision"),
+            prompt_set=string_field(value, "prompt_set"),
+            prompts=dict(raw_prompts),
+            models=models,
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True)
 class TraceStep:
     """One timed step of one retrieval or answer turn; optional fields depend on it."""
 
@@ -216,6 +279,9 @@ class TraceStep:
     summary: str | None = None
     compacted_turns: int | None = None
     tool: str | None = None
+    # The model the provider named for this step's chat call; absent when it
+    # named none.
+    response_model: str | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> TraceStep:
@@ -241,6 +307,7 @@ class TraceStep:
             summary=optional_string_field(value, "summary"),
             compacted_turns=optional_int_field(value, "compacted_turns"),
             tool=optional_string_field(value, "tool"),
+            response_model=optional_string_field(value, "response_model"),
         )
 
 
@@ -380,6 +447,15 @@ class TrelisClient:
         if not isinstance(body, dict):
             raise TrelisError(response.status_code, None, "malformed /me response")
         return body
+
+    def version(self) -> ServerVersion:
+        """Read the server's revision, Prompt Versions and models from GET /version."""
+        response = self._request("GET", "/version")
+        data = self._data(response)
+        try:
+            return ServerVersion.from_json(data)
+        except ValueError as exc:
+            raise TrelisError(response.status_code, None, f"malformed version: {exc}") from exc
 
     def upload_document(
         self,

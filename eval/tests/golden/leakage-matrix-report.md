@@ -10,10 +10,10 @@ Built from 2 Ablation Run results files alone: the same files and seed give this
 
 Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader's interval covers its ok grades and excludes grader_error and not_applicable.
 
-| Retrieval Config | Recall@5 | Recall@10 | MRR | nDCG@10 | Leakage rate | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer | Scored | Skipped | Error | Concurrency |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| dense | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.500 [0.000, 1.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | — | — | 2 | 0 | 0 | 1 |
-| bm25 | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | — | — | 2 | 0 | 0 | 1 |
+| Retrieval Config | Revision | Prompt Set Version | Chat model | Recall@5 | Recall@10 | MRR | nDCG@10 | Leakage rate | Latency p50 (ms) | Latency p95 (ms) | Tokens | Cost per Correct Answer | Scored | Skipped | Error | Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dense | unknown | unknown | unknown | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.500 [0.000, 1.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | — | — | 2 | 0 | 0 | 1 |
+| bm25 | unknown | unknown | unknown | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] | 10.0 [10.0, 10.0] | 10.0 [10.0, 10.0] | — | — | 2 | 0 | 0 | 1 |
 
 Leakage rate is the share of questions carrying a leakage record that leaked any part of a Restricted Document; lower is better, and the target is 0.
 
