@@ -1,0 +1,14 @@
+# CI and test override for compose.yaml: keeps the docling image out of the
+# compose smoke test, which must not pull a multi-GB model image.
+#
+#   COMPOSE_FILE=compose.yaml:compose.no-docling.yaml docker compose config --services
+#
+# Putting docling under a profile makes it inactive, so `up` neither starts nor
+# pulls it. Trelis gets an empty base URL, which disables the fallback
+# (ADR-0019), exactly as an operator without Docling runs it.
+services:
+  docling:
+    profiles: [docling]
+  trelis:
+    environment:
+      TRELIS_PARSING_DOCLING_BASE_URL: ""

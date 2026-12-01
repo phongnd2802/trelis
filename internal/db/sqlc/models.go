@@ -37,6 +37,8 @@ type Chunk struct {
 	EmbeddingModel pgtype.Text
 	// Parent Chunk of the Chunk; NULL when the Document was ingested without parent-child mode or before it was enabled, so a reader falls back to the Chunk itself
 	ParentID pgtype.UUID
+	// 1-based Source File pages the Chunk covers, from a Docling layout; NULL for Chunks not parsed by Docling
+	Pages []int32
 }
 
 // Question and answer conversations, one owner each
@@ -89,6 +91,8 @@ type Document struct {
 	IngestEventSeq int64
 	// The Access List includes everyone: every Principal may read the Document
 	Everyone bool
+	// Parser that produced the Document's parsed Markdown; NULL for Documents ingested before it was recorded
+	Parser pgtype.Text
 }
 
 type DocumentGroup struct {

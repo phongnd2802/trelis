@@ -39,10 +39,12 @@ type FormatRouter struct {
 }
 
 // NewFormatRouter returns the parser the ingest service uses.
-func NewFormatRouter(extractImages bool) *FormatRouter {
+// minCharsPerPage is the scan threshold passed to the anydoc parser: a PDF
+// with fewer non-whitespace runes per page is reported as a scan.
+func NewFormatRouter(extractImages bool, minCharsPerPage int) *FormatRouter {
 	return &FormatRouter{
 		plainText: NewPlainTextParser(),
-		anydoc:    NewAnydocParser(extractImages),
+		anydoc:    NewAnydocParser(extractImages, minCharsPerPage),
 	}
 }
 

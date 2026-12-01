@@ -239,6 +239,14 @@ definitions:
       id:
         description: Unique identifier of the Chunk
         type: string
+      pages:
+        description: |-
+          Pages lists the Source File pages the Chunk covers, sorted and
+          distinct, when its Document was parsed from a Docling conversion. It is
+          nil for a Chunk parsed from the Source File's own text.
+        items:
+          type: integer
+        type: array
       seq:
         description: Seq orders the Chunks of one Document, starting at 0
         type: integer
@@ -342,6 +350,13 @@ definitions:
       parse_status:
         description: Parse status of the Document
         type: string
+      parser:
+        allOf:
+        - $ref: '#/definitions/types.DocumentParser'
+        description: |-
+          Parser is the recorded name of whatever produced the Document's parsed
+          Markdown (plaintext, anydoc or docling), or nil for a Document ingested
+          before it was recorded.
       title:
         description: Title of the Document; the file name at upload
         type: string
@@ -349,6 +364,16 @@ definitions:
         description: Last updated time of the Document
         type: string
     type: object
+  types.DocumentParser:
+    enum:
+    - plaintext
+    - anydoc
+    - docling
+    type: string
+    x-enum-varnames:
+    - DocumentParserPlaintext
+    - DocumentParserAnydoc
+    - DocumentParserDocling
   types.Group:
     properties:
       id:
@@ -1093,7 +1118,9 @@ paths:
   /chunks/{id}:
     get:
       description: Returns the Chunk, without its embedding, when the caller can read
-        its Document. A Chunk that does not exist and one whose Document the caller
+        its Document. pages lists the Source File pages a Docling-converted Chunk
+        covers, sorted and distinct; it is null for a Chunk parsed from the Source
+        File's own text. A Chunk that does not exist and one whose Document the caller
         cannot read answer the same 404, so a Restricted Document's existence is not
         revealed.
       parameters:
@@ -1396,7 +1423,8 @@ paths:
       description: Returns the Document, or 404 when it does not exist or the caller
         cannot read it, so a Restricted Document's existence is not revealed. Only
         the owner sees its Access List. owned is true when the caller is the Document's
-        owner.
+        owner. parser names what produced its parsed Markdown (plaintext, anydoc or
+        docling), or is null for a Document ingested before it was recorded.
       parameters:
       - description: Document ID
         format: uuid

@@ -51,6 +51,9 @@ const (
 	DeleteWorkflowName = "document.delete"
 	// ParseAndChunkActivity parses a Source File and stores its Chunks.
 	ParseAndChunkActivity = "ingest.parse_and_chunk"
+	// ConvertWithDoclingActivity converts a Source File the parser could not
+	// index, such as a scan, and stores the converted Markdown and layout.
+	ConvertWithDoclingActivity = "ingest.convert_with_docling"
 	// EmbedBatchActivity embeds one seq range of a Document's Chunks.
 	EmbedBatchActivity = "ingest.embed_batch"
 	// CompleteActivity marks a Document completed once no Chunk lacks an

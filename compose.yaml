@@ -5,7 +5,8 @@
 #
 #   trelis       http://localhost:8080   (/healthz liveness, /readyz dependencies)
 #   web          http://localhost:3000   (Ask screen; nginx proxies /api to trelis)
-#   + everything in compose.dev.yaml (Postgres, Neo4j, Temporal and its UI, silo)
+#   + everything in compose.dev.yaml (Postgres, Neo4j, Temporal and its UI,
+#     silo, and docling-serve for the OCR fallback)
 #
 # Credentials are development defaults; override them through a .env file
 # next to this one (see .env.example).
@@ -47,6 +48,10 @@ services:
       TRELIS_STORAGE_S3_ENDPOINT: http://silo:9000
       TRELIS_STORAGE_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-trelis}
       TRELIS_STORAGE_S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-trelis-dev-secret}
+      # The OCR fallback converter (ADR-0019). It is not a depends_on: a slow
+      # Docling start must not block Trelis, and an unreadable Source File
+      # simply retries its conversion while Docling comes up.
+      TRELIS_PARSING_DOCLING_BASE_URL: http://docling:5001
     ports: ["127.0.0.1:8080:8080"]
     volumes:
       - trelis-logs:/var/log/trelis

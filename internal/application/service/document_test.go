@@ -748,7 +748,7 @@ func TestParseAndChunkWithAStaleUploadWritesNothing(t *testing.T) {
 		repository.NewChunkRepository(store), events, &fakeSourceFile{content: []byte("bytes")},
 		&fakeDocumentParser{markdown: "# Notes\n\nText.\n"}, nil, chunker.DefaultConfig())
 
-	_, err := svc.ParseAndChunk(ctx, doc.ID, staleUpload, 1)
+	_, err := svc.ParseAndChunk(ctx, doc.ID, staleUpload, 1, nil)
 	var superseded *types.SupersededUploadError
 	if !errors.As(err, &superseded) {
 		t.Fatalf("ParseAndChunk = %v, want *types.SupersededUploadError", err)
@@ -776,7 +776,10 @@ func (p *gatedParser) Parse(context.Context, *types.ParseRequest) (*types.ParseR
 		close(p.entered)
 		<-p.release
 	})
-	return &types.ParseResult{MarkdownContent: "# Notes\n\nText.\n"}, nil
+	return &types.ParseResult{
+		MarkdownContent: "# Notes\n\nText.\n",
+		Parser:          types.DocumentParserPlaintext,
+	}, nil
 }
 
 func TestParseAndChunkChecksTheUploadUnderTheDocumentRowLock(t *testing.T) {
@@ -792,7 +795,7 @@ func TestParseAndChunkChecksTheUploadUnderTheDocumentRowLock(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		_, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, 1)
+		_, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, 1, nil)
 		result <- err
 	}()
 	select {

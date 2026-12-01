@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev stack-up dev-up dev-down langfuse-up langfuse-down clean
+.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev docling-manual stack-up dev-up dev-down langfuse-up langfuse-down clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -88,6 +88,13 @@ web-test:
 
 web-dev:
 	cd web && pnpm dev
+
+# The manual Docling test (#76): starts only the docling service, runs the
+# build-tagged test against it and leaves the service running. The trelis
+# image is not built and CI never pulls docling.
+docling-manual:
+	docker compose -f compose.dev.yaml up -d --wait docling
+	go test -tags docling -count=1 -v ./internal/parser/docling/
 
 # Behind the integration build tag so `make test` needs no Docker; see
 # internal/integration. -count=1 because the cache cannot see the containers.

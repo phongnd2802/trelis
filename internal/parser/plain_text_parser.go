@@ -53,6 +53,7 @@ func (p *PlainTextParser) Parse(_ context.Context, req *types.ParseRequest) (*ty
 	}
 	return &types.ParseResult{
 		MarkdownContent: string(req.FileContent),
+		Parser:          types.DocumentParserPlaintext,
 		Metadata:        map[string]string{"parser": "plain-text"},
 	}, nil
 }

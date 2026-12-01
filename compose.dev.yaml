@@ -8,6 +8,7 @@
 #   postgres     localhost:5432          (databases: trelis, temporal, temporal_visibility)
 #   temporal     localhost:7233
 #   silo         http://localhost:9000   (S3 API; console http://localhost:9001)
+#   docling      http://localhost:5001   (OCR fallback converter, ADR-0019)
 #
 # `make test` and `make test-linked` run the Postgres-backed tests on this
 # server when it is up; an exported TRELIS_TEST_POSTGRES_DSN overrides it.
@@ -142,6 +143,24 @@ services:
     environment:
       TEMPORAL_ADDRESS: temporal:7233
     ports: ["127.0.0.1:8233:8080"]
+
+  # The OCR fallback converter (ADR-0019): a Source File anydoc cannot read,
+  # or a scan with too little text, is converted here and its Markdown
+  # indexed. The CPU image needs no GPU and is pinned; the tag is at least two
+  # weeks old. Trelis does not depend on it, so a slow start never blocks
+  # Trelis, and CI runs with compose.no-docling.yaml instead.
+  docling:
+    image: quay.io/docling-project/docling-serve-cpu:v1.38.2
+    ports: ["127.0.0.1:5001:5001"]
+    healthcheck:
+      # The image is Python, so this needs no curl; /health is a documented
+      # route of the pinned version.
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    restart: on-failure
 
 volumes:
   pgdata:

@@ -52,23 +52,27 @@ func NewActivities(ingest interfaces.IngestService, cleanup interfaces.DocumentC
 }
 
 // ParseAndChunk parses one upload of a Document's Source File, stores its
-// Chunks and Parent Chunks, and returns how many Chunks it stored, so the
-// workflow can divide them into embedding batches. A Source File that cannot
-// be parsed becomes a non-retryable application error carrying a reason safe
-// to store, as does a Document that is gone or an upload a re-upload
-// superseded; a storage or database failure is returned as-is, so Temporal
-// retries it.
-func (a *Activities) ParseAndChunk(ctx context.Context, documentID, uploadID string) (int, error) {
+// Chunks and Parent Chunks, logs the full chunking report, and returns only
+// the stored Chunk count and the reason the Source File needs the fallback
+// converter, which is the small shape the workflow keeps in its history. The
+// workflow then runs ConvertWithDocling and parses the converted text. A
+// Source File that cannot be parsed becomes a non-retryable application error
+// carrying a reason safe to store, as does a Document that is gone or an
+// upload a re-upload superseded; a storage or database failure is returned
+// as-is, so Temporal retries it.
+func (a *Activities) ParseAndChunk(ctx context.Context, documentID, uploadID string,
+	converted *types.ConvertedSource,
+) (types.ParseOutcome, error) {
 	id, err := parseDocumentID(documentID)
 	if err != nil {
-		return 0, err
+		return types.ParseOutcome{}, err
 	}
 	upload, err := parseUploadID(uploadID)
 	if err != nil {
-		return 0, err
+		return types.ParseOutcome{}, err
 	}
 	attempt := activity.GetInfo(ctx).Attempt
-	result, err := a.ingest.ParseAndChunk(ctx, id, upload, int(attempt))
+	report, err := a.ingest.ParseAndChunk(ctx, id, upload, int(attempt), converted)
 	if err != nil {
 		var unparseable *types.UnparseableError
 		if errors.As(err, &unparseable) {
@@ -76,30 +80,89 @@ func (a *Activities) ParseAndChunk(ctx context.Context, documentID, uploadID str
 			// is the safe part. It is also all the workflow history gets.
 			logger.Ctx(ctx).Warn("ingest: could not parse Source File",
 				zap.Stringer("document", id), zap.String("reason", unparseable.Reason))
-			return 0, temporal.NewNonRetryableApplicationError(unparseable.Reason, unparseableDocumentType, nil)
+			return types.ParseOutcome{},
+				temporal.NewNonRetryableApplicationError(unparseable.Reason, unparseableDocumentType, nil)
 		}
 		if mapped := nonRetryableIngestError(err); mapped != nil {
 			logger.Ctx(ctx).Warn("ingest: activity cannot retry",
 				zap.Stringer("document", id), zap.Stringer("upload", upload), zap.Error(err))
-			return 0, mapped
+			return types.ParseOutcome{}, mapped
 		}
 		fields := []zap.Field{zap.Stringer("document", id), zap.Int32("attempt", attempt), zap.Error(err)}
 		logActivityFailure(ctx, attempt, activityAttempts, "ingest: parse and chunk failed", fields)
-		return 0, err
+		return types.ParseOutcome{}, err
 	}
-	rejected := make([]string, len(result.Rejected))
-	for i, rejection := range result.Rejected {
+	outcome := types.ParseOutcome{Chunks: report.Chunks, NeedsConversion: report.NeedsConversion}
+	if report.NeedsConversion != "" {
+		logger.Ctx(ctx).Info("ingest: Source File needs conversion",
+			zap.Stringer("document", id), zap.Stringer("upload", upload),
+			zap.String("reason", string(report.NeedsConversion)))
+		return outcome, nil
+	}
+	rejected := make([]string, len(report.Rejected))
+	for i, rejection := range report.Rejected {
 		rejected[i] = rejection.Tier + ": " + rejection.Reason
 	}
 	logger.Ctx(ctx).Info("ingest: Chunks stored",
 		zap.Stringer("document", id),
 		zap.Stringer("upload", upload),
-		zap.Int("chunks", result.Chunks),
-		zap.Int("parent_chunks", result.ParentChunks),
-		zap.String("tier", result.Tier),
-		zap.Strings("tier_chain", result.TierChain),
+		zap.Int("chunks", report.Chunks),
+		zap.Int("parent_chunks", report.ParentChunks),
+		zap.String("tier", report.Tier),
+		zap.Strings("tier_chain", report.TierChain),
 		zap.Strings("rejected_tiers", rejected))
-	return result.Chunks, nil
+	return outcome, nil
+}
+
+// ConvertWithDocling converts one upload of a Document's Source File with
+// docling-serve and returns the key of the converted Markdown the workflow
+// parses next. It heartbeats before the first request and on every status
+// poll, so a long OCR cannot time out an attempt that is still working. A
+// converter rejection becomes a non-retryable application error carrying the
+// reason safe to store, as does a Document that is gone or an upload a
+// re-upload superseded; a network failure, a 5xx or a timeout is returned
+// as-is, so Temporal retries it.
+func (a *Activities) ConvertWithDocling(ctx context.Context, documentID, uploadID string,
+	reason types.ConversionReason,
+) (types.ConvertedSource, error) {
+	id, err := parseDocumentID(documentID)
+	if err != nil {
+		return types.ConvertedSource{}, err
+	}
+	upload, err := parseUploadID(uploadID)
+	if err != nil {
+		return types.ConvertedSource{}, err
+	}
+	// Beat once before the submit, which uploads the Source File: a large file
+	// on a slow link must not reach the heartbeat timeout before the first
+	// poll can beat.
+	activity.RecordHeartbeat(ctx)
+	converted, err := a.ingest.ConvertSource(ctx, id, upload, reason, func() {
+		activity.RecordHeartbeat(ctx)
+	})
+	if err != nil {
+		var unparseable *types.UnparseableError
+		if errors.As(err, &unparseable) {
+			logger.Ctx(ctx).Warn("ingest: converter rejected the Source File",
+				zap.Stringer("document", id), zap.String("reason", unparseable.Reason))
+			return types.ConvertedSource{},
+				temporal.NewNonRetryableApplicationError(unparseable.Reason, unparseableDocumentType, nil)
+		}
+		if mapped := nonRetryableIngestError(err); mapped != nil {
+			logger.Ctx(ctx).Warn("ingest: activity cannot retry",
+				zap.Stringer("document", id), zap.Stringer("upload", upload), zap.Error(err))
+			return types.ConvertedSource{}, mapped
+		}
+		attempt := activity.GetInfo(ctx).Attempt
+		fields := []zap.Field{zap.Stringer("document", id), zap.Stringer("upload", upload),
+			zap.Int32("attempt", attempt), zap.Error(err)}
+		logActivityFailure(ctx, attempt, doclingActivityAttempts, "ingest: converting Source File failed", fields)
+		return types.ConvertedSource{}, err
+	}
+	logger.Ctx(ctx).Info("ingest: Source File converted",
+		zap.Stringer("document", id), zap.Stringer("upload", upload),
+		zap.String("converter", string(converted.Converter)))
+	return converted, nil
 }
 
 // EmbedBatch embeds the Chunks of one seq range that have no embedding yet,

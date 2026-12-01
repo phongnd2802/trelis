@@ -97,6 +97,8 @@ type Querier interface {
 	// parent_id is NULL when the Document was ingested without parent-child
 	// mode, or before it was enabled, and the ID of the Parent Chunk the Chunk
 	// belongs to otherwise. A NULL means a reader falls back to the Chunk itself.
+	// pages is set only for a Chunk parsed from a Docling conversion, where the
+	// layout maps its rune range onto Source File pages.
 	InsertChunk(ctx context.Context, arg InsertChunkParams) error
 	// Allows tool for the rest of the Conversation. A repeated allowance is a
 	// no-op, so two approvals of the same tool in one Conversation cannot fail
@@ -264,6 +266,9 @@ type Querier interface {
 	// Document carries none, so the reason can neither go stale nor be set on a
 	// Document that did not fail. execrows lets the caller notice a missing row.
 	SetDocumentParseStatus(ctx context.Context, arg SetDocumentParseStatusParams) (int64, error)
+	// Records the parser that produced the parsed Markdown, in the transaction
+	// that commits the Chunks. execrows lets the caller notice a missing row.
+	SetDocumentParser(ctx context.Context, arg SetDocumentParserParams) (int64, error)
 	SetPrincipalOperator(ctx context.Context, arg SetPrincipalOperatorParams) (int64, error)
 	// Replaces the endpoint, timeout, allow-list and authentication of one stored
 	// server. bump_auth_generation advances the row's auth generation when the

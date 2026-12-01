@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/phongnd2802/trelis/internal/db"
 	"github.com/phongnd2802/trelis/internal/db/sqlc"
@@ -190,6 +191,23 @@ func (r *documentRepository) SetParseStatus(ctx context.Context, id uuid.UUID, s
 	})
 	if err != nil {
 		return fmt.Errorf("set parse status of document %s: %w", id, err)
+	}
+	if rows == 0 {
+		return ErrDocumentNotFound
+	}
+	return nil
+}
+
+// SetParser records the parser that produced the Document's parsed Markdown.
+// It starts no transaction: the caller runs it in the one that commits the
+// Chunks. A missing row is ErrDocumentNotFound.
+func (r *documentRepository) SetParser(ctx context.Context, id uuid.UUID, parser types.DocumentParser) error {
+	rows, err := r.store.Querier(ctx).SetDocumentParser(ctx, sqlc.SetDocumentParserParams{
+		ID:     id,
+		Parser: pgtype.Text{String: string(parser), Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("set parser of document %s: %w", id, err)
 	}
 	if rows == 0 {
 		return ErrDocumentNotFound
@@ -398,6 +416,10 @@ func fromRow(r sqlc.Document) *types.Document {
 	}
 	if r.ParseError.Valid {
 		doc.ParseError = r.ParseError.String
+	}
+	if r.Parser.Valid {
+		parser := types.DocumentParser(r.Parser.String)
+		doc.Parser = &parser
 	}
 	return doc
 }

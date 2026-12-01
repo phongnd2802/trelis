@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,6 +57,7 @@ func TestGetChunkAnswersTheChunkWithoutAnEmbedding(t *testing.T) {
 		ContextHeader: "Chương I",
 		StartOffset:   10,
 		EndOffset:     40,
+		Pages:         []int{1, 2},
 	}
 	reader := &readableChunkReader{byPrincipal: map[uuid.UUID]map[uuid.UUID]*types.Chunk{
 		alice.ID: {chunk.ID: chunk},
@@ -72,8 +74,12 @@ func TestGetChunkAnswersTheChunkWithoutAnEmbedding(t *testing.T) {
 	}
 	if got.ID != chunk.ID || got.DocumentID != chunk.DocumentID || got.Seq != chunk.Seq ||
 		got.Content != chunk.Content || got.ContextHeader != chunk.ContextHeader ||
-		got.StartOffset != chunk.StartOffset || got.EndOffset != chunk.EndOffset {
+		got.StartOffset != chunk.StartOffset || got.EndOffset != chunk.EndOffset ||
+		!slices.Equal(got.Pages, chunk.Pages) {
 		t.Errorf("chunk = %+v, want the stored Chunk %+v", got, chunk)
+	}
+	if !strings.Contains(rec.Body.String(), `"pages":[1,2]`) {
+		t.Errorf("body = %s, want the Chunk's pages", rec.Body)
 	}
 	if strings.Contains(rec.Body.String(), "embedding") {
 		t.Errorf("body = %s, want no embedding field", rec.Body)
@@ -117,5 +123,23 @@ func TestANonUUIDChunkIDIs400(t *testing.T) {
 	e := decode(t, rec)
 	if e.Success || e.Error == nil || e.Error.Code != 1000 {
 		t.Errorf("body = %s, want the bad-request error envelope", rec.Body)
+	}
+}
+
+func TestGetChunkAnswersNullPagesForAChunkWithoutThem(t *testing.T) {
+	chunk := &types.Chunk{
+		ID:         uuid.MustParse("0190d2a8-0000-7000-8000-000000000003"),
+		DocumentID: uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b3"),
+		Content:    "text from a Source File parsed directly",
+	}
+	reader := &readableChunkReader{byPrincipal: map[uuid.UUID]map[uuid.UUID]*types.Chunk{
+		alice.ID: {chunk.ID: chunk},
+	}}
+	rec := get(t, newChunkRouter(reader), "/chunks/"+chunk.ID.String(), "Bearer trelis_alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /chunks/%s = %d %s, want 200", chunk.ID, rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"pages":null`) {
+		t.Errorf("body = %s, want pages null for a Chunk not parsed by Docling", rec.Body)
 	}
 }

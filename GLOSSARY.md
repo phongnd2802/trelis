@@ -26,6 +26,10 @@ _Avoid_: Media, image (in prose), picture, asset
 A contiguous piece of a Document's text that is retrieved and cited on its own.
 _Avoid_: Passage, segment
 
+**Converter**:
+A service outside Trelis that turns a Source File the parser cannot index (a scan, or a format anydoc rejects) into Markdown and a page layout, which ingest then chunks and indexes. A Document records the name of whatever produced its Markdown as its `parser` (`plaintext`, `anydoc` or `docling`), so Docling is a Converter whose recorded parser name is `docling`; the conversion step and the service stay a Converter.
+_Avoid_: OCR engine (when meaning the whole converter)
+
 **Ingest Event**:
 One step of a Document's ingest, recorded in order with a sequence number per Document, so a client can follow the progress as a Server-Sent Events stream and resume from the last event it saw.
 _Avoid_: Ingest log, progress message, progress event

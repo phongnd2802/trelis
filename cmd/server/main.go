@@ -53,6 +53,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/models/embedding"
 	"github.com/phongnd2802/trelis/internal/models/rerank"
 	"github.com/phongnd2802/trelis/internal/parser"
+	"github.com/phongnd2802/trelis/internal/parser/docling"
 	"github.com/phongnd2802/trelis/internal/router"
 	"github.com/phongnd2802/trelis/internal/secrets"
 	"github.com/phongnd2802/trelis/internal/tracing"
@@ -361,18 +362,44 @@ func run(configPath string, args []string) (err error) {
 	// One Starter serves both roles: the ingest start and the delete cleanup.
 	documentService := service.NewDocumentService(dbStore, docRepo, principalRepo, eventRepo,
 		chunkRepo, figureRepo, files, starter, starter)
-	ingestActivities := ingest.NewActivities(service.NewIngestService(dbStore, docRepo,
-		chunkRepo, eventRepo, files, parser.NewFormatRouter(cfg.Figures.Enabled), embedder,
-		cfg.Chunking.SplitterConfig(),
+	// Docling is the fallback converter for a Source File anydoc cannot read
+	// or one that is a scan (ADR-0019). An empty base URL disables it, so
+	// such a file fails with "OCR not configured" instead of waiting for a
+	// service that is not configured. A slow Docling start never blocks
+	// Trelis: only the conversion activity talks to it.
+	ingestOptions := []service.IngestOption{
 		service.WithFigures(figureRepo, service.FigureSettings{
 			Enabled:        cfg.Figures.Enabled,
 			MinSidePx:      cfg.Figures.MinSidePx,
 			MinBytes:       cfg.Figures.MinBytes,
 			MaxPerDocument: cfg.Figures.MaxPerDocument,
-		})), documentService)
+		}),
+	}
+	if cfg.Parsing.Docling.Enabled() {
+		doclingClient, err := docling.NewClient(docling.Config{
+			BaseURL:      cfg.Parsing.Docling.BaseURL,
+			OCREngine:    cfg.Parsing.Docling.OCREngine,
+			OCRLang:      cfg.Parsing.Docling.Languages(),
+			PollInterval: cfg.Parsing.Docling.PollInterval,
+		})
+		if err != nil {
+			return fmt.Errorf("parsing.docling: %w", err)
+		}
+		ingestOptions = append(ingestOptions,
+			service.WithSourceConverter(docling.NewConverter(doclingClient)))
+	} else {
+		logger.Ctx(ctx).Warn("no Docling base URL configured; scanned Source Files will fail ingest")
+	}
+	ingestActivities := ingest.NewActivities(service.NewIngestService(dbStore, docRepo,
+		chunkRepo, eventRepo, files, parser.NewFormatRouter(cfg.Figures.Enabled, cfg.Parsing.Docling.MinCharsPerPage), embedder,
+		cfg.Chunking.SplitterConfig(), ingestOptions...), documentService)
+	// A conversion heartbeats on every poll, so a missed poll is a signal
+	// only if it lasts several intervals; one minute remains the floor.
+	doclingHeartbeatTimeout := max(time.Minute, 5*cfg.Parsing.Docling.PollInterval)
 	stopIngestWorker := startWorker(ctx, "ingest", cfg.Temporal.TaskQueue, func() worker.Worker {
 		return ingest.NewWorker(temporal, cfg.Temporal.TaskQueue, cfg.Temporal.ModelTaskQueue,
-			cfg.Models.Embedding.BatchSize, ingestActivities)
+			cfg.Models.Embedding.BatchSize, cfg.Parsing.Docling.Timeout, doclingHeartbeatTimeout,
+			ingestActivities)
 	})
 	defer stopIngestWorker()
 	stopModelWorker := startWorker(ctx, "models", cfg.Temporal.ModelTaskQueue, func() worker.Worker {

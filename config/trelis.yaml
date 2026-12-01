@@ -121,6 +121,28 @@ figures:
   # images are skipped. It must be at least 1 while figures are enabled.
   max_per_document: 200
 
+# Parsing. The in-process anydoc engine reads a Source File's own text. A file
+# it cannot read, or a scan with too little text, is converted by
+# docling-serve with OCR and the converted Markdown is indexed instead
+# (ADR-0019).
+parsing:
+  docling:
+    # docling-serve's origin. Empty disables the fallback, so such a file
+    # fails ingest with "OCR not configured" instead of waiting for a service
+    # that is not configured.
+    base_url: http://localhost:5001
+    # The OCR engine docling-serve runs and the languages it reads. Both are
+    # required while base_url is set.
+    ocr_engine: easyocr
+    ocr_lang: [en, vi]
+    # A PDF with fewer non-whitespace characters per page on average is a
+    # scan. Zero sends no readable PDF to Docling.
+    min_chars_per_page: 50
+    # One conversion, including the polling, is bounded by timeout and polled
+    # every poll_interval. It must be 0 < poll_interval < timeout.
+    timeout: 30m
+    poll_interval: 2s
+
 # Conversations. A follow-up question carries the Conversation's earlier turns
 # into retrieval so a query rewrite can resolve what it refers to. A long
 # conversation keeps working: history_budget bounds the turns carried verbatim

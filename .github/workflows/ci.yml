@@ -180,6 +180,12 @@ jobs:
   compose-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # Keep the multi-GB Docling model image out of CI. The override puts the
+    # service under a profile, so it is neither started nor pulled, and gives
+    # Trelis an empty base URL, the operator-without-OCR configuration
+    # (ADR-0019).
+    env:
+      COMPOSE_FILE: compose.yaml:compose.no-docling.yaml
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

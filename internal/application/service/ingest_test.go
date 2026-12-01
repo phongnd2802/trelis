@@ -62,11 +62,12 @@ func (fakeIngestStore) ExecTx(ctx context.Context, fn func(context.Context) erro
 }
 
 // fakeIngestDocuments answers with one Document and records the parse
-// statuses the service sets.
+// statuses and parser the service sets.
 type fakeIngestDocuments struct {
 	interfaces.DocumentRepository
 	doc      *types.Document
 	statuses []string
+	parser   *types.DocumentParser
 }
 
 func (f *fakeIngestDocuments) GetDocumentByID(context.Context, uuid.UUID) (*types.Document, error) {
@@ -75,6 +76,11 @@ func (f *fakeIngestDocuments) GetDocumentByID(context.Context, uuid.UUID) (*type
 
 func (f *fakeIngestDocuments) SetParseStatus(_ context.Context, _ uuid.UUID, status, _ string) error {
 	f.statuses = append(f.statuses, status)
+	return nil
+}
+
+func (f *fakeIngestDocuments) SetParser(_ context.Context, _ uuid.UUID, parser types.DocumentParser) error {
+	f.parser = &parser
 	return nil
 }
 
@@ -87,6 +93,8 @@ func (f *fakeIngestDocuments) GetDocumentUploadID(context.Context, uuid.UUID) (u
 type fakeSourceFile struct {
 	interfaces.FileService
 	content []byte
+	// objects, when set, are served by key before content.
+	objects map[string][]byte
 	written map[string][]byte
 	// writtenTypes records the content type each object was written with.
 	writtenTypes map[string]string
@@ -94,7 +102,10 @@ type fakeSourceFile struct {
 	putErr error
 }
 
-func (f *fakeSourceFile) GetFile(context.Context, string) (io.ReadCloser, error) {
+func (f *fakeSourceFile) GetFile(_ context.Context, key string) (io.ReadCloser, error) {
+	if data, ok := f.objects[key]; ok {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
 	return io.NopCloser(bytes.NewReader(f.content)), nil
 }
 
@@ -111,14 +122,29 @@ func (f *fakeSourceFile) PutObject(_ context.Context, key string, data []byte, c
 	return nil
 }
 
-// fakeDocumentParser returns a fixed Markdown body and image refs.
+// fakeDocumentParser returns a fixed Markdown body and image refs, or an
+// error.
 type fakeDocumentParser struct {
 	markdown  string
 	imageRefs []types.ImageRef
+	err       error
+	// noParser leaves the result's Parser empty, as a miswired parser would.
+	noParser bool
 }
 
 func (f *fakeDocumentParser) Parse(context.Context, *types.ParseRequest) (*types.ParseResult, error) {
-	return &types.ParseResult{MarkdownContent: f.markdown, ImageRefs: f.imageRefs}, nil
+	if f.err != nil {
+		return nil, f.err
+	}
+	result := &types.ParseResult{
+		MarkdownContent: f.markdown,
+		ImageRefs:       f.imageRefs,
+		Parser:          types.DocumentParserPlaintext,
+	}
+	if f.noParser {
+		result.Parser = ""
+	}
+	return result, nil
 }
 
 // figureReplace is one ReplaceFigures call.
@@ -219,7 +245,7 @@ func runParseAndChunk(t *testing.T, markdown string, splitter chunker.SplitterCo
 		&fakeSourceFile{content: []byte("the file's bytes are not the Markdown body here")},
 		&fakeDocumentParser{markdown: markdown}, nil, splitter)
 
-	result, err := svc.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, attempt)
+	result, err := svc.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, attempt, nil)
 	if err != nil {
 		t.Fatalf("ParseAndChunk: %v", err)
 	}
@@ -531,7 +557,7 @@ func TestAFailedChunkWriteLeavesNoParseFinishedEvent(t *testing.T) {
 	// one; parse_finished is inside the rolled-back transaction and never
 	// appears.
 	for attempt := 1; attempt <= 2; attempt++ {
-		if _, err := ingest.ParseAndChunk(ctx, doc.ID, doc.UploadID, attempt); err == nil {
+		if _, err := ingest.ParseAndChunk(ctx, doc.ID, doc.UploadID, attempt, nil); err == nil {
 			t.Fatalf("attempt %d: ParseAndChunk = nil, want the Chunk insert error", attempt)
 		}
 	}
@@ -567,7 +593,7 @@ func TestParseAndChunkMapsAMissingEventDocumentToNotFound(t *testing.T) {
 		&fakeSourceFile{content: []byte("bytes")},
 		&fakeDocumentParser{markdown: "# Notes\n\nText.\n"}, nil, chunker.DefaultConfig())
 
-	_, err := ingest.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, 1)
+	_, err := ingest.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, 1, nil)
 	var missing *types.DocumentNotFoundError
 	if !errors.As(err, &missing) {
 		t.Fatalf("ParseAndChunk = %v, want *types.DocumentNotFoundError when the Document row is gone", err)
@@ -730,7 +756,7 @@ func TestParseAndChunkStoresKeptFiguresAndCitesThemInTheChunks(t *testing.T) {
 		}, nil, chunker.DefaultConfig(),
 		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
 
-	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1, nil); err != nil {
 		t.Fatalf("ParseAndChunk: %v", err)
 	}
 
@@ -799,7 +825,7 @@ func TestParseAndChunkWritesTheSameFiguresOnEveryAttempt(t *testing.T) {
 		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
 
 	for attempt := 1; attempt <= 2; attempt++ {
-		if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, attempt); err != nil {
+		if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, attempt, nil); err != nil {
 			t.Fatalf("attempt %d: ParseAndChunk: %v", attempt, err)
 		}
 		figure, err := figures.GetFigure(ctx, doc.ID, uuid.NewSHA1(doc.UploadID, []byte("1")))
@@ -877,7 +903,7 @@ func TestParseAndChunkStoresNoFiguresWhenTheyAreOff(t *testing.T) {
 		}, nil, chunker.DefaultConfig(),
 		WithFigures(figures, FigureSettings{Enabled: false}))
 
-	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1, nil); err != nil {
 		t.Fatalf("ParseAndChunk: %v", err)
 	}
 	if len(figures.replaced) != 0 {
@@ -916,7 +942,7 @@ func TestParseAndChunkStoresTheRewrittenMarkdownItsChunksIndexInto(t *testing.T)
 		}, nil, chunker.DefaultConfig(),
 		WithFigures(&fakeIngestFigures{}, FigureSettings{Enabled: true, MaxPerDocument: 100}))
 
-	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1); err != nil {
+	if _, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1, nil); err != nil {
 		t.Fatalf("ParseAndChunk: %v", err)
 	}
 
@@ -963,7 +989,7 @@ func TestParseAndChunkReturnsAStorageFailureForTheMarkdown(t *testing.T) {
 		events, files, &fakeDocumentParser{markdown: "# Notes\n\nThe launch was in 2024.\n"},
 		nil, chunker.DefaultConfig())
 
-	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1)
+	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1, nil)
 	if !errors.Is(err, putErr) {
 		t.Fatalf("ParseAndChunk = %v, want the storage failure %v", err, putErr)
 	}
@@ -1002,7 +1028,7 @@ func TestParseAndChunkWritesNoFigureObjectWhenTheMarkdownHasNoChunks(t *testing.
 		}, nil, chunker.DefaultConfig(),
 		WithFigures(figures, FigureSettings{Enabled: true, MaxPerDocument: 100}))
 
-	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1)
+	_, err := svc.ParseAndChunk(context.Background(), documentID, uploadID, 1, nil)
 	var unparseable *types.UnparseableError
 	if !errors.As(err, &unparseable) {
 		t.Fatalf("ParseAndChunk = %v, want *types.UnparseableError for Markdown with no Chunks", err)
@@ -1035,7 +1061,7 @@ func TestAFailedChunkWriteLeavesNoFigureRows(t *testing.T) {
 		}, nil, chunker.DefaultConfig(),
 		WithFigures(repository.NewFigureRepository(store), FigureSettings{Enabled: true, MaxPerDocument: 100}))
 
-	if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, 1); err == nil {
+	if _, err := svc.ParseAndChunk(ctx, doc.ID, doc.UploadID, 1, nil); err == nil {
 		t.Fatal("ParseAndChunk = nil, want the Chunk insert error")
 	}
 	var rows int

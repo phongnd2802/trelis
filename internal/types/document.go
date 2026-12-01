@@ -50,6 +50,10 @@ type Document struct {
 	// ParseError is why the last parse failed; empty unless ParseStatus is
 	// failed. It names no file name or Document text.
 	ParseError string `json:"parse_error,omitempty"`
+	// Parser is the recorded name of whatever produced the Document's parsed
+	// Markdown (plaintext, anydoc or docling), or nil for a Document ingested
+	// before it was recorded.
+	Parser *DocumentParser `json:"parser"`
 	// Owned is true when the caller is the Document's owner. It names no
 	// Principal, so it reveals nothing about the Access List.
 	Owned bool `json:"owned"`

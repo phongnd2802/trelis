@@ -44,7 +44,7 @@ func (q *Queries) DeleteParentChunksByDocument(ctx context.Context, documentID u
 
 const getReadableChunk = `-- name: GetReadableChunk :one
 SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
-       c.start_offset, c.end_offset, c.created_at
+       c.start_offset, c.end_offset, c.created_at, c.pages
 FROM chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.id = $1 AND can_read_document(d.id, $2::uuid)
@@ -64,6 +64,7 @@ type GetReadableChunkRow struct {
 	StartOffset   int32
 	EndOffset     int32
 	CreatedAt     time.Time
+	Pages         []int32
 }
 
 // One Chunk by ID, only when the caller can read its Document. A Chunk of a
@@ -82,13 +83,14 @@ func (q *Queries) GetReadableChunk(ctx context.Context, arg GetReadableChunkPara
 		&i.StartOffset,
 		&i.EndOffset,
 		&i.CreatedAt,
+		&i.Pages,
 	)
 	return i, err
 }
 
 const insertChunk = `-- name: InsertChunk :exec
-INSERT INTO chunks (document_id, seq, content, context_header, start_offset, end_offset, parent_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO chunks (document_id, seq, content, context_header, start_offset, end_offset, parent_id, pages)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::int[])
 `
 
 type InsertChunkParams struct {
@@ -99,11 +101,14 @@ type InsertChunkParams struct {
 	StartOffset   int32
 	EndOffset     int32
 	ParentID      pgtype.UUID
+	Pages         []int32
 }
 
 // parent_id is NULL when the Document was ingested without parent-child
 // mode, or before it was enabled, and the ID of the Parent Chunk the Chunk
 // belongs to otherwise. A NULL means a reader falls back to the Chunk itself.
+// pages is set only for a Chunk parsed from a Docling conversion, where the
+// layout maps its rune range onto Source File pages.
 func (q *Queries) InsertChunk(ctx context.Context, arg InsertChunkParams) error {
 	_, err := q.db.Exec(ctx, insertChunk,
 		arg.DocumentID,
@@ -113,6 +118,7 @@ func (q *Queries) InsertChunk(ctx context.Context, arg InsertChunkParams) error 
 		arg.StartOffset,
 		arg.EndOffset,
 		arg.ParentID,
+		arg.Pages,
 	)
 	return err
 }
@@ -195,7 +201,7 @@ func (q *Queries) ListParentChunks(ctx context.Context, arg ListParentChunksPara
 
 const listReadableDocumentChunks = `-- name: ListReadableDocumentChunks :many
 SELECT c.id, c.document_id, c.seq, c.content, c.context_header,
-       c.start_offset, c.end_offset, c.created_at
+       c.start_offset, c.end_offset, c.created_at, c.pages
 FROM chunks c
 JOIN documents d ON d.id = c.document_id
 WHERE c.document_id = $1
@@ -221,6 +227,7 @@ type ListReadableDocumentChunksRow struct {
 	StartOffset   int32
 	EndOffset     int32
 	CreatedAt     time.Time
+	Pages         []int32
 }
 
 // A Document's Chunks from from_seq on, in seq order, only when the caller
@@ -251,6 +258,7 @@ func (q *Queries) ListReadableDocumentChunks(ctx context.Context, arg ListReadab
 			&i.StartOffset,
 			&i.EndOffset,
 			&i.CreatedAt,
+			&i.Pages,
 		); err != nil {
 			return nil, err
 		}

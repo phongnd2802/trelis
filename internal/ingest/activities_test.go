@@ -2,12 +2,14 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -19,19 +21,40 @@ import (
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
 
-// fakeIngestService answers ParseAndChunk with one fixed result; the other
-// methods are never called here, so the embedded interface can stay nil.
+// fakeIngestService answers ParseAndChunk and ConvertSource with fixed
+// results and records what the activities passed in; the other methods are
+// never called here, so the embedded interface can stay nil.
 type fakeIngestService struct {
 	interfaces.IngestService
-	result   types.ChunkingResult
-	attempt  int
-	uploadID uuid.UUID
+	report    types.ChunkingResult
+	attempt   int
+	uploadID  uuid.UUID
+	converted *types.ConvertedSource
+	// convertedSource and convertErr are what ConvertSource answers.
+	convertedSource types.ConvertedSource
+	convertErr      error
+	convertReason   types.ConversionReason
+	heartbeatCalls  int
 }
 
-func (f *fakeIngestService) ParseAndChunk(_ context.Context, _ uuid.UUID, uploadID uuid.UUID, attempt int) (types.ChunkingResult, error) {
+func (f *fakeIngestService) ParseAndChunk(_ context.Context, _ uuid.UUID, uploadID uuid.UUID,
+	attempt int, converted *types.ConvertedSource,
+) (types.ChunkingResult, error) {
 	f.attempt = attempt
 	f.uploadID = uploadID
-	return f.result, nil
+	f.converted = converted
+	return f.report, nil
+}
+
+func (f *fakeIngestService) ConvertSource(_ context.Context, _ uuid.UUID, _ uuid.UUID,
+	reason types.ConversionReason, heartbeat func(),
+) (types.ConvertedSource, error) {
+	f.convertReason = reason
+	if heartbeat != nil {
+		heartbeat()
+		f.heartbeatCalls++
+	}
+	return f.convertedSource, f.convertErr
 }
 
 func TestParseAndChunkActivityLogsTheChunkingReport(t *testing.T) {
@@ -42,7 +65,7 @@ func TestParseAndChunkActivityLogsTheChunkingReport(t *testing.T) {
 
 	documentID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000d1")
 	uploadID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000e1")
-	result := types.ChunkingResult{
+	report := types.ChunkingResult{
 		Chunks:       7,
 		ParentChunks: 2,
 		Tier:         string(chunker.TierHeuristic),
@@ -51,24 +74,25 @@ func TestParseAndChunkActivityLogsTheChunkingReport(t *testing.T) {
 			{Tier: string(chunker.TierHeading), Reason: "chunk 0 at [0,12) cuts a protected span"},
 		},
 	}
-	service := &fakeIngestService{result: result}
+	service := &fakeIngestService{report: report}
 	activity := NewActivities(service, nil)
 
-	// The activity environment supplies the activity context ParseAndChunk reads
-	// its attempt from, which a direct call does not.
+	// The activity environment supplies the activity context ParseAndChunk
+	// reads its attempt from, which a direct call does not.
 	suite := &testsuite.WorkflowTestSuite{}
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivity(activity.ParseAndChunk)
-	val, err := env.ExecuteActivity(activity.ParseAndChunk, documentID.String(), uploadID.String())
+	val, err := env.ExecuteActivity(activity.ParseAndChunk, documentID.String(), uploadID.String(),
+		(*types.ConvertedSource)(nil))
 	if err != nil {
 		t.Fatalf("ParseAndChunk: %v", err)
 	}
-	var got int
+	var got types.ParseOutcome
 	if err := val.Get(&got); err != nil {
 		t.Fatalf("read ParseAndChunk result: %v", err)
 	}
-	if got != result.Chunks {
-		t.Errorf("ParseAndChunk = %d, want the stored Chunk count %d", got, result.Chunks)
+	if got.Chunks != report.Chunks || got.NeedsConversion != "" {
+		t.Errorf("ParseAndChunk = %+v, want the stored Chunk count and no conversion", got)
 	}
 	if service.attempt != 1 {
 		t.Errorf("service got attempt %d, want the activity's first attempt 1", service.attempt)
@@ -112,6 +136,99 @@ func TestParseAndChunkActivityLogsTheChunkingReport(t *testing.T) {
 	}
 	if line := fmt.Sprint(entry); strings.Contains(line, "context_header") || strings.Contains(line, "content") {
 		t.Errorf("the Chunks stored line carries Chunk content: %s", line)
+	}
+}
+
+func TestParseAndChunkActivityReportsTheConversionReason(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	previous := zap.L()
+	zap.ReplaceGlobals(zap.New(core))
+	t.Cleanup(func() { zap.ReplaceGlobals(previous) })
+
+	documentID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000d7")
+	uploadID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000e7")
+	service := &fakeIngestService{report: types.ChunkingResult{
+		NeedsConversion: types.ConversionReasonScanned,
+	}}
+	activity := NewActivities(service, nil)
+
+	suite := &testsuite.WorkflowTestSuite{}
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterActivity(activity.ParseAndChunk)
+	val, err := env.ExecuteActivity(activity.ParseAndChunk, documentID.String(), uploadID.String(),
+		(*types.ConvertedSource)(nil))
+	if err != nil {
+		t.Fatalf("ParseAndChunk: %v", err)
+	}
+	var got types.ParseOutcome
+	if err := val.Get(&got); err != nil {
+		t.Fatalf("read ParseAndChunk result: %v", err)
+	}
+	if got.NeedsConversion != types.ConversionReasonScanned || got.Chunks != 0 {
+		t.Errorf("ParseAndChunk = %+v, want the scanned reason and no Chunks", got)
+	}
+	entries := logs.FilterMessage("ingest: Source File needs conversion").All()
+	if len(entries) != 1 || entries[0].ContextMap()["reason"] != string(types.ConversionReasonScanned) {
+		t.Errorf("logger saw %v, want one conversion line with the reason", logs.All())
+	}
+	if _, ok := entries[0].ContextMap()["chunks"]; ok {
+		t.Errorf("conversion line = %v, want no chunks field, which is always 0 there", entries[0].ContextMap())
+	}
+}
+
+func TestConvertWithDoclingActivityConvertsAndHeartbeats(t *testing.T) {
+	documentID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000d8")
+	uploadID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000e8")
+	service := &fakeIngestService{convertedSource: types.ConvertedSource{
+		Converter: types.DocumentParserDocling,
+		Key:       "converted.md",
+	}}
+	activity := NewActivities(service, nil)
+
+	suite := &testsuite.WorkflowTestSuite{}
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterActivity(activity.ConvertWithDocling)
+	val, err := env.ExecuteActivity(activity.ConvertWithDocling, documentID.String(), uploadID.String(),
+		types.ConversionReasonScanned)
+	if err != nil {
+		t.Fatalf("ConvertWithDocling: %v", err)
+	}
+	var converted types.ConvertedSource
+	if err := val.Get(&converted); err != nil {
+		t.Fatalf("read ConvertWithDocling result: %v", err)
+	}
+	if converted.Converter != types.DocumentParserDocling || converted.Key != "converted.md" {
+		t.Errorf("converted = %+v, want the service's converted Source", converted)
+	}
+	if service.convertReason != types.ConversionReasonScanned {
+		t.Errorf("reason = %q, want %q", service.convertReason, types.ConversionReasonScanned)
+	}
+	if service.heartbeatCalls != 1 {
+		t.Errorf("heartbeats = %d, want one through the activity's callback", service.heartbeatCalls)
+	}
+}
+
+func TestConvertWithDoclingActivityMapsARejectionToUnparseable(t *testing.T) {
+	documentID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000d9")
+	uploadID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000e9")
+	service := &fakeIngestService{convertErr: types.NewUnparseableError(
+		"the Source File could not be parsed", nil)}
+	activity := NewActivities(service, nil)
+
+	suite := &testsuite.WorkflowTestSuite{}
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterActivity(activity.ConvertWithDocling)
+	_, err := env.ExecuteActivity(activity.ConvertWithDocling, documentID.String(), uploadID.String(),
+		types.ConversionReasonAnydocError)
+	if err == nil {
+		t.Fatal("ConvertWithDocling = nil, want the rejection reported")
+	}
+	var appErr *temporal.ApplicationError
+	if !errors.As(err, &appErr) || appErr.Type() != unparseableDocumentType {
+		t.Fatalf("error = %v, want a non-retryable %s application error", err, unparseableDocumentType)
+	}
+	if appErr.Message() != "the Source File could not be parsed" {
+		t.Errorf("message = %q, want the safe reason", appErr.Message())
 	}
 }
 

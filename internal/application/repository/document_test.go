@@ -423,3 +423,55 @@ func TestDeleteDocumentRemovesItsChunksParentChunksAndAccessList(t *testing.T) {
 		t.Errorf("DeleteDocument(unknown) = %v, want ErrDocumentNotFound", err)
 	}
 }
+
+func TestSetParserRecordsTheParserAndAReplacementClearsIt(t *testing.T) {
+	s, ids := seeded(t)
+	ctx := context.Background()
+	docs := NewDocumentRepository(s)
+	doc := document(t, s, ids["alice"])
+
+	stored, err := docs.GetDocumentByID(ctx, doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocumentByID: %v", err)
+	}
+	if stored.Parser != nil {
+		t.Errorf("a new Document's parser = %v, want nil", *stored.Parser)
+	}
+
+	if err := docs.SetParser(ctx, doc.ID, types.DocumentParserDocling); err != nil {
+		t.Fatalf("SetParser: %v", err)
+	}
+	stored, err = docs.GetDocumentByID(ctx, doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocumentByID after SetParser: %v", err)
+	}
+	if stored.Parser == nil || *stored.Parser != types.DocumentParserDocling {
+		t.Errorf("parser = %v, want %q", stored.Parser, types.DocumentParserDocling)
+	}
+
+	if err := docs.SetParser(ctx, uuid.New(), types.DocumentParserAnydoc); !errors.Is(err, ErrDocumentNotFound) {
+		t.Errorf("SetParser(missing Document) = %v, want ErrDocumentNotFound", err)
+	}
+
+	updated := *doc
+	updated.UploadID = uuid.New()
+	updated.FileName = "v2.txt"
+	updated.FileType = "txt"
+	updated.FileSize = 2
+	updated.FileHash = uuid.NewString()
+	updated.ObjectKey = "documents/" + doc.ID.String() + "/" + updated.UploadID.String() + "/source"
+	replaced, err := docs.ReplaceDocumentUpload(ctx, &updated, doc.UploadID)
+	if err != nil {
+		t.Fatalf("ReplaceDocumentUpload: %v", err)
+	}
+	if replaced.Parser != nil {
+		t.Errorf("replaced Document's parser = %v, want nil cleared with the other per-upload fields", *replaced.Parser)
+	}
+	stored, err = docs.GetDocumentByID(ctx, doc.ID)
+	if err != nil {
+		t.Fatalf("GetDocumentByID after replacement: %v", err)
+	}
+	if stored.Parser != nil {
+		t.Errorf("stored parser after replacement = %v, want nil", *stored.Parser)
+	}
+}
