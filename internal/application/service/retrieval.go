@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
+	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -342,14 +343,16 @@ func recordChatStep(result *types.RetrievalResult, step types.TraceStep) int {
 
 // chatCall makes one non-streaming chat call for a first-stage query
 // technique and returns its reply with the step skeleton that records the
-// call: its step and technique, model, duration and usage. A nil reply is
-// not an error; the caller decides what a missing reply means.
+// call: its step and technique, model, duration, usage and response model.
+// prompt names the embedded prompt the call sends, so the model-call span
+// carries its Prompt Version; only the call's own context is stamped. A nil
+// reply is not an error; the caller decides what a missing reply means.
 func (s *retrievalService) chatCall(ctx context.Context, step string, technique types.RetrievalTechnique,
-	turns []types.ChatTurn,
+	prompt string, turns []types.ChatTurn,
 ) (*types.ChatResponse, types.TraceStep, error) {
 	model := s.chat.GetModelName()
 	start := time.Now()
-	reply, err := s.chat.Generate(ctx, turns)
+	reply, err := s.chat.Generate(tracing.WithPrompt(ctx, prompt), turns)
 	if err != nil {
 		return nil, types.TraceStep{}, err
 	}
@@ -362,6 +365,7 @@ func (s *retrievalService) chatCall(ctx context.Context, step string, technique 
 	if reply != nil {
 		usage := reply.Usage
 		traceStep.Usage = &usage
+		traceStep.ResponseModel = reply.ResponseModel
 	}
 	return reply, traceStep, nil
 }
@@ -384,7 +388,7 @@ func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 		return "", types.TraceStep{}, fmt.Errorf("build rewrite prompt: %w", err)
 	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepRewriteQuery,
-		types.RetrievalTechniqueQueryRewrite, turns)
+		types.RetrievalTechniqueQueryRewrite, promptRewrite, turns)
 	if err != nil {
 		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("rewrite query: %w", err)
@@ -441,7 +445,7 @@ func (s *retrievalService) summarizeHistory(ctx context.Context,
 	if err != nil {
 		return "", types.TraceStep{}, fmt.Errorf("build compaction prompt: %w", err)
 	}
-	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory, "", turns)
+	reply, step, err := s.chatCall(ctx, types.TraceStepCompactHistory, "", promptCompact, turns)
 	if err != nil {
 		return "", types.TraceStep{}, fmt.Errorf("compact history: %w", err)
 	}
@@ -491,7 +495,7 @@ func (s *retrievalService) decomposeQuery(ctx context.Context, query string) ([]
 		return nil, types.TraceStep{}, fmt.Errorf("build decomposition prompt: %w", err)
 	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepDecomposeQuery,
-		types.RetrievalTechniqueQueryDecomposition, turns)
+		types.RetrievalTechniqueQueryDecomposition, promptDecompose, turns)
 	if err != nil {
 		progress.Fail()
 		return nil, types.TraceStep{}, fmt.Errorf("decompose query: %w", err)
@@ -657,7 +661,7 @@ func (s *retrievalService) generateHypothetical(ctx context.Context,
 		return "", types.TraceStep{}, fmt.Errorf("build hypothetical prompt: %w", err)
 	}
 	reply, step, err := s.chatCall(ctx, types.TraceStepGenerateHypothetical,
-		types.RetrievalTechniqueHyDE, turns)
+		types.RetrievalTechniqueHyDE, promptHyDE, turns)
 	if err != nil {
 		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("generate hypothetical: %w", err)

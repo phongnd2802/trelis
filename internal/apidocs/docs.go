@@ -3166,6 +3166,10 @@ const docTemplate = `{
                     "description": "QueryIndex is the index into the decompose step's queries an\nembed_query, generate_hypothetical or search step ran for; it is set\nonly when the config names query_decomposition.",
                     "type": "integer"
                 },
+                "response_model": {
+                    "description": "ResponseModel is the model the provider reported answering, on a step\nthat made a chat call: the generate step of a Pipeline Answer, an\nagent_step, or a compact_history, rewrite_query, decompose_query or\ngenerate_hypothetical step. It is absent when the provider named none.",
+                    "type": "string"
+                },
                 "rewritten_query": {
                     "description": "RewrittenQuery is the query the techniques searched with, on the\nrewrite_query step: the model's reply, or the raw question when the\nreply was blank or too long.",
                     "type": "string"

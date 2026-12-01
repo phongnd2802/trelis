@@ -850,6 +850,13 @@ definitions:
           embed_query, generate_hypothetical or search step ran for; it is set
           only when the config names query_decomposition.
         type: integer
+      response_model:
+        description: |-
+          ResponseModel is the model the provider reported answering, on a step
+          that made a chat call: the generate step of a Pipeline Answer, an
+          agent_step, or a compact_history, rewrite_query, decompose_query or
+          generate_hypothetical step. It is absent when the provider named none.
+        type: string
       rewritten_query:
         description: |-
           RewrittenQuery is the query the techniques searched with, on the

@@ -11,6 +11,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/phongnd2802/trelis/internal/buildinfo"
+	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/tracing/spantest"
 )
@@ -50,6 +52,29 @@ func TestARequestSpanIsNamedByRouteAndCarriesNoSecrets(t *testing.T) {
 		t.Error("the span carries a url.full attribute")
 	}
 	spantest.AssertNoContent(t, spans, "query-content-marker", "trelis_alice")
+}
+
+func TestARequestSpanNamesThePromptSetAndRevision(t *testing.T) {
+	recorder := spantest.Capture(t)
+	h := newRouter(keyring{"trelis_alice": alice})
+
+	if rec := get(t, h, "/me", "Bearer trelis_alice"); rec.Code != http.StatusOK {
+		t.Fatalf("GET /me = %d, want 200", rec.Code)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	for key, want := range map[string]string{
+		"trelis.prompt_set.version": prompts.SetVersion(),
+		"trelis.revision":           buildinfo.Revision,
+	} {
+		value, ok := spantest.Attribute(spans[0], key)
+		if !ok || value.AsString() != want {
+			t.Errorf("%s = %q (present %v), want %q", key, value.AsString(), ok, want)
+		}
+	}
 }
 
 func TestAnUnknownRouteGetsAFixedSpanName(t *testing.T) {

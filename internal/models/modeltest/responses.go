@@ -94,7 +94,7 @@ type responseObject struct {
 	Object    string          `json:"object"`
 	CreatedAt int             `json:"created_at"`
 	Status    string          `json:"status"`
-	Model     string          `json:"model"`
+	Model     string          `json:"model,omitempty"`
 	Output    []outputItem    `json:"output"`
 	Usage     *responsesUsage `json:"usage"`
 }
@@ -118,7 +118,7 @@ func (p *FakeProvider) responses(w http.ResponseWriter, body []byte) (int, any) 
 	reply = p.resolve(prompt, reply)
 
 	resp := responseObject{
-		ID: p.nextID("resp"), Object: "response", CreatedAt: created, Status: "completed", Model: req.Model,
+		ID: p.nextID("resp"), Object: "response", CreatedAt: created, Status: "completed", Model: reply.Model,
 		Usage: &responsesUsage{InputTokens: reply.Usage.Input, OutputTokens: reply.Usage.Output, TotalTokens: reply.Usage.total()},
 	}
 	if reply.Text != "" {

@@ -120,6 +120,7 @@ func (c *loggingChat) Chat(ctx context.Context, messages []Message, opts *ChatOp
 		call.HasOutputTokens = true
 		call.InputTokens = resp.Usage.PromptTokens
 		call.OutputTokens = resp.Usage.CompletionTokens
+		call.ResponseModel = resp.ResponseModel
 	}
 	span.Finish(ctx, call, err)
 	if err != nil {
@@ -155,10 +156,11 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 	go func() {
 		defer close(out)
 		var (
-			usage     *types.TokenUsage
-			failed    bool
-			completed bool
-			cause     string
+			usage         *types.TokenUsage
+			responseModel string
+			failed        bool
+			completed     bool
+			cause         string
 		)
 	stream:
 		for resp := range inner {
@@ -168,6 +170,9 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 			}
 			if resp.Done && resp.Usage != nil {
 				usage = resp.Usage
+			}
+			if resp.ResponseModel != "" {
+				responseModel = resp.ResponseModel
 			}
 			select {
 			case out <- resp:
@@ -202,6 +207,7 @@ func (c *loggingChat) ChatStream(ctx context.Context, messages []Message, opts *
 			call.InputTokens = usage.PromptTokens
 			call.OutputTokens = usage.CompletionTokens
 		}
+		call.ResponseModel = responseModel
 		span.FinishCause(ctx, call, cause)
 	}()
 	return out, nil

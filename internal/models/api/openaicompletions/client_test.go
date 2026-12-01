@@ -285,6 +285,70 @@ func TestChatAndStream_FailedCallReturnsHTTPError(t *testing.T) {
 	}
 }
 
+func TestChat_ReturnsTheResponseModel(t *testing.T) {
+	p := newFakeProvider(t, jsonReply(`{
+		"model": "test-chat-2026-01-01",
+		"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hà Nội"}, "finish_reason": "stop"}]
+	}`))
+
+	resp, err := p.client("").Chat(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.ResponseModel != "test-chat-2026-01-01" {
+		t.Errorf("ResponseModel = %q, want test-chat-2026-01-01", resp.ResponseModel)
+	}
+}
+
+func TestChat_LeavesTheResponseModelEmptyWhenTheProviderNamesNone(t *testing.T) {
+	p := newFakeProvider(t, jsonReply(`{
+		"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hà Nội"}, "finish_reason": "stop"}]
+	}`))
+
+	resp, err := p.client("").Chat(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.ResponseModel != "" {
+		t.Errorf("ResponseModel = %q, want empty", resp.ResponseModel)
+	}
+}
+
+func TestChatStream_ClosingChunkCarriesTheFirstResponseModel(t *testing.T) {
+	p := newFakeProvider(t, sseReply(
+		`{"model":"test-chat-2026-01-01","choices":[{"index":0,"delta":{"content":"Hà"}}]}`,
+		`{"model":"test-chat-2026-02-02","choices":[{"index":0,"delta":{"content":" Nội"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`[DONE]`,
+	))
+
+	ch, err := p.client("").ChatStream(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	_, last := drain(t, ch)
+	if last.ResponseModel != "test-chat-2026-01-01" {
+		t.Errorf("closing chunk ResponseModel = %q, want the first non-empty one", last.ResponseModel)
+	}
+}
+
+func TestChatStream_ClosingChunkHasNoResponseModelWhenTheProviderNamesNone(t *testing.T) {
+	p := newFakeProvider(t, sseReply(
+		`{"choices":[{"index":0,"delta":{"content":"Hà"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`[DONE]`,
+	))
+
+	ch, err := p.client("").ChatStream(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	_, last := drain(t, ch)
+	if last.ResponseModel != "" {
+		t.Errorf("closing chunk ResponseModel = %q, want empty", last.ResponseModel)
+	}
+}
+
 func TestChatStream_StopsWhenContextIsCancelled(t *testing.T) {
 	release := make(chan struct{})
 	p := newFakeProvider(t, func(w http.ResponseWriter) {

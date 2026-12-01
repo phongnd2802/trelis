@@ -119,6 +119,132 @@ func TestAChatStreamIsOneSpanThatEndsWithItsUsage(t *testing.T) {
 	}
 }
 
+func TestAChatSpanCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "answer", Model: snapshot})
+	recorder := spantest.Capture(t)
+	core, logs := observer.New(zap.InfoLevel)
+	ctx := logger.WithContext(context.Background(), zap.New(core))
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.Chat(ctx, []Message{{Role: "user", Content: "prompt"}}, nil); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	value, ok := spantest.Attribute(spans[0], "gen_ai.response.model")
+	if !ok || value.AsString() != snapshot {
+		t.Errorf("gen_ai.response.model = %q (present %v), want %s", value.AsString(), ok, snapshot)
+	}
+	entries := logs.FilterMessage("model call").All()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d model-call lines, want 1", len(entries))
+	}
+	if got := entries[0].ContextMap()["response_model"]; got != snapshot {
+		t.Errorf("log response_model = %v, want %s", got, snapshot)
+	}
+}
+
+func TestAChatSpanWithoutAResponseModelCarriesNoAttribute(t *testing.T) {
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "answer", OmitModel: true})
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "prompt"}}, nil); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	if value, ok := spantest.Attribute(spans[0], "gen_ai.response.model"); ok {
+		t.Errorf("span carries gen_ai.response.model = %q", value.AsString())
+	}
+}
+
+func TestAChatStreamSpanCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	provider := modeltest.NewFakeProvider(t)
+	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "streamed answer", Model: snapshot})
+	recorder := spantest.Capture(t)
+	c, err := NewChat("models.chat", spanRole(t, provider))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "prompt"}}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	for range stream {
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	value, ok := spantest.Attribute(spans[0], "gen_ai.response.model")
+	if !ok || value.AsString() != snapshot {
+		t.Errorf("gen_ai.response.model = %q (present %v), want %s", value.AsString(), ok, snapshot)
+	}
+}
+
+func TestAResponsesChatStreamSpanCarriesTheResponseModel(t *testing.T) {
+	const snapshot = "test-chat-2026-01-01"
+	cases := []struct {
+		name  string
+		reply modeltest.Reply
+		want  bool
+	}{
+		{name: "snapshot", reply: modeltest.Reply{Text: "streamed answer", Model: snapshot}, want: true},
+		{name: "omitted", reply: modeltest.Reply{Text: "streamed answer", OmitModel: true}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := modeltest.NewFakeProvider(t)
+			provider.Reply(modeltest.Any(), tc.reply)
+			recorder := spantest.Capture(t)
+			role := spanRole(t, provider)
+			role.Protocol = api.APIOpenAIResponses
+			c, err := NewChat("models.chat", role)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			stream, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "prompt"}}, nil)
+			if err != nil {
+				t.Fatalf("ChatStream: %v", err)
+			}
+			for range stream {
+			}
+
+			spans := recorder.Ended()
+			if len(spans) != 1 {
+				t.Fatalf("recorded %d spans, want 1", len(spans))
+			}
+			value, ok := spantest.Attribute(spans[0], "gen_ai.response.model")
+			if tc.want && (!ok || value.AsString() != snapshot) {
+				t.Errorf("gen_ai.response.model = %q (present %v), want %s", value.AsString(), ok, snapshot)
+			}
+			if !tc.want && ok {
+				t.Errorf("span carries gen_ai.response.model = %q", value.AsString())
+			}
+		})
+	}
+}
+
 func TestAnAbandonedChatStreamEndsItsSpanInError(t *testing.T) {
 	provider := modeltest.NewFakeProvider(t)
 	provider.Reply(modeltest.Any(), modeltest.Reply{Text: "streamed answer"})

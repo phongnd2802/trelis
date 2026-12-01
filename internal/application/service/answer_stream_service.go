@@ -118,7 +118,7 @@ func (s *answerService) generatePipeline(ctx context.Context, id, principalID uu
 		s.failOrStop(ctx, id, cause)
 		return cause
 	}
-	stream, err := s.generator.GenerateStream(ctx, turns)
+	stream, err := s.generator.GenerateStream(tracing.WithPrompt(ctx, promptAnswer), turns)
 	if err != nil {
 		progress.Fail()
 		cause := fmt.Errorf("open streamed pipeline answer: %w", err)
@@ -309,10 +309,11 @@ func (s *answerService) Close(ctx context.Context) error {
 
 // answerReply is what one drained chat stream produced, for finishAnswer.
 type answerReply struct {
-	text         string
-	finishReason string
-	usage        types.TokenUsage
-	duration     time.Duration
+	text          string
+	finishReason  string
+	usage         types.TokenUsage
+	responseModel string
+	duration      time.Duration
 }
 
 // generate drains one open chat stream into the hub. It reports generate as
@@ -333,9 +334,10 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 	}
 
 	var (
-		text         strings.Builder
-		finishReason string
-		usage        types.TokenUsage
+		text          strings.Builder
+		finishReason  string
+		responseModel string
+		usage         types.TokenUsage
 	)
 	for {
 		select {
@@ -366,12 +368,14 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 					usage = *chunk.Usage
 				}
 				finishReason = chunk.FinishReason
+				responseModel = chunk.ResponseModel
 				progress.Finish(nil)
 				return s.finishAnswer(ctx, id, principalID, retrieved, answerReply{
-					text:         text.String(),
-					finishReason: finishReason,
-					usage:        usage,
-					duration:     time.Since(start),
+					text:          text.String(),
+					finishReason:  finishReason,
+					usage:         usage,
+					responseModel: responseModel,
+					duration:      time.Since(start),
 				}, req)
 			}
 		}
@@ -399,9 +403,10 @@ func (s *answerService) finishAnswer(ctx context.Context, id, principalID uuid.U
 		Answer:       answer,
 		FinishReason: reply.finishReason,
 		Debug: answerDebug(retrieved, types.TraceStep{
-			Step:       types.TraceStepGenerate,
-			DurationMS: reply.duration.Milliseconds(),
-			Model:      s.generator.GetModelName(),
+			Step:          types.TraceStepGenerate,
+			DurationMS:    reply.duration.Milliseconds(),
+			Model:         s.generator.GetModelName(),
+			ResponseModel: reply.responseModel,
 		}, reply.usage, req.Debug),
 	}) {
 		return errAnswerStreamEnded

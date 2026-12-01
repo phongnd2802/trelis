@@ -240,6 +240,81 @@ func TestChat_ErrorObjectAndFailedStatusAreErrors(t *testing.T) {
 	}
 }
 
+func TestChat_ReturnsTheResponseModel(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.Reply(modeltest.Any(), modeltest.Reply{Text: "Hà Nội", Model: "test-chat-2026-01-01"})
+	c := clientFor(p)
+
+	resp, err := c.Chat(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.ResponseModel != "test-chat-2026-01-01" {
+		t.Errorf("ResponseModel = %q, want test-chat-2026-01-01", resp.ResponseModel)
+	}
+}
+
+func TestChat_LeavesTheResponseModelEmptyWhenTheProviderNamesNone(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.Reply(modeltest.Any(), modeltest.Reply{Text: "Hà Nội", OmitModel: true})
+	c := clientFor(p)
+
+	resp, err := c.Chat(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if resp.ResponseModel != "" {
+		t.Errorf("ResponseModel = %q, want empty", resp.ResponseModel)
+	}
+}
+
+func TestChatStream_ClosingChunkCarriesTheResponseModel(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.Reply(modeltest.Any(), modeltest.Reply{Text: "Hà Nội", Model: "test-chat-2026-01-01"})
+	c := clientFor(p)
+
+	ch, err := c.ChatStream(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	_, last := drain(t, ch)
+	if last.ResponseModel != "test-chat-2026-01-01" {
+		t.Errorf("closing chunk ResponseModel = %q, want test-chat-2026-01-01", last.ResponseModel)
+	}
+}
+
+func TestChatStream_ClosingChunkKeepsTheFirstResponseModel(t *testing.T) {
+	c := sseStubClient(t,
+		`{"type":"response.created","response":{"status":"in_progress","model":"test-chat-2026-01-01"}}`,
+		`{"type":"response.output_text.delta","delta":"Hà Nội"}`,
+		`{"type":"response.completed","response":{"status":"completed","model":"test-chat-2026-02-02"}}`,
+	)
+
+	ch, err := c.ChatStream(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	_, last := drain(t, ch)
+	if last.ResponseModel != "test-chat-2026-01-01" {
+		t.Errorf("closing chunk ResponseModel = %q, want the model response.created named first", last.ResponseModel)
+	}
+}
+
+func TestChatStream_ClosingChunkHasNoResponseModelWhenTheProviderNamesNone(t *testing.T) {
+	p := modeltest.NewFakeProvider(t)
+	p.Reply(modeltest.Any(), modeltest.Reply{Text: "Hà Nội", OmitModel: true})
+	c := clientFor(p)
+
+	ch, err := c.ChatStream(context.Background(), question, nil)
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	_, last := drain(t, ch)
+	if last.ResponseModel != "" {
+		t.Errorf("closing chunk ResponseModel = %q, want empty", last.ResponseModel)
+	}
+}
+
 func TestChatStream_DeltasTextAndFinalUsage(t *testing.T) {
 	p := modeltest.NewFakeProvider(t)
 	text := "Xin chào thế giới hôm nay"

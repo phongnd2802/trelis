@@ -30,11 +30,15 @@ type ModelCall struct {
 	HasOutputTokens bool
 	InputTokens     int
 	OutputTokens    int
+	// ResponseModel is the model the provider reported answering, when it
+	// named one. It can be a snapshot behind the configured alias; it is never
+	// compared to Model.
+	ResponseModel string
 }
 
 // LogModelCall writes the one INFO line for a model call, successful or not.
 func LogModelCall(ctx context.Context, c ModelCall) {
-	fields := make([]zap.Field, 0, 11)
+	fields := make([]zap.Field, 0, 12)
 	if c.Role != "" {
 		fields = append(fields, zap.String("role", c.Role))
 	}
@@ -51,6 +55,9 @@ func LogModelCall(ctx context.Context, c ModelCall) {
 	)
 	if c.HTTPStatus != 0 {
 		fields = append(fields, zap.Int("http_status", c.HTTPStatus))
+	}
+	if c.ResponseModel != "" {
+		fields = append(fields, zap.String("response_model", c.ResponseModel))
 	}
 	if c.HasUsage {
 		fields = append(fields, zap.Int("input_tokens", c.InputTokens))
