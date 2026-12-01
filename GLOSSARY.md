@@ -193,8 +193,20 @@ The table of Ablation Runs across Retrieval Configs that shows what each Retriev
 _Avoid_: Leaderboard, benchmark results
 
 **Grader**:
-One check that scores an answer on one aspect, either by rule or by a judge model, and says when it could not score or had nothing to score.
+One check that scores an answer on one aspect, either by rule or by a judge model, and says when it could not score or had nothing to score. A Grader's version is the `major` of its Judge Spec.
 _Avoid_: Metric (when meaning the check itself), evaluator, scorer
+
+**Judge Spec**:
+The versioned YAML file in `eval/judges/` that holds one judge-based Grader's prompt, model, request params, parser id and `major`.
+_Avoid_: Judge config, prompt file, grader definition
+
+**Judge Fingerprint**:
+The first 12 hex characters of the canonical digest over a Judge Spec's parsed fields, naming one exact judge and distinct from its Grader's `major`.
+_Avoid_: Spec hash, prompt hash, version (when meaning the exact identity)
+
+**Calibration**:
+Measuring a judge-based Grader's Grades against a person's labels, stored per Judge Fingerprint and reported as agreement and Cohen's kappa.
+_Avoid_: Validation, benchmark, evaluation score
 
 **Slice**:
 A named subset of a Golden Set (e.g. comparison questions, three-hop questions, adversarial access questions) reported on its own.

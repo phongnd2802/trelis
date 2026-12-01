@@ -39,6 +39,8 @@ from trelis_eval.ablation_run import (
 )
 from trelis_eval.attribution import FailureLabel
 from trelis_eval.calibration import (
+    CalibrationEntry,
+    CalibrationRef,
     LabelEntry,
     LabelFile,
     LabelGoldenSetRef,
@@ -50,6 +52,7 @@ from trelis_eval.calibration import (
 from trelis_eval.cli import DEFAULT_PRICES
 from trelis_eval.client import ServerVersion, TraceStep, Usage
 from trelis_eval.graders import CITATION_PRECISION, CORRECTNESS, Grade, GradeStatus
+from trelis_eval.judge_specs import default_judge_specs
 from trelis_eval.leakage import Leakage
 from trelis_eval.metrics import bootstrap_ci, mean, nearest_rank_percentile
 from trelis_eval.prices import ModelPrice, PriceTable, load_prices
@@ -1772,6 +1775,223 @@ def test_without_labels_the_report_has_no_judge_calibration_section():
     assert matrix.calibration_tables == ()
     assert "Judge calibration" not in render_markdown(matrix)
     assert "Judge calibration" not in render_html(matrix)
+
+
+def calibration_entry(
+    grader,
+    major,
+    fingerprint,
+    agreement,
+    *,
+    model="qwen3.8-flash",
+    n=60,
+    inferred=False,
+    recorded_at="2026-01-01T00:00:00+00:00",
+    labels_sha256="a" * 64,
+):
+    """Build one stored calibration entry for the Judges table."""
+    return CalibrationEntry(
+        grader=grader,
+        major=major,
+        fingerprint=fingerprint,
+        model=model,
+        n=n,
+        agreement=agreement,
+        agreement_ci=(max(0.0, agreement - 0.05), min(1.0, agreement + 0.05)),
+        accuracy=agreement,
+        accuracy_ci=(max(0.0, agreement - 0.05), min(1.0, agreement + 0.05)),
+        kappa=0.5,
+        kappa_ci=(0.4, 0.6),
+        labels=CalibrationRef(path="eval/labels/labels.jsonl", sha256=labels_sha256),
+        run=CalibrationRef(path="eval/runs/run.jsonl", sha256="b" * 64),
+        inferred=inferred,
+        recorded_at=recorded_at,
+    )
+
+
+def judge_run(fingerprints, versions, judge_model="qwen3.8-flash"):
+    """Build the calibration answer run with fingerprints and versions set."""
+    run = calibration_answer_run()
+    return replace(
+        run,
+        run=replace(
+            run.run,
+            judge_model=judge_model,
+            grader_versions=versions,
+            grader_fingerprints=fingerprints,
+        ),
+    )
+
+
+def judge_table_rows(markdown):
+    """Parse the Judges table's body rows into their cells."""
+    lines = markdown.splitlines()
+    start = lines.index("## Judges")
+    rows = []
+    for line in lines[start + 1 :]:
+        if not line.startswith("|"):
+            if rows:
+                break
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells[0] in ("Grader", "---"):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def test_the_judges_table_marks_a_calibrated_and_an_uncalibrated_fingerprint():
+    specs = default_judge_specs()
+    run = judge_run(
+        {
+            "correctness": specs["correctness"].fingerprint,
+            "faithfulness": specs["faithfulness"].fingerprint,
+        },
+        {"correctness": 1, "faithfulness": 2},
+    )
+
+    matrix = build_matrix(
+        [run],
+        seed=1,
+        resamples=10,
+        calibration=[calibration_entry("correctness", 1, specs["correctness"].fingerprint, 0.9)],
+    )
+
+    rows = {(row.grader, row.major): row for row in matrix.judge_rows}
+    assert rows[("correctness", 1)].flag is None
+    assert rows[("correctness", 1)].agreement == 0.9
+    assert rows[("correctness", 1)].kappa == 0.5
+    assert rows[("faithfulness", 2)].flag == "uncalibrated"
+    assert rows[("faithfulness", 2)].agreement is None
+    markdown = render_markdown(matrix)
+    assert "## Judges" in markdown
+    parsed = judge_table_rows(markdown)
+    assert parsed[0][0] == "Correctness"
+    assert parsed[0][5] == "0.500 [0.400, 0.600]"
+    assert parsed[0][6] == "—"
+    assert parsed[1][0] == "Faithfulness"
+    assert parsed[1][6] == "uncalibrated"
+    assert "<h2>Judges</h2>" in render_html(matrix)
+
+
+def test_the_judges_table_marks_an_inferred_fingerprint_from_an_older_run():
+    specs = default_judge_specs()
+    run = judge_run({}, {"correctness": 1, "faithfulness": 2})
+
+    matrix = build_matrix(
+        [run],
+        seed=1,
+        resamples=10,
+        calibration=[
+            calibration_entry(
+                "correctness", 1, specs["correctness"].fingerprint, 0.9, inferred=True
+            )
+        ],
+    )
+
+    row = next(row for row in matrix.judge_rows if row.grader == "correctness")
+    assert row.fingerprint == specs["correctness"].fingerprint
+    assert row.inferred is True
+    assert row.flag is None
+    parsed = judge_table_rows(render_markdown(matrix))
+    assert parsed[0][2] == f"{specs['correctness'].fingerprint} (inferred)"
+
+
+def test_the_judges_table_shows_an_unknown_fingerprint_for_an_unattributable_run():
+    matrix = build_matrix([calibration_answer_run()], seed=1, resamples=10)
+
+    rows = {row.grader: row for row in matrix.judge_rows}
+    assert rows["correctness"].fingerprint is None
+    assert rows["correctness"].inferred is False
+    assert rows["correctness"].flag == "uncalibrated"
+    parsed = judge_table_rows(render_markdown(matrix))
+    assert parsed[0][2] == "unknown"
+    assert parsed[0][6] == "uncalibrated"
+
+
+def test_a_judges_agreement_below_the_previous_major_by_more_than_the_tolerance_regresses():
+    specs = default_judge_specs()
+    run = judge_run({"correctness": "abc123abc123"}, {"correctness": 2})
+    calibration = [
+        calibration_entry("correctness", 1, specs["correctness"].fingerprint, 0.9),
+        calibration_entry("correctness", 2, "abc123abc123", 0.8),
+    ]
+
+    matrix = build_matrix([run], seed=1, resamples=10, calibration=calibration)
+    tolerant = build_matrix(
+        [run], seed=1, resamples=10, calibration=calibration, calibration_tolerance=0.2
+    )
+
+    row = next(row for row in matrix.judge_rows if row.grader == "correctness")
+    tolerated = next(row for row in tolerant.judge_rows if row.grader == "correctness")
+    assert row.flag == "regressed"
+    assert tolerated.flag is None
+    assert judge_table_rows(render_markdown(matrix))[0][6] == "regressed"
+
+
+def test_a_regression_compares_with_the_highest_calibrated_major_below():
+    run = judge_run({"correctness": "abc123abc123"}, {"correctness": 3})
+    calibration = [
+        calibration_entry("correctness", 1, "111111111111", 0.9),
+        calibration_entry("correctness", 3, "abc123abc123", 0.8),
+    ]
+
+    matrix = build_matrix([run], seed=1, resamples=10, calibration=calibration)
+
+    row = next(row for row in matrix.judge_rows if row.grader == "correctness")
+    assert row.flag == "regressed"
+
+
+def test_a_regression_compares_with_the_latest_entry_of_the_highest_previous_major():
+    run = judge_run({"correctness": "abc123abc123"}, {"correctness": 2})
+    calibration = [
+        calibration_entry(
+            "correctness",
+            1,
+            "111111111111",
+            0.9,
+            recorded_at="2026-01-01T00:00:00+00:00",
+        ),
+        calibration_entry(
+            "correctness",
+            1,
+            "111111111111",
+            0.81,
+            recorded_at="2026-02-01T00:00:00+00:00",
+            labels_sha256="b" * 64,
+        ),
+        calibration_entry("correctness", 2, "abc123abc123", 0.8),
+    ]
+
+    matrix = build_matrix([run], seed=1, resamples=10, calibration=calibration)
+
+    row = next(row for row in matrix.judge_rows if row.grader == "correctness")
+    assert row.flag is None
+
+
+@pytest.mark.parametrize("tolerance", [-0.1, "loose"])
+def test_build_matrix_rejects_a_bad_calibration_tolerance(tolerance):
+    with pytest.raises(ValueError, match="calibration tolerance"):
+        build_matrix(
+            [calibration_answer_run()],
+            seed=1,
+            resamples=10,
+            calibration_tolerance=tolerance,
+        )
+
+
+def test_the_report_flags_an_unpinned_model_instead_of_failing(monkeypatch):
+    specs = dict(default_judge_specs())
+    specs["correctness"] = replace(specs["correctness"], model="gpt-4o", model_pinned=False)
+    monkeypatch.setattr("trelis_eval.report.report_judge_specs", lambda: specs)
+    run = judge_run({"correctness": specs["correctness"].fingerprint}, {"correctness": 1})
+
+    matrix = build_matrix([run], seed=1, resamples=10)
+
+    row = next(row for row in matrix.judge_rows if row.grader == "correctness")
+    assert row.model_pinned is False
+    assert row.flag == "model not pinned"
+    assert judge_table_rows(render_markdown(matrix))[0][6] == "model not pinned"
 
 
 class FixedSampler(random.Random):

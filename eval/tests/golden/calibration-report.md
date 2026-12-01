@@ -41,6 +41,13 @@ No price table was given, so Cost per Correct Answer is —; pass --prices with 
 | All | 5 | 0 (0%) | 2 (40%) | 0 (0%) | 0 (0%) | 3 (60%) |
 | inference_query | 5 | 0 (0%) | 2 (40%) | 0 (0%) | 0 (0%) | 3 (60%) |
 
+## Judges
+
+| Grader | Major | Fingerprint | Model | Agreement | Cohen's kappa | Flag |
+| --- | --- | --- | --- | --- | --- | --- |
+| Correctness | 1 | unknown | judge-model | — | — | uncalibrated |
+| Faithfulness | 1 | unknown | judge-model | — | — | uncalibrated |
+
 ## Judge calibration
 
 ### answer-1 · dense

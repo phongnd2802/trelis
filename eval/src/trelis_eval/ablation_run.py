@@ -51,6 +51,7 @@ from .client import (
 from .golden import GoldenQuestion
 from .graders import Grade, Grader, GradeStatus, GradingInput, validate_grader_names
 from .ingest import DocumentAccess
+from .judge_specs import FINGERPRINT_RE
 from .leakage import (
     Leakage,
     LeakageProbeError,
@@ -69,7 +70,9 @@ from .metrics import (
     reciprocal_rank,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+SERVER_SCHEMAS = (3, 4)
+"""The schemas whose header records the server identity."""
 
 RESPONSE_MODEL_ROLES = {
     "generate": "chat",
@@ -463,6 +466,9 @@ class AblationRun:
     # an earlier version's. A file written before this field reads every
     # Grader as version 1.
     grader_versions: dict[str, int] = field(default_factory=dict)
+    # Each judge-based Grader's Judge Fingerprint in a schema-4 file; a
+    # run written before schema 4 has none.
+    grader_fingerprints: dict[str, str] = field(default_factory=dict)
     # What GET /version reported when the run started; None in a version-1 or
     # version-2 file, which did not record it.
     server: ServerVersion | None = None
@@ -607,6 +613,9 @@ def run_answer_ablation(
         judge_model=judge_model,
         graders=names,
         grader_versions={grader.name: grader.version for grader in graders},
+        grader_fingerprints={
+            grader.name: grader.fingerprint for grader in graders if grader.fingerprint is not None
+        },
         server=server,
         server_end=server_end,
         response_models=_response_models(results),
@@ -1273,6 +1282,7 @@ class _RunHeader:
     judge_model: str | None
     graders: tuple[str, ...]
     grader_versions: dict[str, int]
+    grader_fingerprints: dict[str, str]
     server: ServerVersion | None
     server_end: ServerVersion | None
     response_models: dict[str, tuple[str, ...]]
@@ -1307,14 +1317,16 @@ class AblationRunFile:
 def write_ablation_run(path: str | Path, run_file: AblationRunFile) -> None:
     """Write a run, its questions and its summary as versioned JSONL.
 
-    A run with a server identity writes schema 3; one without it, such as a
-    loaded version-1 or version-2 file being regraded, keeps the schema-2 shape
-    and loads back as before.
+    A run with a server identity writes schema 4. A regraded run also writes
+    schema 4 even when its questions predate the server identity and it has no
+    `server`, because it is graded now with known Judge Specs. A run neither
+    with a server nor regraded, such as a loaded version-1 or version-2 file
+    being rewritten, keeps the schema-2 shape and loads back as before.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     run = run_file.run
-    version = SCHEMA_VERSION if run.server is not None else 2
+    version = SCHEMA_VERSION if run.server is not None or run_file.regraded_from is not None else 2
     with path.open("w", encoding="utf-8") as out:
         out.write(_dump(_run_record(run_file, version)) + "\n")
         for question in run.questions:
@@ -1352,7 +1364,7 @@ def _run_record(run_file: AblationRunFile, version: int) -> dict[str, Any]:
         "started_at": run.started_at,
     }
     if version == SCHEMA_VERSION:
-        record["server"] = run.server.raw
+        record["server"] = None if run.server is None else run.server.raw
         record["response_models"] = {
             role: list(models) for role, models in sorted(run.response_models.items())
         }
@@ -1368,6 +1380,12 @@ def _run_record(run_file: AblationRunFile, version: int) -> dict[str, Any]:
                 name: run.grader_versions[name]
                 for name in run.graders
                 if name in run.grader_versions
+            }
+        if version == SCHEMA_VERSION:
+            record["grader_fingerprints"] = {
+                name: run.grader_fingerprints[name]
+                for name in run.graders
+                if name in run.grader_fingerprints
             }
         if run_file.regraded_at is not None:
             record["regraded_at"] = run_file.regraded_at
@@ -1567,6 +1585,7 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             judge_model=header.judge_model,
             graders=header.graders,
             grader_versions=header.grader_versions,
+            grader_fingerprints=header.grader_fingerprints,
             server=header.server,
             server_end=header.server_end,
             response_models=header.response_models,
@@ -1591,9 +1610,9 @@ def _decode_line(path: Path, number: int, raw_line: str) -> tuple[str, dict[str,
     if not isinstance(value, dict):
         raise ValueError(f"{where}: expected a JSON object")
     version = value.get("schema_version")
-    if version not in (1, 2, SCHEMA_VERSION):
+    if version not in (1, 2, 3, SCHEMA_VERSION):
         raise ValueError(
-            f"{where}: schema_version must be 1, 2 or {SCHEMA_VERSION}, got {version!r}"
+            f"{where}: schema_version must be 1, 2, 3 or {SCHEMA_VERSION}, got {version!r}"
         )
     return where, value
 
@@ -1623,6 +1642,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             "judge_model",
             "graders",
             "grader_versions",
+            "grader_fingerprints",
             "regraded_at",
             "regraded_from",
             "regraded_from_sha256",
@@ -1643,20 +1663,27 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         raise ValueError(f"{where}: a version-1 run must not carry 'model_mode'")
     if version == 1 and "grader_versions" in value:
         raise ValueError(f"{where}: a version-1 run must not carry 'grader_versions'")
+    if version < SCHEMA_VERSION and "grader_fingerprints" in value:
+        raise ValueError(f"{where}: a version-{version} run must not carry 'grader_fingerprints'")
     if version == 1 and (
         "regraded_at" in value or "regraded_from" in value or "regraded_from_sha256" in value
     ):
         raise ValueError(f"{where}: a version-1 run must not carry regrade fields")
-    if version in (2, SCHEMA_VERSION) and "kind" not in value:
+    if version >= 2 and "kind" not in value:
         raise ValueError(f"{where}: a version-{version} run needs 'kind'")
-    if version == SCHEMA_VERSION:
+    if version in SERVER_SCHEMAS:
         missing_server_fields = sorted({"server", "response_models"} - set(value))
         if missing_server_fields:
             raise ValueError(
                 f"{where}: a version-{SCHEMA_VERSION} run needs field(s): "
                 + ", ".join(repr(name) for name in missing_server_fields)
             )
-        server = _parse_server_version(value.get("server"), f"{where}: server")
+        server_value = value.get("server")
+        server = (
+            None
+            if server_value is None
+            else _parse_server_version(server_value, f"{where}: server")
+        )
         response_models = _parse_response_models(
             value.get("response_models"), f"{where}: response_models"
         )
@@ -1706,6 +1733,14 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         if len(set(graders)) != len(graders):
             raise ValueError(f"{where}: 'graders' must not list a Grader twice")
         grader_versions = _parse_grader_versions(value, graders, where)
+        if version == SCHEMA_VERSION:
+            if "grader_fingerprints" not in value:
+                raise ValueError(
+                    f"{where}: a version-{SCHEMA_VERSION} answer run needs 'grader_fingerprints'"
+                )
+            grader_fingerprints = _parse_grader_fingerprints(value, graders, where)
+        else:
+            grader_fingerprints = {}
         regraded_at = optional_string_field(value, "regraded_at", where)
         regraded_from = optional_string_field(value, "regraded_from", where)
         regraded_from_sha256 = optional_string_field(value, "regraded_from_sha256", where)
@@ -1726,19 +1761,35 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             "judge_model" in value
             or "graders" in value
             or "grader_versions" in value
+            or "grader_fingerprints" in value
             or "regraded_at" in value
             or "regraded_from" in value
             or "regraded_from_sha256" in value
         ):
             raise ValueError(
-                f"{where}: only an answer run may carry 'judge_model', 'graders' or regrade fields"
+                f"{where}: only an answer run may carry 'judge_model', 'graders', "
+                "'grader_fingerprints' or regrade fields"
             )
         judge_model = None
         graders = ()
         grader_versions = {}
+        grader_fingerprints = {}
         regraded_at = None
         regraded_from = None
         regraded_from_sha256 = None
+    if (
+        version >= 3
+        and server is None
+        and not (version == SCHEMA_VERSION and kind is RunKind.ANSWER and regraded_from is not None)
+    ):
+        raise ValueError(
+            f"{where}: a version-{version} run needs 'server' unless it is a regraded answer run"
+        )
+    if server is None and (server_end is not None or invalid_reason is not None):
+        raise ValueError(
+            f"{where}: a run without a server identity must not carry "
+            "'server_end' or 'invalid_reason'"
+        )
     return _RunHeader(
         run_id=string_field(value, "run_id", where),
         config=config,
@@ -1755,6 +1806,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         judge_model=judge_model,
         graders=graders,
         grader_versions=grader_versions,
+        grader_fingerprints=grader_fingerprints,
         server=server,
         server_end=server_end,
         response_models=response_models,
@@ -1801,6 +1853,35 @@ def _parse_grader_versions(
             + ", ".join(repr(name) for name in unknown)
         )
     return {name: versions[name] for name in graders}
+
+
+def _parse_grader_fingerprints(
+    value: dict[str, Any], graders: Sequence[str], where: str
+) -> dict[str, str]:
+    """Read a schema-4 answer header's Judge Fingerprints.
+
+    A fingerprint may be missing for a Grader a regrade copied through without
+    re-running, so the map is a subset; every named Grader must be one the
+    header records.
+    """
+    raw = value["grader_fingerprints"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: 'grader_fingerprints' must be an object")
+    fingerprints: dict[str, str] = {}
+    for name, fingerprint in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}: 'grader_fingerprints' must name Graders")
+        if name not in graders:
+            raise ValueError(
+                f"{where}: 'grader_fingerprints' names Grader(s) the run did not record: {name!r}"
+            )
+        if not isinstance(fingerprint, str) or not FINGERPRINT_RE.fullmatch(fingerprint):
+            raise ValueError(
+                f"{where}: 'grader_fingerprints' for {name!r} must be 12 lowercase hex "
+                f"characters, got {fingerprint!r}"
+            )
+        fingerprints[name] = fingerprint
+    return {name: fingerprints[name] for name in graders if name in fingerprints}
 
 
 def _parse_server_version(value: Any, where: str) -> ServerVersion:

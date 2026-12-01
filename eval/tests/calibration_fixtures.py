@@ -21,7 +21,7 @@ from trelis_eval.calibration import (
     LabelRunRef,
     LabelSample,
 )
-from trelis_eval.client import Usage
+from trelis_eval.client import ServerVersion, Usage
 from trelis_eval.golden import GoldenQuestion
 from trelis_eval.graders import Grade, GradeStatus
 
@@ -79,6 +79,10 @@ def answer_run_file(
     run_id="answer-1",
     config="dense",
     sha256=SHA256,
+    judge_model="judge-model",
+    grader_versions=None,
+    grader_fingerprints=None,
+    server=None,
 ):
     """Build an answer Ablation Run file from hand-built questions."""
     questions = tuple(questions)
@@ -107,8 +111,11 @@ def answer_run_file(
                 latency_p95=1.0,
             ),
             kind=RunKind.ANSWER,
-            judge_model="judge-model",
+            judge_model=judge_model,
             graders=tuple(sorted({name for question in questions for name in question.grades})),
+            grader_versions=dict(grader_versions or {}),
+            grader_fingerprints=dict(grader_fingerprints or {}),
+            server=ServerVersion.from_json(server) if server is not None else None,
         ),
     )
 
@@ -123,11 +130,12 @@ def make_label_file(
     labeller="tester",
     created_at=CLOCK,
     sha256="",
+    run_path=RUN_PATH,
 ):
     """Build a label file from ``{question id: {grader: bool}}``."""
     return LabelFile(
         run=LabelRunRef(
-            path=RUN_PATH,
+            path=run_path,
             sha256=run_file.sha256,
             run_id=run_file.run_id,
             config=run_file.run.config.name,

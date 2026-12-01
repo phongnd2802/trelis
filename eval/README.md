@@ -14,9 +14,11 @@ The harness fetches the MultiHop-RAG Benchmark Corpus, ingests a subset as
 Documents, waits for ingest to finish, reads and writes Golden Sets, and
 scores Ablation Runs under Retrieval Configs with Recall@5, Recall@10, MRR and
 nDCG@10. Answer Ablation Runs also grade each answer with a Grader:
-correctness, faithfulness and citation precision. `calibrate label` collects
-human labels for a sample of answers, and the report measures each judge-based
-Grader's agreement and Cohen's kappa against them. It also sets up a versioned
+correctness, faithfulness and citation precision. Each Grader's Judge Spec is
+versioned in `eval/judges/`; `calibrate label` collects human labels for a
+sample of answers, `calibrate store` attributes their agreement to each Judge Spec
+fingerprint, and the report measures and flags each judge-based Grader's
+agreement and Cohen's kappa. It also sets up a versioned
 adversarial access set, asks it as its Principals and measures Leakage, and runs
 an OpenAI-compatible record/replay proxy so paid model calls are recorded once
 and replayed for free.
@@ -240,7 +242,6 @@ tracked file:
 ```sh
 # .local/eval.env
 TRELIS_EVAL_JUDGE_BASE_URL=<OpenAI-compatible base URL>
-TRELIS_EVAL_JUDGE_MODEL=<judge model name>
 TRELIS_EVAL_JUDGE_API_KEY=<judge API key>
 ```
 
@@ -253,8 +254,9 @@ uv run --project eval trelis-eval answer run \
   --graders correctness
 ```
 
-`--judge-base-url` and `--judge-model` override the first two variables; the
-key is read from `TRELIS_EVAL_JUDGE_API_KEY` only, never from a flag.
+`--judge-base-url` overrides the base URL; the judge model comes from each
+Grader's Judge Spec under `eval/judges/`, and the key is read from
+`TRELIS_EVAL_JUDGE_API_KEY` only, never from a flag.
 `--graders` takes a comma list and defaults to every registered Grader:
 `correctness`, `faithfulness` and `citation_precision`. A default answer run
 therefore makes up to three judge calls per question, one per judge-based
@@ -267,10 +269,11 @@ statement the marker is attached to. Both read a cited Chunk's
 `context_header` and content from the answer's debug payload, and both are
 `not_applicable` rather than a zero when the answer gives them nothing to
 check. A judge that cannot answer is a `grader_error`, excluded from the mean
-and counted apart from `not_applicable`, never a zero. Each Grader carries a
-version that bumps when its prompt or scoring rule changes; `faithfulness` is
-version 2 for the refusal rule, and Grades from two versions are not
-comparable.
+and counted apart from `not_applicable`, never a zero. Each Grader's major,
+prompt, judge model, request params and parser live in `eval/judges/<name>.yaml`;
+a change that makes Grades incomparable bumps the major, and every exact Judge Spec
+also has a 12-hex fingerprint. `faithfulness` is major 2 for the refusal rule,
+and Grades under different majors are not comparable.
 
 The other options are `retrieval run`'s: `--config` (repeatable), `--top-k`,
 `--concurrency`, `--max-consecutive-errors`, `--request-timeout`, `--out-dir`,
@@ -280,9 +283,8 @@ agent:bm25+dense`; the agent config writes `agent-bm25+dense.jsonl` and scores
 Recall over every source its tools returned instead of the ranked metrics.
 [docs/metrics.md](docs/metrics.md#recall-over-every-source-recallall) defines
 that metric and the agent row. A null query is still asked and graded; it just
-has no retrieval metric. The results file records the judge model, the Grader
-names and each Grader's version, and the summary line adds each Grader's mean
-and counts.
+has no retrieval metric. The results file (schema 4) records the shared judge
+model or null, the Grader names, each Grader's major and each Judge Fingerprint, and the summary line adds each Grader's mean and counts.
 
 To record and replay the judge too, point its base URL at the proxy: pass
 `--upstream judge=<provider URL>` in `record` mode and set
@@ -310,11 +312,14 @@ Set to check every run against and defaults to the path each header recorded;
 its SHA-256 is checked against the header before any request. `--out` is a
 directory: each output keeps its input's file name, and differs from it only in
 the re-run Grades and a header note (`regraded_at`, `regraded_from`, the
-original file's digest `regraded_from_sha256`, and the judge model). Because
-the note keeps that digest, `report --labels` accepts a label file made from
-the run before it was regraded. `--graders` defaults to the Graders each run
-recorded; an unselected Grader keeps its stored Grade. Unanswered and errored
-questions are copied through unchanged.
+original file's digest `regraded_from_sha256`, and the judge model). A regrade
+writes schema 4 with the current Judge Fingerprints even when the source run
+predates the server identity; its `server` is then null, because its questions
+were asked before the server was recorded. Because the note keeps that digest,
+`report --labels` accepts a label file made from the run before it was
+regraded. `--graders` defaults to the Graders each run recorded; an unselected
+Grader keeps its stored Grade and its old fingerprint, if it had one.
+Unanswered and errored questions are copied through unchanged.
 
 Each cited Chunk is read back with `GET /chunks/{id}` using the key in the
 environment variable named by `--api-key-env` (default `TRELIS_API_KEY`), so a
@@ -327,11 +332,11 @@ retrieved Chunks keeps the original `grader_error` (`does not name a retrieved
 Chunk`) and is not fetched. The schema and the Grade rules are in
 [docs/metrics.md](docs/metrics.md#graders).
 
-The judge options are `answer run`'s: `--judge-base-url` and `--judge-model`
-override `TRELIS_EVAL_JUDGE_BASE_URL` and `TRELIS_EVAL_JUDGE_MODEL`, and the key
-comes from `TRELIS_EVAL_JUDGE_API_KEY`. To record or replay the judge through
-the proxy, point `--judge-base-url` at the proxy's `judge` role in both modes,
-as above.
+The judge options are `answer run`'s: `--judge-base-url` overrides
+`TRELIS_EVAL_JUDGE_BASE_URL`, the model comes from each Grader's Judge Spec, and the
+key comes from `TRELIS_EVAL_JUDGE_API_KEY`. To record or replay the judge
+through the proxy, point `--judge-base-url` at the proxy's `judge` role in both
+modes, as above.
 
 ## Run the adversarial access set
 
@@ -404,6 +409,42 @@ table, as soon as any row carries Leakage data. Lower is better, and the target
 is 0. Trelis has no Figures route yet (#106), so this set records no Figure
 ids and the figures probe runs zero times; the probe path and its test remain.
 
+## Judge Specs
+
+Each judge-based Grader's prompt, judge model, request parameters, parser id
+and major live in `eval/judges/<name>.yaml`:
+
+```yaml
+name: faithfulness
+major: 2
+model: qwen3.8-flash
+params: {temperature: 0}
+parser: claims-v1
+prompt: |-
+  ...
+```
+
+- `major` is what `grader_versions` records. Bump it when the prompt or the
+  parser's scoring rule changes, because new Grades are then not comparable
+  with old ones.
+- `parser` names the scoring code beside the parser id in
+  `eval/src/trelis_eval/graders.py`; a scoring change must bump it there and in
+  the Judge Spec.
+- `model` must be a named provider snapshot (`-YYYY-MM-DD`, `-YYYYMMDD`,
+  `@YYYYMMDD`, Gemini's `-NNN`, Mistral's `-YYMM`, DeepSeek's `-MMDD`, or
+  Bedrock's `anthropic.…-YYYYMMDD-vN:N`) or a known fixed release on the
+  allow-list. A name containing `latest`, `preview` or `exp` is refused before
+  the formats, so an alias such as `gpt-4o` or `claude-sonnet-latest` stops
+  grading and Calibration. The report loads the Judge Specs permissively and
+  flags such a row `model not pinned` instead of refusing to render old runs.
+- `params` are merged into the judge request after `model` and `messages`; the
+  committed Judge Specs keep `temperature: 0`, which is the request body every
+  recorded judge fixture was made with.
+- The fingerprint is the first 12 hex characters of a canonical digest over
+  these parsed fields, so comments and formatting do not change it. A test
+  pins each committed `(name, major)` fingerprint; a Judge Spec edit either bumps the
+  major or updates the pin because Grades stay comparable.
+
 ## Calibrate the judge
 
 Label a sample of an answer run, then show each judge-based Grader's agreement
@@ -427,18 +468,46 @@ question, so the same command resumes at the first unlabelled question; the
 run file, size and seed must match the header. Label files are committed under
 `eval/labels/` and hold question ids and booleans only.
 
-Pass one or more label files to the report to add a **Judge calibration**
-section:
+Store the label file's statistics under the Judge Fingerprints:
 
 ```sh
-uv run --project eval trelis-eval report eval/baselines \
+uv run --project eval trelis-eval calibrate store \
   --labels eval/labels/<name>.jsonl
 ```
 
-The section shows each judge-based Grader's `n`, agreement and Cohen's kappa
-with a seeded bootstrap interval, and the labels skipped or excluded from
-comparison. The sampling, label-file schema, binarization, formulas and
-interval rules are in
+A schema-4 answer run records each Judge Spec's Judge Fingerprint, so the entry uses
+it directly. An older run is attributed to the current Judge Spec only when its
+`judge_model` and recorded Grader major equal the Judge Spec's; that entry is marked
+`inferred: true`. If either differs, the command refuses that Grader and names
+the mismatch rather than guessing. The file
+[`eval/judges/calibration.jsonl`](judges/calibration.jsonl) is committed; the
+same `(grader, fingerprint, labels sha256)` is replaced on a rerun, and entries
+are written in a deterministic order.
+
+Pass one or more label files to the report to add a **Judge Calibration**
+section, and let the same command read the stored calibration for the
+**Judges** table:
+
+```sh
+uv run --project eval trelis-eval report eval/baselines \
+  --labels eval/labels/<name>.jsonl \
+  --calibration eval/judges/calibration.jsonl \
+  --calibration-tolerance 0.05
+```
+
+The per-label section shows each judge-based Grader's `n`, agreement and
+Cohen's kappa with a seeded bootstrap interval, and the labels skipped or
+excluded from comparison. `calibrate store` also stores accuracy, which for
+these binary labels is the same share as agreement. The Judges table shows one
+row per `(Grader, major, fingerprint)` seen in the report's runs, or `unknown`
+for a run that cannot be attributed, with the stored agreement and kappa and a
+flag: `model not pinned` when the matching Judge Spec names an alias,
+`uncalibrated` when no entry exists, or `regressed` when the agreement is more
+than the tolerance below the most recent Calibration of the highest calibrated
+major below the current one. The two numbers may come from different label
+samples. A run before schema 4 is shown as `(inferred)` when its model and
+major match the current Judge Spec. The sampling, label-file schema,
+binarization, formulas, fingerprint rules and interval rules are in
 [docs/metrics.md](docs/metrics.md#judge-calibration).
 
 ### Model-labelled cross-check (not a human calibration)
@@ -451,7 +520,9 @@ human calibration #197 asks for, which still needs a person's labels.
 The labelled run is the pipeline answer run in
 `eval/baselines/agent-strat100/bm25+dense-strat100-seed1.jsonl`. It covers 100
 MultiHop-RAG questions, judged by `qwen3.8-flash`, with a sample of 60 and
-seed 1:
+seed 1. Its stored entries in `eval/judges/calibration.jsonl` are all
+`inferred: true`: the schema-2 run predates fingerprints, but its judge model
+and each Grader's major match the committed Judge Specs.
 
 ```sh
 uv run --project eval trelis-eval report \

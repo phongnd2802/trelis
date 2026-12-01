@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "External eval harness for Trelis, over the public HTTP API (ADR-0001)"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["httpx"]
+dependencies = ["httpx", "pyyaml"]
 
 [project.scripts]
 trelis-eval = "trelis_eval.cli:main"

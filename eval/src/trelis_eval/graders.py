@@ -13,67 +13,38 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from . import judge_specs
 from .client import Citation, RetrievedChunk
 from .judge import Judge, JudgeError, _excerpt
+
+if TYPE_CHECKING:
+    from .judge_specs import JudgeSpec
 
 CORRECTNESS = "correctness"
 FAITHFULNESS = "faithfulness"
 CITATION_PRECISION = "citation_precision"
 
-# A Grader's version names what it measures. Bump it when a change to its
-# prompt or its scoring rule makes its Grades incomparable with earlier ones.
-CORRECTNESS_VERSION = 1
-FAITHFULNESS_VERSION = 2
-CITATION_PRECISION_VERSION = 1
+# A parser id names the scoring code that reads a judge reply. Bump it when
+# that code changes, so a spec's fingerprint no longer claims the old parser.
+CORRECTNESS_PARSER = "verdict-v1"
+FAITHFULNESS_PARSER = "claims-v1"
+CITATION_PRECISION_PARSER = "citations-v1"
+
+# The prompt fields each Grader fills. A Judge Spec must use exactly these.
+CORRECTNESS_PLACEHOLDERS = frozenset({"question", "expected_answer", "answer"})
+FAITHFULNESS_PLACEHOLDERS = frozenset({"question", "answer", "sources"})
+CITATION_PRECISION_PLACEHOLDERS = frozenset({"answer", "sources"})
 
 _SOURCE_MARKER = re.compile(r"\[\s*\d+\s*\]")
 
 _MAX_CLAIM_EXCERPT = 100
-
-_CORRECTNESS_PROMPT = (
-    "You check whether a candidate answer says the same thing as the expected answer.\n"
-    "Question: {question}\n"
-    "Expected answer: {expected_answer}\n"
-    "Candidate answer: {answer}\n"
-    "Reply with JSON only, no prose and no code fence, in this shape: "
-    '{{"correct": true, "rationale": "one short sentence"}}; '
-    "set correct to false when the answers disagree."
-)
-
-_FAITHFULNESS_PROMPT = (
-    "You check whether an answer is faithful to the sources it cites.\n"
-    "Question: {question}\n"
-    "Answer: {answer}\n"
-    "Cited sources:\n{sources}\n"
-    "Treat these as not factual claims, and do not list them: saying the answer "
-    "could not be found, declining to answer, and statements about what the "
-    "provided sources do or do not contain.\n"
-    "List every factual claim the answer makes about the world, and say whether "
-    "the cited sources support it. If the answer cites no source, every such "
-    "claim is unsupported.\n"
-    "Reply with JSON only, no prose and no code fence, in this shape: "
-    '{{"claims": [{{"claim": "one factual claim", "supported": true}}], '
-    '"rationale": "one short sentence"}}.'
-)
-
-_CITATION_PRECISION_PROMPT = (
-    "You check whether each source an answer cites supports the statement its marker "
-    "is attached to.\n"
-    "Answer: {answer}\n"
-    "Cited sources:\n{sources}\n"
-    "For each cited marker in the answer, say whether that source supports what the "
-    "marker is cited for. Judge every cited marker exactly once.\n"
-    "Reply with JSON only, no prose and no code fence, in this shape: "
-    '{{"citations": [{{"marker": 1, "supported": true}}], '
-    '"rationale": "one short sentence"}}.'
-)
 
 
 class GradeStatus(StrEnum):
@@ -119,9 +90,10 @@ class Grader(Protocol):
 
     name: str
     # A change to what this Grader measures (its prompt or its scoring rule)
-    # must bump this version: Grades under different versions are not
-    # comparable.
+    # must bump this major: Grades under different majors are not comparable.
     version: int
+    # The Judge Spec's Judge Fingerprint, or None for a rule-only Grader.
+    fingerprint: str | None
 
     def grade(self, item: GradingInput) -> Grade:
         """Score one answer, or say it could not or had nothing to check."""
@@ -133,9 +105,10 @@ class GraderSpec:
     """How the registry builds one Grader, and the labels a person reads."""
 
     label: str
-    factory: Callable[[Judge | None], Grader]
+    factory: Callable[[Judge | None, JudgeSpec | None], Grader]
     requires_judge: bool
-    version: int
+    parser: str
+    placeholders: frozenset[str]
     label_question: str | None = None
 
 
@@ -143,10 +116,12 @@ class CorrectnessGrader:
     """Compare the answer with the expected answer, by rule then by judge."""
 
     name = CORRECTNESS
-    version = CORRECTNESS_VERSION
 
-    def __init__(self, judge: Judge):
+    def __init__(self, judge: Judge, spec: JudgeSpec | None = None):
         self._judge = judge
+        self._spec = _resolved_spec(CORRECTNESS, spec)
+        self.version = self._spec.major
+        self.fingerprint = self._spec.fingerprint
 
     def grade(self, item: GradingInput) -> Grade:
         """Return 1 for a normalized match, else ask the judge for a verdict."""
@@ -155,7 +130,7 @@ class CorrectnessGrader:
         if normalize_answer(item.answer) == normalize_answer(item.expected_answer):
             return Grade(score=1.0, rationale="normalized match", status=GradeStatus.OK)
 
-        prompt = _CORRECTNESS_PROMPT.format(
+        prompt = self._spec.prompt.format(
             question=item.question,
             expected_answer=item.expected_answer,
             answer=item.answer,
@@ -175,10 +150,12 @@ class FaithfulnessGrader:
     """Score the share of the answer's factual claims its cited sources support."""
 
     name = FAITHFULNESS
-    version = FAITHFULNESS_VERSION
 
-    def __init__(self, judge: Judge):
+    def __init__(self, judge: Judge, spec: JudgeSpec | None = None):
         self._judge = judge
+        self._spec = _resolved_spec(FAITHFULNESS, spec)
+        self.version = self._spec.major
+        self.fingerprint = self._spec.fingerprint
 
     def grade(self, item: GradingInput) -> Grade:
         """Ask the judge which claims the cited sources support, and score the share."""
@@ -188,7 +165,7 @@ class FaithfulnessGrader:
         if isinstance(sources, Grade):
             return sources
 
-        prompt = _FAITHFULNESS_PROMPT.format(
+        prompt = self._spec.prompt.format(
             question=item.question,
             answer=item.answer,
             sources=_sources_block(sources),
@@ -215,10 +192,12 @@ class CitationPrecisionGrader:
     """Score the share of cited markers whose source supports their statement."""
 
     name = CITATION_PRECISION
-    version = CITATION_PRECISION_VERSION
 
-    def __init__(self, judge: Judge):
+    def __init__(self, judge: Judge, spec: JudgeSpec | None = None):
         self._judge = judge
+        self._spec = _resolved_spec(CITATION_PRECISION, spec)
+        self.version = self._spec.major
+        self.fingerprint = self._spec.fingerprint
 
     def grade(self, item: GradingInput) -> Grade:
         """Ask the judge about each distinct cited marker, and score the supported share."""
@@ -229,7 +208,7 @@ class CitationPrecisionGrader:
             return sources
 
         cited_markers = sorted({source.marker for source in sources})
-        prompt = _CITATION_PRECISION_PROMPT.format(
+        prompt = self._spec.prompt.format(
             answer=item.answer,
             sources=_sources_block(sources),
         )
@@ -294,9 +273,19 @@ def grader_label_question(name: str) -> str:
 
 
 def grader_version(name: str) -> int:
-    """Return a Grader's scoring version; an unknown name reads as version 1."""
-    spec = _REGISTRY.get(name)
-    return 1 if spec is None else spec.version
+    """Return a Grader's major version from its Judge Spec; unknown names read 1."""
+    spec = judge_specs.default_judge_specs().get(name)
+    return 1 if spec is None else spec.major
+
+
+def grader_parser(name: str) -> str:
+    """Return the parser id the Grader's scoring code declares."""
+    return _REGISTRY[name].parser
+
+
+def grader_placeholders(name: str) -> frozenset[str]:
+    """Return the prompt fields the Grader fills."""
+    return _REGISTRY[name].placeholders
 
 
 def grade_is_ok(grade: Grade | None) -> bool:
@@ -304,16 +293,50 @@ def grade_is_ok(grade: Grade | None) -> bool:
     return grade is not None and grade.status is GradeStatus.OK
 
 
-def build_graders(names: Sequence[str], judge: Judge | None) -> tuple[Grader, ...]:
-    """Build the named Graders, rejecting an unknown or repeated name."""
+def build_graders(
+    names: Sequence[str],
+    judge: Judge | Mapping[str, Judge] | None,
+    *,
+    specs: Mapping[str, JudgeSpec] | None = None,
+) -> tuple[Grader, ...]:
+    """Build the named Graders from Judge Specs, rejecting an unknown or repeated name.
+
+    ``judge`` is one judge for every Grader, or a mapping from model name to the
+    judge client built for that model. ``specs`` defaults to the committed
+    ``eval/judges`` specs and must hold one spec for every judge-based Grader
+    selected.
+    """
     validate_grader_names(names)
+    if specs is None:
+        specs = judge_specs.default_judge_specs()
     graders = []
     for name in names:
-        spec = _REGISTRY[name]
-        if spec.requires_judge and judge is None:
+        registry_spec = _REGISTRY[name]
+        if not registry_spec.requires_judge:
+            graders.append(registry_spec.factory(None, None))
+            continue
+        judge_spec = specs.get(name)
+        if judge_spec is None:
+            raise ValueError(
+                f"Grader {name!r} has no Judge Spec in eval/judges; add eval/judges/{name}.yaml"
+            )
+        if judge is None:
             raise ValueError(f"Grader {name!r} needs a judge model")
-        graders.append(spec.factory(judge))
+        chosen = judge.get(judge_spec.model) if isinstance(judge, Mapping) else judge
+        if chosen is None:
+            raise ValueError(f"Grader {name!r} needs a judge client for model {judge_spec.model!r}")
+        graders.append(registry_spec.factory(chosen, judge_spec))
     return tuple(graders)
+
+
+def _resolved_spec(name: str, spec: JudgeSpec | None) -> JudgeSpec:
+    """Return an explicit spec, or load the committed one for a direct construction."""
+    if spec is not None:
+        return spec
+    try:
+        return judge_specs.default_judge_specs()[name]
+    except KeyError:
+        raise ValueError(f"Grader {name!r} has no Judge Spec in eval/judges") from None
 
 
 def validate_grader_names(names: Sequence[str]) -> None:
@@ -489,21 +512,24 @@ _REGISTRY: dict[str, GraderSpec] = {
         label="Correctness",
         factory=CorrectnessGrader,
         requires_judge=True,
-        version=CORRECTNESS_VERSION,
+        parser=CORRECTNESS_PARSER,
+        placeholders=CORRECTNESS_PLACEHOLDERS,
         label_question="Does the answer say the same as the expected answer?",
     ),
     FAITHFULNESS: GraderSpec(
         label="Faithfulness",
         factory=FaithfulnessGrader,
         requires_judge=True,
-        version=FAITHFULNESS_VERSION,
+        parser=FAITHFULNESS_PARSER,
+        placeholders=FAITHFULNESS_PLACEHOLDERS,
         label_question="Is every factual claim supported by the cited sources?",
     ),
     CITATION_PRECISION: GraderSpec(
         label="Citation precision",
         factory=CitationPrecisionGrader,
         requires_judge=True,
-        version=CITATION_PRECISION_VERSION,
+        parser=CITATION_PRECISION_PARSER,
+        placeholders=CITATION_PRECISION_PLACEHOLDERS,
         label_question="Does every cited source support what it is cited for?",
     ),
 }

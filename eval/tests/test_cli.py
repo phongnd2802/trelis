@@ -25,7 +25,7 @@ from trelis_eval.ablation_run import (
     grade_outcomes,
     write_ablation_run,
 )
-from trelis_eval.cli import DEFAULT_PRICES, main
+from trelis_eval.cli import DEFAULT_PRICES, CliError, _open_judges, main
 from trelis_eval.client import Citation, ServerVersion
 from trelis_eval.golden import (
     Evidence,
@@ -34,6 +34,7 @@ from trelis_eval.golden import (
     write_golden_set,
 )
 from trelis_eval.graders import Grade, GradeStatus
+from trelis_eval.judge_specs import default_judge_specs
 from trelis_eval.metrics import mean
 from trelis_eval.model_proxy import (
     Fixture,
@@ -1046,7 +1047,6 @@ def answer_arguments(tmp_path, *extra):
 def set_judge_env(monkeypatch):
     monkeypatch.setenv("TRELIS_EVAL_JUDGE_API_KEY", "judge-key-never-logged")
     monkeypatch.setenv("TRELIS_EVAL_JUDGE_BASE_URL", "http://judge.test/v1")
-    monkeypatch.setenv("TRELIS_EVAL_JUDGE_MODEL", "judge-model")
 
 
 def test_answer_run_without_judge_config_fails_before_any_request(tmp_path, monkeypatch, capsys):
@@ -1054,7 +1054,6 @@ def test_answer_run_without_judge_config_fails_before_any_request(tmp_path, monk
     for name in (
         "TRELIS_EVAL_JUDGE_API_KEY",
         "TRELIS_EVAL_JUDGE_BASE_URL",
-        "TRELIS_EVAL_JUDGE_MODEL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -1089,6 +1088,26 @@ def test_answer_run_rejects_an_unknown_grader_before_any_request(tmp_path, monke
     assert "correctness" in error
 
 
+def test_open_judges_refuses_one_model_with_different_params():
+    specs = default_judge_specs()
+    selected = {
+        "correctness": replace(specs["correctness"], params={"temperature": 0}),
+        "faithfulness": replace(specs["faithfulness"], params={"temperature": 1}),
+    }
+
+    with pytest.raises(CliError, match="different params"):
+        with _open_judges("http://judge.test/v1", "key", selected, 1.0):
+            pass
+
+
+def test_answer_run_refuses_the_removed_judge_model_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    set_judge_env(monkeypatch)
+
+    with pytest.raises(SystemExit):
+        main(answer_arguments(tmp_path, "--judge-model", "flag-judge-model"))
+
+
 def test_answer_run_writes_grades_the_judge_model_and_the_summary(tmp_path, monkeypatch, capsys):
     import trelis_eval.cli as cli
 
@@ -1097,7 +1116,7 @@ def test_answer_run_writes_grades_the_judge_model_and_the_summary(tmp_path, monk
     # The flags below must win over these environment values.
     monkeypatch.setenv("TRELIS_EVAL_JUDGE_API_KEY", "judge-key-never-logged")
     monkeypatch.setenv("TRELIS_EVAL_JUDGE_BASE_URL", "http://env-judge.test/v1")
-    monkeypatch.setenv("TRELIS_EVAL_JUDGE_MODEL", "env-judge-model")
+    monkeypatch.setenv("TRELIS_EVAL_JUDGE_MODEL", "env-judge-model-must-be-ignored")
     server = AnswerServer(
         {
             "Question mhr-0000?": {
@@ -1149,15 +1168,13 @@ def test_answer_run_writes_grades_the_judge_model_and_the_summary(tmp_path, monk
             "correctness",
             "--judge-base-url",
             "http://flag-judge.test/v1",
-            "--judge-model",
-            "flag-judge-model",
         ),
         transport=httpx.MockTransport(server),
     )
 
     assert code == 0
     assert seen["base_url"] == "http://flag-judge.test/v1"
-    assert seen["model"] == "flag-judge-model"
+    assert seen["model"] == "qwen3.8-flash"
     assert seen["api_key"] == "judge-key-never-logged"
     lines = [
         json.loads(line)
@@ -1167,8 +1184,11 @@ def test_answer_run_writes_grades_the_judge_model_and_the_summary(tmp_path, monk
     ]
     assert lines[0]["kind"] == "answer"
     assert lines[0]["model_mode"] == "passthrough"
-    assert lines[0]["judge_model"] == "flag-judge-model"
+    assert lines[0]["judge_model"] == "qwen3.8-flash"
     assert lines[0]["graders"] == ["correctness"]
+    assert lines[0]["grader_fingerprints"] == {
+        "correctness": default_judge_specs()["correctness"].fingerprint
+    }
     assert lines[1]["grades"]["correctness"]["score"] == 1.0
     assert lines[-1]["grades"]["correctness"] == {
         "mean": 1.0,
@@ -2093,7 +2113,7 @@ def test_calibrate_label_writes_a_header_and_labels_and_rejects_a_new_size(
     assert lines[0]["run"]["sha256"] == file_sha256(results)
     assert lines[0]["run"]["run_id"] == "20260101T000000Z"
     assert lines[0]["run"]["config"] == "dense"
-    assert lines[0]["run"]["judge_model"] == "judge-model"
+    assert lines[0]["run"]["judge_model"] == "qwen3.8-flash"
     assert lines[0]["sample"] == {"size": 2, "seed": 1}
     assert lines[0]["graders"] == ["correctness"]
     assert lines[0]["labeller"] == "tester"
@@ -2164,9 +2184,117 @@ def test_report_with_labels_writes_the_judge_calibration_section(tmp_path, monke
     markdown = (out_dir / "ablation-matrix.md").read_text(encoding="utf-8")
     assert "## Judge calibration" in markdown
     assert "### 20260101T000000Z · dense" in markdown
-    assert "Judge model: `judge-model`" in markdown
+    assert "Judge model: `qwen3.8-flash`" in markdown
     assert "Labelled (n)" in markdown
     assert "Cohen's kappa" in markdown
+
+
+def test_calibrate_store_writes_the_judge_specs_calibration(tmp_path, monkeypatch, capsys):
+    results = write_answer_results_file(tmp_path, monkeypatch)
+    labels_out = tmp_path / "labels.jsonl"
+    answers = iter(["y", "n"])
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+    assert (
+        main(
+            [
+                "calibrate",
+                "label",
+                "--run",
+                str(results),
+                "--labels-out",
+                str(labels_out),
+                "--size",
+                "2",
+                "--seed",
+                "1",
+            ],
+            transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")),
+        )
+        == 0
+    )
+    calibration = tmp_path / "calibration.jsonl"
+
+    code = main(
+        [
+            "calibrate",
+            "store",
+            "--labels",
+            str(labels_out),
+            "--calibration",
+            str(calibration),
+            "--resamples",
+            "50",
+        ]
+    )
+
+    assert code == 0
+    entries = [json.loads(line) for line in calibration.read_text(encoding="utf-8").splitlines()]
+    assert [entry["grader"] for entry in entries] == ["correctness"]
+    assert entries[0]["major"] == 1
+    assert entries[0]["fingerprint"] == default_judge_specs()["correctness"].fingerprint
+    assert entries[0]["model"] == "qwen3.8-flash"
+    assert entries[0]["inferred"] is False
+    assert entries[0]["accuracy"] == entries[0]["agreement"]
+    output = capsys.readouterr().out
+    assert str(calibration) in output
+    assert "1" in output
+
+
+def test_calibrate_store_refuses_an_unattributable_run(tmp_path, monkeypatch, capsys):
+    results = write_answer_results_file(tmp_path, monkeypatch)
+    labels_out = tmp_path / "labels.jsonl"
+    answers = iter(["y", "n"])
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+    assert (
+        main(
+            [
+                "calibrate",
+                "label",
+                "--run",
+                str(results),
+                "--labels-out",
+                str(labels_out),
+                "--size",
+                "2",
+                "--seed",
+                "1",
+            ],
+            transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")),
+        )
+        == 0
+    )
+    lines = [json.loads(line) for line in results.read_text(encoding="utf-8").splitlines()]
+    for line in lines:
+        line["schema_version"] = 3
+    lines[0]["judge_model"] = "another-judge"
+    del lines[0]["grader_fingerprints"]
+    results.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    header = json.loads(labels_out.read_text(encoding="utf-8").splitlines()[0])
+    header["run"]["sha256"] = file_sha256(results)
+    labels_out.write_text(
+        json.dumps(header)
+        + "\n"
+        + "\n".join(labels_out.read_text(encoding="utf-8").splitlines()[1:])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    code = main(
+        [
+            "calibrate",
+            "store",
+            "--labels",
+            str(labels_out),
+            "--calibration",
+            str(tmp_path / "calibration.jsonl"),
+        ]
+    )
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "another-judge" in error
+    assert len(error.splitlines()) == 1
 
 
 class ChunkServer:
@@ -2403,9 +2531,12 @@ def test_answer_regrade_rewrites_the_grades_and_notes_the_original_file(
     assert output[0]["regraded_from"] == run_path.name
     assert output[0]["regraded_from_sha256"] == file_sha256(run_path)
     assert "regraded_at" in output[0]
-    assert output[0]["judge_model"] == "judge-model"
+    assert output[0]["judge_model"] == "qwen3.8-flash"
     assert output[0]["graders"] == ["correctness", "faithfulness"]
     assert output[0]["grader_versions"] == {"correctness": 1, "faithfulness": 2}
+    assert output[0]["grader_fingerprints"] == {
+        "faithfulness": default_judge_specs()["faithfulness"].fingerprint
+    }
     assert output[1]["grades"]["faithfulness"]["score"] == 1.0
     assert output[2]["grades"]["faithfulness"] == {
         "score": None,
@@ -2427,6 +2558,7 @@ def test_answer_regrade_rewrites_the_grades_and_notes_the_original_file(
         "regraded_from",
         "regraded_from_sha256",
         "grader_versions",
+        "grader_fingerprints",
     )
     assert without(output[0], *note) == without(original[0], *note)
     for before, after in zip(original[1:-1], output[1:-1], strict=True):
@@ -2438,6 +2570,49 @@ def test_answer_regrade_rewrites_the_grades_and_notes_the_original_file(
     assert main(["report", str(out_path), "--out-dir", str(report_dir)]) == 0
     markdown = (report_dir / "ablation-matrix.md").read_text(encoding="utf-8")
     assert "Faithfulness" in markdown
+
+
+def test_answer_regrade_writes_a_version_four_file_with_the_current_fingerprints(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TRELIS_API_KEY", "test-key")
+    monkeypatch.setenv("TRELIS_BASE_URL", "http://trelis.test")
+    set_judge_env(monkeypatch)
+    questions = [
+        answer_question_result(
+            "mhr-0000",
+            "An answer.",
+            grades={"faithfulness": Grade(0.0, "old", GradeStatus.OK)},
+        )
+    ]
+    run_path, _ = write_answer_results(tmp_path, questions)
+    lines = json_lines(run_path)
+    for line in lines:
+        line["schema_version"] = 3
+    del lines[0]["grader_fingerprints"]
+    run_path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+    install_judge(
+        monkeypatch,
+        ['{"claims": [{"claim": "An answer.", "supported": true}], "rationale": "supported"}'],
+    )
+
+    code = main(
+        [
+            "answer",
+            "regrade",
+            str(run_path),
+            "--out",
+            str(tmp_path / "regraded"),
+        ],
+        transport=httpx.MockTransport(lambda request: pytest.fail("unexpected request")),
+    )
+
+    assert code == 0
+    header = json_lines(tmp_path / "regraded" / run_path.name)[0]
+    assert header["schema_version"] == 4
+    assert header["grader_fingerprints"] == {
+        "faithfulness": default_judge_specs()["faithfulness"].fingerprint
+    }
 
 
 def test_answer_regrade_defaults_to_the_graders_the_run_recorded(tmp_path, monkeypatch):

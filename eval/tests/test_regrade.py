@@ -25,6 +25,7 @@ from trelis_eval.ablation_run import (
 from trelis_eval.client import Chunk, Citation, ServerVersion, TrelisError, Usage
 from trelis_eval.golden import GoldenQuestion
 from trelis_eval.graders import Grade, GradeStatus, build_graders
+from trelis_eval.judge_specs import default_judge_specs
 from trelis_eval.metrics import mean
 from trelis_eval.regrade import regrade_answer_run
 
@@ -273,6 +274,7 @@ def test_a_regraded_file_differs_only_in_its_grades_and_header_note(tmp_path):
         "regraded_from",
         "regraded_from_sha256",
         "grader_versions",
+        "grader_fingerprints",
     )
     assert without(output[0], *note) == without(original[0], *note)
     assert without(output[1], "grades") == without(original[1], "grades")
@@ -316,7 +318,7 @@ def test_a_regraded_version_3_file_keeps_the_server_and_response_models(tmp_path
     assert header["server_end"] == changed
 
 
-def test_regrading_a_version_2_run_writes_a_version_2_file(tmp_path):
+def test_regrading_a_version_2_run_writes_a_version_4_file_without_a_server(tmp_path):
     question = scored_question(
         citations=(citation(1),),
         retrieved=(retrieved_record("chunk-1"),),
@@ -327,7 +329,13 @@ def test_regrading_a_version_2_run_writes_a_version_2_file(tmp_path):
     records = json_lines(input_path)
     for record in records:
         record["schema_version"] = 2
-    for name in ("server", "server_end", "response_models", "invalid_reason"):
+    for name in (
+        "server",
+        "server_end",
+        "response_models",
+        "invalid_reason",
+        "grader_fingerprints",
+    ):
         records[0].pop(name, None)
     input_path.write_text(
         "\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
@@ -349,10 +357,15 @@ def test_regrading_a_version_2_run_writes_a_version_2_file(tmp_path):
     assert loaded.run.server_end is None
     assert loaded.run.response_models == {}
     assert loaded.run.invalid_reason is None
+    assert loaded.run.grader_fingerprints == {
+        "faithfulness": default_judge_specs()["faithfulness"].fingerprint
+    }
     output = json_lines(output_path)
-    assert {record["schema_version"] for record in output} == {2}
-    for name in ("server", "server_end", "response_models", "invalid_reason"):
-        assert name not in output[0]
+    assert {record["schema_version"] for record in output} == {4}
+    assert output[0]["server"] is None
+    assert output[0]["response_models"] == {}
+    assert "server_end" not in output[0]
+    assert "invalid_reason" not in output[0]
     assert output[0]["regraded_from"] == "dense.jsonl"
     assert output[1]["grades"]["faithfulness"]["score"] == 1.0
 

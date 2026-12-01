@@ -45,7 +45,12 @@ from .ablation_run import (
     grade_outcomes,
 )
 from .attribution import FailureLabel, attribute_failure
-from .calibration import CalibrationStats, LabelFile, calibration_statistics
+from .calibration import (
+    CalibrationEntry,
+    CalibrationStats,
+    LabelFile,
+    calibration_statistics,
+)
 from .client import (
     FINISH_REASON_MAX_STEPS,
     TRACE_STEP_AGENT_STEP,
@@ -53,7 +58,18 @@ from .client import (
     ServerVersion,
 )
 from .golden import hop_count
-from .graders import CORRECTNESS, GradeStatus, default_grader_names, grader_label
+from .graders import (
+    CORRECTNESS,
+    GradeStatus,
+    default_grader_names,
+    grader_label,
+    judge_grader_names,
+)
+from .judge_specs import (
+    JudgeSpec,
+    matches_inferred_spec,
+    report_judge_specs,
+)
 from .metrics import (
     _check_confidence,
     _check_resamples,
@@ -191,6 +207,23 @@ class CalibrationTable:
 
 
 @dataclass(frozen=True)
+class JudgeRow:
+    """One Judge Fingerprint seen in the report, with its Calibration."""
+
+    grader: str
+    major: int
+    fingerprint: str | None
+    inferred: bool
+    model: str | None
+    agreement: float | None
+    agreement_ci: tuple[float, float] | None
+    kappa: float | None
+    kappa_ci: tuple[float, float] | None
+    flag: str | None
+    model_pinned: bool = True
+
+
+@dataclass(frozen=True)
 class AblationMatrix:
     """One row per Retrieval Config, with the metadata the rows share."""
 
@@ -204,6 +237,8 @@ class AblationMatrix:
     slice_tables: tuple[SliceTable, ...]
     attribution_tables: tuple[AttributionTable, ...]
     calibration_tables: tuple[CalibrationTable, ...] = ()
+    judge_rows: tuple[JudgeRow, ...] = ()
+    calibration_tolerance: float = 0.05
     currency: str | None = None
 
 
@@ -215,6 +250,8 @@ def build_matrix(
     confidence: float = 0.95,
     prices: PriceTable | None = None,
     labels: Sequence[LabelFile] = (),
+    calibration: Sequence[CalibrationEntry] = (),
+    calibration_tolerance: float = 0.05,
 ) -> AblationMatrix:
     """Build the Ablation Matrix from loaded Ablation Run results files.
 
@@ -225,10 +262,21 @@ def build_matrix(
     rows cannot change another row's interval. ``prices`` prices Cost per
     Correct Answer; without it the column is unavailable. ``labels`` adds one
     Judge calibration table per label file, each matched to the results file
-    it names by run id, config name and file digest.
+    it names by run id, config name and file digest. ``calibration`` supplies
+    the stored per-fingerprint agreement for the Judges table, and
+    ``calibration_tolerance`` is how far a major's agreement may fall below the
+    previous major's best before it is flagged regressed.
     """
     _check_resamples(resamples)
     _check_confidence(confidence)
+    if (
+        not isinstance(calibration_tolerance, (int, float))
+        or isinstance(calibration_tolerance, bool)
+        or calibration_tolerance < 0
+    ):
+        raise ValueError(
+            f"calibration tolerance must be a non-negative number, got {calibration_tolerance!r}"
+        )
     if not run_files:
         raise ValueError("no results files to report on")
     _check_valid(run_files)
@@ -359,6 +407,8 @@ def build_matrix(
         ),
         attribution_tables=tuple(attribution_tables),
         calibration_tables=calibration_tables,
+        judge_rows=_judge_rows(run_files, calibration, calibration_tolerance),
+        calibration_tolerance=float(calibration_tolerance),
         currency=prices.currency if prices is not None else None,
     )
 
@@ -621,6 +671,159 @@ def _match_label_run(
     return run_file
 
 
+def _latest_calibration(
+    calibration: Sequence[CalibrationEntry],
+) -> dict[tuple[str, str], CalibrationEntry]:
+    """Keep one stored calibration per (Grader, fingerprint): the latest recorded."""
+    latest: dict[tuple[str, str], CalibrationEntry] = {}
+    for entry in calibration:
+        key = (entry.grader, entry.fingerprint)
+        current = latest.get(key)
+        if current is None or (
+            entry.recorded_at,
+            entry.labels.sha256,
+        ) > (
+            current.recorded_at,
+            current.labels.sha256,
+        ):
+            latest[key] = entry
+    return latest
+
+
+def _model_for_fingerprint(
+    fingerprint: str,
+    specs: dict[str, JudgeSpec],
+    latest: dict[tuple[str, str], CalibrationEntry],
+) -> str | None:
+    """Resolve one fingerprint's model from a spec, then from stored calibration."""
+    models = {spec.model for spec in specs.values() if spec.fingerprint == fingerprint}
+    if len(models) == 1:
+        return next(iter(models))
+    calibrated = {entry.model for (_, stored), entry in latest.items() if stored == fingerprint}
+    return next(iter(calibrated)) if len(calibrated) == 1 else None
+
+
+def _previous_calibration(
+    grader: str,
+    major: int,
+    calibration: Sequence[CalibrationEntry],
+) -> CalibrationEntry | None:
+    """Return the latest Calibration of the highest major below ``major``."""
+    below = [
+        entry
+        for entry in calibration
+        if entry.grader == grader and entry.major < major and entry.agreement is not None
+    ]
+    if not below:
+        return None
+    highest = max(entry.major for entry in below)
+    return max(
+        (entry for entry in below if entry.major == highest),
+        key=lambda entry: (entry.recorded_at, entry.labels.sha256),
+    )
+
+
+def _judge_rows(
+    run_files: Sequence[AblationRunFile],
+    calibration: Sequence[CalibrationEntry],
+    tolerance: float,
+) -> tuple[JudgeRow, ...]:
+    """Build one Judges row per (Grader, major, fingerprint) the report's runs used."""
+    specs = report_judge_specs()
+    latest = _latest_calibration(calibration)
+    order = {name: index for index, name in enumerate(judge_grader_names())}
+    seen: dict[tuple[str, int, str | None], dict[str, object]] = {}
+    for run_file in run_files:
+        run = run_file.run
+        if run.kind is not RunKind.ANSWER:
+            continue
+        for grader in _graders_in_run(run):
+            if grader not in order:
+                continue
+            spec = specs.get(grader)
+            major = run.grader_version(grader)
+            fingerprint = run.grader_fingerprints.get(grader)
+            inferred = False
+            if (
+                fingerprint is None
+                and spec is not None
+                and matches_inferred_spec(run.judge_model, major, spec)
+            ):
+                fingerprint = spec.fingerprint
+                inferred = True
+            key = (grader, major, fingerprint)
+            item = seen.setdefault(key, {"explicit": False, "inferred": False, "models": set()})
+            if inferred:
+                item["inferred"] = True
+            else:
+                item["explicit"] = True
+            model = run.judge_model or (
+                _model_for_fingerprint(fingerprint, specs, latest)
+                if fingerprint is not None
+                else None
+            )
+            if model is not None:
+                item["models"].add(model)
+
+    rows = []
+    for (grader, major, fingerprint), item in seen.items():
+        models = sorted(item["models"])
+        model = models[0] if len(models) == 1 else (", ".join(models) if models else None)
+        if model is None and fingerprint is not None:
+            model = _model_for_fingerprint(fingerprint, specs, latest)
+        entry = latest.get((grader, fingerprint)) if fingerprint is not None else None
+        row_spec = None
+        if fingerprint is not None:
+            candidate = specs.get(grader)
+            if candidate is not None and candidate.fingerprint == fingerprint:
+                row_spec = candidate
+            else:
+                row_spec = next(
+                    (
+                        candidate
+                        for candidate in specs.values()
+                        if candidate.fingerprint == fingerprint
+                    ),
+                    None,
+                )
+        model_pinned = row_spec is None or row_spec.model_pinned
+        flag = None
+        if not model_pinned:
+            flag = "model not pinned"
+        elif entry is None:
+            flag = "uncalibrated"
+        elif entry.agreement is not None:
+            previous = _previous_calibration(grader, major, calibration)
+            if previous is not None and previous.agreement - entry.agreement > tolerance:
+                flag = "regressed"
+        rows.append(
+            JudgeRow(
+                grader=grader,
+                major=major,
+                fingerprint=fingerprint,
+                inferred=bool(item["inferred"]) and not bool(item["explicit"]),
+                model=model,
+                agreement=None if entry is None else entry.agreement,
+                agreement_ci=None if entry is None else entry.agreement_ci,
+                kappa=None if entry is None else entry.kappa,
+                kappa_ci=None if entry is None else entry.kappa_ci,
+                flag=flag,
+                model_pinned=model_pinned,
+            )
+        )
+    return tuple(
+        sorted(
+            rows,
+            key=lambda row: (
+                order[row.grader],
+                row.major,
+                row.fingerprint is None,
+                row.fingerprint or "",
+            ),
+        )
+    )
+
+
 def _report_grader_names(run_files: Sequence[AblationRunFile]) -> tuple[str, ...]:
     """Return the Grader columns: registry order first, then unknown names sorted."""
     present: set[str] = set()
@@ -670,6 +873,9 @@ def render_markdown(matrix: AblationMatrix) -> str:
     lines += _markdown_slice_tables(matrix)
     lines += ["", "## Failure Attribution", ""]
     lines += _markdown_attribution_tables(matrix)
+    if matrix.judge_rows:
+        lines += ["", "## Judges", ""]
+        lines += _markdown_table(_judge_columns(), matrix.judge_rows)
     if matrix.calibration_tables:
         lines += [""] + _markdown_calibration_tables(matrix)
     return "\n".join(lines) + "\n"
@@ -734,6 +940,15 @@ def render_html(matrix: AblationMatrix) -> str:
         "<h2>Failure Attribution</h2>",
         *_html_attribution_tables(matrix),
     ]
+    if matrix.judge_rows:
+        lines += [
+            "<h2>Judges</h2>",
+            *_html_table(
+                _judge_columns(),
+                matrix.judge_rows,
+                text_columns=frozenset({"Fingerprint", "Model", "Flag"}),
+            ),
+        ]
     if matrix.calibration_tables:
         lines += [
             "<h2>Judge calibration</h2>",
@@ -1330,6 +1545,32 @@ def _html_attribution_tables(matrix: AblationMatrix) -> list[str]:
             *_html_table(columns, table.rows),
         ]
     return lines
+
+
+def _judge_columns() -> tuple[tuple[str, Callable[[JudgeRow], str]], ...]:
+    """Return the Judges columns, shared by both renderers."""
+    return (
+        ("Grader", lambda row: grader_label(row.grader)),
+        ("Major", lambda row: str(row.major)),
+        ("Fingerprint", lambda row: _judge_fingerprint(row)),
+        ("Model", lambda row: row.model or _UNKNOWN),
+        (
+            "Agreement",
+            lambda row: _format_calibration_estimate(row.agreement, row.agreement_ci),
+        ),
+        (
+            "Cohen's kappa",
+            lambda row: _format_calibration_estimate(row.kappa, row.kappa_ci),
+        ),
+        ("Flag", lambda row: row.flag or "—"),
+    )
+
+
+def _judge_fingerprint(row: JudgeRow) -> str:
+    """Render a row's fingerprint, marking one attributed by the model-and-major rule."""
+    if row.fingerprint is None:
+        return _UNKNOWN
+    return f"{row.fingerprint} (inferred)" if row.inferred else row.fingerprint
 
 
 def _calibration_columns() -> tuple[tuple[str, Callable[[CalibrationStats], str]], ...]:

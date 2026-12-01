@@ -1,4 +1,4 @@
-"""Human labels for judge-based Graders, and the agreement they measure.
+"""Human labels for judge-based Graders, and the Calibration they measure.
 
 A label file is versioned JSONL: one header line and one line per question a
 person labelled. It holds question ids and booleans only, never question,
@@ -12,7 +12,8 @@ import json
 import math
 import os
 import random
-from collections.abc import Callable, Iterable, Sequence
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -23,10 +24,13 @@ from .ablation_run import (
     AblationRunFile,
     QuestionResult,
     QuestionStatus,
+    RunKind,
     file_sha256,
+    load_ablation_run,
     utc_now,
 )
 from .graders import grade_is_ok, judge_grader_names
+from .judge_specs import FINGERPRINT_RE, JudgeSpec, default_judge_specs, matches_inferred_spec
 from .metrics import bootstrap_ci
 
 LABEL_SCHEMA_VERSION = 1
@@ -121,10 +125,41 @@ class CalibrationStats:
     n: int
     agreement: float | None
     agreement_ci: tuple[float, float] | None
+    accuracy: float | None
+    accuracy_ci: tuple[float, float] | None
     kappa: float | None
     kappa_ci: tuple[float, float] | None
     skipped: int
     excluded: int
+
+
+@dataclass(frozen=True)
+class CalibrationRef:
+    """A path and the sha256 of the file at it."""
+
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class CalibrationEntry:
+    """One Judge Fingerprint's agreement with one label file."""
+
+    grader: str
+    major: int
+    fingerprint: str
+    model: str
+    n: int
+    agreement: float | None
+    agreement_ci: tuple[float, float] | None
+    accuracy: float | None
+    accuracy_ci: tuple[float, float] | None
+    kappa: float | None
+    kappa_ci: tuple[float, float] | None
+    labels: CalibrationRef
+    run: CalibrationRef
+    inferred: bool
+    recorded_at: str
 
 
 class LabelFileError(ValueError):
@@ -389,6 +424,10 @@ def calibration_statistics(
                 n=len(pairs),
                 agreement=point_agreement,
                 agreement_ci=agreement_ci,
+                # The human label is the truth, so for binary labels accuracy
+                # is the same share; it is stored under both names.
+                accuracy=point_agreement,
+                accuracy_ci=agreement_ci,
                 kappa=point_kappa,
                 kappa_ci=kappa_ci,
                 skipped=skipped,
@@ -396,6 +435,314 @@ def calibration_statistics(
             )
         )
     return tuple(stats)
+
+
+_CALIBRATION_FIELDS = {
+    "grader",
+    "major",
+    "fingerprint",
+    "model",
+    "n",
+    "agreement",
+    "agreement_ci",
+    "accuracy",
+    "accuracy_ci",
+    "kappa",
+    "kappa_ci",
+    "labels",
+    "run",
+    "inferred",
+    "recorded_at",
+}
+_CALIBRATION_REF_FIELDS = {"path", "sha256"}
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def store_calibration(
+    labels_path: str | Path,
+    calibration_path: str | Path,
+    *,
+    seed: int = DEFAULT_SAMPLE_SEED,
+    resamples: int = 10000,
+    confidence: float = 0.95,
+    clock: Callable[[], str] = utc_now,
+) -> tuple[CalibrationEntry, ...]:
+    """Attribute one label file's statistics to each Grader's fingerprint and store them.
+
+    A run with a fingerprint uses it. An older run is attributed to the current
+    spec only when its ``judge_model`` and recorded Grader version match the
+    spec; that entry is marked ``inferred``. Otherwise the command refuses,
+    naming the Grader and the mismatch rather than guessing.
+    """
+    labels_path = Path(labels_path)
+    label_file = load_label_file(labels_path)
+    if not label_file.sha256:
+        raise ValueError("label file has no sha256; load it from disk before storing calibration")
+    run_path = Path(label_file.run.path)
+    try:
+        run_file = load_ablation_run(run_path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{run_path}: {exc}") from exc
+    _check_calibration_run(label_file, run_file)
+    stats = calibration_statistics(
+        label_file,
+        run_file,
+        seed=seed,
+        resamples=resamples,
+        confidence=confidence,
+    )
+    specs = default_judge_specs()
+    existing = load_calibration(calibration_path) if Path(calibration_path).is_file() else ()
+    entries = {(entry.grader, entry.fingerprint, entry.labels.sha256): entry for entry in existing}
+    recorded_at = clock()
+    for row in stats:
+        fingerprint, major, model, inferred = _resolve_fingerprint(run_file.run, row.grader, specs)
+        entry = CalibrationEntry(
+            grader=row.grader,
+            major=major,
+            fingerprint=fingerprint,
+            model=model,
+            n=row.n,
+            agreement=row.agreement,
+            agreement_ci=row.agreement_ci,
+            accuracy=row.accuracy,
+            accuracy_ci=row.accuracy_ci,
+            kappa=row.kappa,
+            kappa_ci=row.kappa_ci,
+            labels=CalibrationRef(path=str(labels_path), sha256=label_file.sha256),
+            run=CalibrationRef(path=str(run_path), sha256=run_file.sha256),
+            inferred=inferred,
+            recorded_at=recorded_at,
+        )
+        entries[(entry.grader, entry.fingerprint, entry.labels.sha256)] = entry
+    ordered = tuple(
+        sorted(
+            entries.values(),
+            key=lambda entry: (
+                entry.grader,
+                entry.major,
+                entry.fingerprint,
+                entry.labels.sha256,
+            ),
+        )
+    )
+    _write_calibration(calibration_path, ordered)
+    return ordered
+
+
+def load_calibration(path: str | Path) -> tuple[CalibrationEntry, ...]:
+    """Load a calibration file, rejecting an invalid or duplicated entry."""
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"{path}: no calibration file")
+    entries: list[CalibrationEntry] = []
+    seen: set[tuple[str, str, str]] = set()
+    for number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        where = f"{path}:{number}"
+        if not raw_line.strip():
+            raise ValueError(f"{where}: blank line (one JSON object per line)")
+        try:
+            value = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{where}: invalid JSON: {exc.msg}") from exc
+        entry = _parse_calibration_entry(value, where)
+        key = (entry.grader, entry.fingerprint, entry.labels.sha256)
+        if key in seen:
+            raise ValueError(f"{where}: duplicate calibration for {entry.grader!r}")
+        seen.add(key)
+        entries.append(entry)
+    return tuple(entries)
+
+
+def _check_calibration_run(label_file: LabelFile, run_file: AblationRunFile) -> None:
+    """Refuse a label file whose named results file is not this one."""
+    accepted = {run_file.sha256}
+    if run_file.regraded_from_sha256:
+        accepted.add(run_file.regraded_from_sha256)
+    if not run_file.sha256 or label_file.run.sha256 not in accepted:
+        actual = run_file.sha256 or "no digest"
+        if run_file.regraded_from_sha256:
+            actual += f", regraded from {run_file.regraded_from_sha256}"
+        raise ValueError(
+            f"label file for run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r} names results file sha256 "
+            f"{label_file.run.sha256}, but {label_file.run.path} has {actual}; the label "
+            "file was made from a different results file"
+        )
+    if run_file.run.kind is not RunKind.ANSWER:
+        raise ValueError(
+            f"label file for run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r} needs an answer Ablation Run, but "
+            f"{label_file.run.path} is a {run_file.run.kind.value} run"
+        )
+    if (
+        run_file.run_id != label_file.run.run_id
+        or run_file.run.config.name != label_file.run.config
+    ):
+        raise ValueError(
+            f"label file names run {label_file.run.run_id!r}, config "
+            f"{label_file.run.config!r}, but {label_file.run.path} is run "
+            f"{run_file.run_id!r}, config {run_file.run.config.name!r}"
+        )
+
+
+def _resolve_fingerprint(
+    run: AblationRun,
+    grader: str,
+    specs: Mapping[str, JudgeSpec],
+) -> tuple[str, int, str, bool]:
+    """Return a Grader's (fingerprint, major, model, inferred) for one run."""
+    spec = specs.get(grader)
+    if spec is None:
+        raise ValueError(f"Grader {grader!r} has no Judge Spec in eval/judges")
+    recorded = run.grader_fingerprints.get(grader)
+    if recorded is not None:
+        model = run.judge_model
+        if model is None:
+            models = sorted(
+                {
+                    candidate.model
+                    for candidate in specs.values()
+                    if candidate.fingerprint == recorded
+                }
+            )
+            if len(models) != 1:
+                raise ValueError(
+                    f"cannot attribute Grader {grader!r} fingerprint {recorded}: the run "
+                    "names no judge_model and the fingerprint matches no single spec"
+                )
+            model = models[0]
+        return recorded, run.grader_version(grader), model, False
+    if matches_inferred_spec(run.judge_model, run.grader_version(grader), spec):
+        return spec.fingerprint, spec.major, spec.model, True
+    raise ValueError(
+        f"cannot attribute Grader {grader!r} to a fingerprint: the run records "
+        f"judge_model {run.judge_model!r} and Grader version "
+        f"{run.grader_version(grader)}, but the current spec is model "
+        f"{spec.model!r} version {spec.major} (fingerprint {spec.fingerprint}); the run "
+        "carries no fingerprint and does not match the spec"
+    )
+
+
+def _parse_calibration_entry(value: Any, where: str) -> CalibrationEntry:
+    """Validate one calibration JSON object."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}: expected a JSON object")
+    check_fields(value, _CALIBRATION_FIELDS, where, required=_CALIBRATION_FIELDS)
+    grader = value["grader"]
+    if not isinstance(grader, str) or grader not in judge_grader_names():
+        raise ValueError(f"{where}: grader must name a judge-based Grader, got {grader!r}")
+    major = value["major"]
+    if not isinstance(major, int) or isinstance(major, bool) or major < 1:
+        raise ValueError(f"{where}: major must be a positive integer, got {major!r}")
+    fingerprint = value["fingerprint"]
+    if not isinstance(fingerprint, str) or not FINGERPRINT_RE.fullmatch(fingerprint):
+        raise ValueError(
+            f"{where}: fingerprint must be 12 lowercase hex characters, got {fingerprint!r}"
+        )
+    model = value["model"]
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f"{where}: model must be a non-empty string")
+    n = value["n"]
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise ValueError(f"{where}: n must be a non-negative integer, got {n!r}")
+    labels = _parse_calibration_ref(value["labels"], f"{where}: labels")
+    run = _parse_calibration_ref(value["run"], f"{where}: run")
+    inferred = value["inferred"]
+    if not isinstance(inferred, bool):
+        raise ValueError(f"{where}: inferred must be a boolean")
+    recorded_at = value["recorded_at"]
+    if not isinstance(recorded_at, str) or not recorded_at:
+        raise ValueError(f"{where}: recorded_at must be a non-empty string")
+    return CalibrationEntry(
+        grader=grader,
+        major=major,
+        fingerprint=fingerprint,
+        model=model,
+        n=n,
+        agreement=_optional_float(value["agreement"], f"{where}: agreement"),
+        agreement_ci=_optional_interval(value["agreement_ci"], f"{where}: agreement_ci"),
+        accuracy=_optional_float(value["accuracy"], f"{where}: accuracy"),
+        accuracy_ci=_optional_interval(value["accuracy_ci"], f"{where}: accuracy_ci"),
+        kappa=_optional_float(value["kappa"], f"{where}: kappa"),
+        kappa_ci=_optional_interval(value["kappa_ci"], f"{where}: kappa_ci"),
+        labels=labels,
+        run=run,
+        inferred=inferred,
+        recorded_at=recorded_at,
+    )
+
+
+def _parse_calibration_ref(value: Any, where: str) -> CalibrationRef:
+    """Validate one path-and-digest reference."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}: expected a JSON object")
+    check_fields(value, _CALIBRATION_REF_FIELDS, where, required=_CALIBRATION_REF_FIELDS)
+    path = value["path"]
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"{where}: path must be a non-empty string")
+    sha256 = value["sha256"]
+    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+        raise ValueError(f"{where}: sha256 must be 64 lowercase hex characters, got {sha256!r}")
+    return CalibrationRef(path=path, sha256=sha256)
+
+
+def _optional_float(value: Any, where: str) -> float | None:
+    """Validate a nullable number."""
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"{where}: must be a number or null")
+    return float(value)
+
+
+def _optional_interval(value: Any, where: str) -> tuple[float, float] | None:
+    """Validate a nullable two-number interval."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError(f"{where}: must be [low, high] or null")
+    low = _optional_float(value[0], f"{where}[0]")
+    high = _optional_float(value[1], f"{where}[1]")
+    if low is None or high is None:
+        raise ValueError(f"{where}: must be [low, high] or null")
+    return low, high
+
+
+def _write_calibration(path: str | Path, entries: Sequence[CalibrationEntry]) -> None:
+    """Write calibration entries atomically, one JSON object per line."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as out:
+            for entry in entries:
+                out.write(json.dumps(_calibration_record(entry), ensure_ascii=False) + "\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _calibration_record(entry: CalibrationEntry) -> dict[str, Any]:
+    """Build one calibration JSON object."""
+    return {
+        "grader": entry.grader,
+        "major": entry.major,
+        "fingerprint": entry.fingerprint,
+        "model": entry.model,
+        "n": entry.n,
+        "agreement": entry.agreement,
+        "agreement_ci": None if entry.agreement_ci is None else list(entry.agreement_ci),
+        "accuracy": entry.accuracy,
+        "accuracy_ci": None if entry.accuracy_ci is None else list(entry.accuracy_ci),
+        "kappa": entry.kappa,
+        "kappa_ci": None if entry.kappa_ci is None else list(entry.kappa_ci),
+        "labels": {"path": entry.labels.path, "sha256": entry.labels.sha256},
+        "run": {"path": entry.run.path, "sha256": entry.run.sha256},
+        "inferred": entry.inferred,
+        "recorded_at": entry.recorded_at,
+    }
 
 
 def _question_type(question: QuestionResult) -> str:

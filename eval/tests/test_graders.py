@@ -25,6 +25,7 @@ from trelis_eval.graders import (
     normalize_answer,
 )
 from trelis_eval.judge import JudgeClient, JudgeError
+from trelis_eval.judge_specs import default_judge_specs
 
 
 def grading_input(answer, expected_answer="Paris", **overrides):
@@ -254,6 +255,11 @@ def test_a_judge_based_grader_needs_a_judge():
         build_graders(["correctness"], None)
 
 
+def test_a_judge_based_grader_needs_a_client_for_its_judge_model():
+    with pytest.raises(ValueError, match="judge client for model"):
+        build_graders(["correctness"], {"another-model": ScriptedJudge("{}")})
+
+
 def test_build_graders_rejects_a_name_listed_twice():
     with pytest.raises(ValueError, match="twice"):
         build_graders(["correctness", "correctness"], ScriptedJudge("{}"))
@@ -414,15 +420,20 @@ def test_the_faithfulness_prompt_excludes_refusals_and_source_statements():
     assert "every such claim is unsupported" in prompt
 
 
-def test_each_grader_pins_its_scoring_version():
-    assert CorrectnessGrader.version == 1
-    assert FaithfulnessGrader.version == 2
-    assert CitationPrecisionGrader.version == 1
+def test_each_grader_pins_its_scoring_major_and_fingerprint():
+    judge = ScriptedJudge("{}")
+
+    assert CorrectnessGrader(judge).version == 1
+    assert FaithfulnessGrader(judge).version == 2
+    assert CitationPrecisionGrader(judge).version == 1
 
     assert grader_version(CORRECTNESS) == 1
     assert grader_version(FAITHFULNESS) == 2
     assert grader_version(CITATION_PRECISION) == 1
     assert grader_version("a_grader_from_a_newer_file") == 1
+
+    assert CorrectnessGrader(judge).fingerprint == default_judge_specs()[CORRECTNESS].fingerprint
+    assert FaithfulnessGrader(judge).fingerprint == default_judge_specs()[FAITHFULNESS].fingerprint
 
 
 def test_an_empty_answer_is_not_applicable_without_calling_the_judge():

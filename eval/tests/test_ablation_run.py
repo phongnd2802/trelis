@@ -49,6 +49,7 @@ from trelis_eval.client import (
 from trelis_eval.golden import Evidence, GoldenQuestion, write_golden_set
 from trelis_eval.graders import CorrectnessGrader, FaithfulnessGrader, Grade, GradeStatus
 from trelis_eval.ingest import DocumentAccess
+from trelis_eval.judge_specs import default_judge_specs
 
 BASE_URL = "http://trelis.test"
 API_KEY = "test-key-never-logged"
@@ -1140,7 +1141,7 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "# Header" not in raw
     lines = [json.loads(line) for line in raw.splitlines()]
     assert [line["type"] for line in lines] == ["run", "question", "summary"]
-    assert {line["schema_version"] for line in lines} == {3}
+    assert {line["schema_version"] for line in lines} == {4}
     assert lines[0]["server"] == VERSION
     assert lines[0]["response_models"] == {}
     assert "server_end" not in lines[0]
@@ -1533,6 +1534,112 @@ def test_a_server_field_is_required_by_version_three_and_refused_before(tmp_path
     )
 
     with pytest.raises(ValueError, match=match):
+        load_ablation_run(path)
+
+
+def answer_header_with(version, **fields):
+    header = run_header_with(
+        version,
+        kind="answer",
+        judge_model="qwen3.8-flash",
+        graders=["correctness"],
+        grader_versions={"correctness": 1},
+        server=VERSION,
+        response_models={},
+    )
+    header.update(fields)
+    return header
+
+
+def test_a_version_four_answer_header_requires_grader_fingerprints(tmp_path):
+    header = answer_header_with(4)
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(4)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="grader_fingerprints"):
+        load_ablation_run(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("grader_fingerprints", {"correctness": "NOT-A-FINGERPRINT"}, "12 lowercase hex"),
+        ("grader_fingerprints", {"custom": "a" * 12}, "did not record"),
+        ("grader_fingerprints", [], "must be an object"),
+    ],
+)
+def test_a_version_four_header_rejects_a_bad_fingerprint_map(tmp_path, field, value, match):
+    header = answer_header_with(4, **{field: value})
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(4)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match=match):
+        load_ablation_run(path)
+
+
+def test_a_non_regraded_version_four_answer_run_needs_a_server(tmp_path):
+    header = answer_header_with(4, server=None, grader_fingerprints={"correctness": "a" * 12})
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(4)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="needs 'server'"):
+        load_ablation_run(path)
+
+
+def test_a_non_regraded_version_four_retrieval_run_needs_a_server(tmp_path):
+    header = run_header_with(4, server=None, response_models={})
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(4)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="needs 'server'"):
+        load_ablation_run(path)
+
+
+def test_a_version_three_answer_header_still_loads_without_fingerprints(tmp_path):
+    header = answer_header_with(3)
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(3)) + "\n", encoding="utf-8"
+    )
+
+    loaded = load_ablation_run(path)
+
+    assert loaded.run.grader_fingerprints == {}
+    assert loaded.run.grader_versions == {"correctness": 1}
+
+
+def test_a_version_four_retrieval_run_must_not_carry_grader_fingerprints(tmp_path):
+    header = run_header_with(
+        4,
+        server=VERSION,
+        response_models={},
+        grader_fingerprints={"correctness": "a" * 12},
+    )
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(4)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="only an answer run"):
+        load_ablation_run(path)
+
+
+def test_a_version_three_run_refuses_grader_fingerprints(tmp_path):
+    header = answer_header_with(3, grader_fingerprints={"correctness": "a" * 12})
+    path = tmp_path / "run.jsonl"
+    path.write_text(
+        json.dumps(header) + "\n" + json.dumps(summary_with(3)) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="must not carry 'grader_fingerprints'"):
         load_ablation_run(path)
 
 
@@ -2089,7 +2196,7 @@ def test_jsonl_reader_rejects_a_bad_schema_or_record_order(tmp_path):
         return path
 
     cases = [
-        ([{**good_header, "schema_version": 4}, good_summary], "schema_version"),
+        ([{**good_header, "schema_version": 5}, good_summary], "schema_version"),
         ([{**good_header, "schema_version": 2}, good_summary], "kind"),
         ([{**good_header, "kind": "retrieval"}, good_summary], "kind"),
         ([{**good_header, "model_mode": "live"}, good_summary], "model_mode"),
@@ -2651,7 +2758,13 @@ def test_a_version_2_pipeline_file_without_mode_loads_as_pipeline(tmp_path):
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     for line in lines:
         line["schema_version"] = 2
-    for name in ("server", "response_models", "invalid_reason", "server_end"):
+    for name in (
+        "server",
+        "response_models",
+        "invalid_reason",
+        "server_end",
+        "grader_fingerprints",
+    ):
         lines[0].pop(name, None)
     del lines[0]["mode"]
     path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
@@ -2780,10 +2893,13 @@ def test_an_answer_jsonl_round_trips_losslessly(tmp_path):
 
     assert load_ablation_run(path) == run_file
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert lines[0]["schema_version"] == 3
+    assert lines[0]["schema_version"] == 4
     assert lines[0]["kind"] == "answer"
     assert lines[0]["judge_model"] == "judge-model"
     assert lines[0]["graders"] == ["correctness"]
+    assert lines[0]["grader_fingerprints"] == {
+        "correctness": default_judge_specs()["correctness"].fingerprint
+    }
     assert lines[1]["answer"] == "Paris [1]"
     assert lines[1]["citations"] == [{"marker": 1, "chunk_id": "chunk-1", "document_id": "doc-a"}]
     assert lines[1]["finish_reason"] == "stop"
