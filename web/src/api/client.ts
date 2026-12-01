@@ -628,6 +628,9 @@ export async function streamAnswer(
         if (result) handlers.onToolResult?.(result);
         break;
       }
+      case 'progress':
+        // A step timeline is #259; the event carries no answer text yet.
+        break;
       case 'token':
         if (isRecord(payload) && typeof payload.text === 'string') {
           handlers.onToken?.(payload.text);

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/logger"
 	"github.com/phongnd2802/trelis/internal/shutdown"
 	"github.com/phongnd2802/trelis/internal/tracing"
@@ -29,12 +30,14 @@ const (
 // reaches the client, which gets answerStreamErrorMessage.
 var errAnswerStreamEnded = errors.New("answer stream ended before the answer finished")
 
-// StartAnswerStream validates req and, for the default pipeline mode,
-// retrieves exactly as Answer does and opens the chat stream before any event
-// exists, so every failure that can happen before generation, a provider
-// rejection included, is returned before the SSE headers. With mode agent it
-// makes the first chat call instead. It then drains the turn in the
-// background and returns the answer ID whose events AnswerEvents streams.
+// StartAnswerStream validates req, and in the default pipeline mode checks the
+// Conversation and that every model role the request names is configured,
+// before creating the answer's hub entry. Retrieval itself then runs inside
+// the stream, so the SSE response opens at once and every step can report
+// progress; a failure there, a provider rejection included, ends the stream
+// with the terminal error event. With mode agent the history compaction and
+// the first chat call run inside the stream too. The turn is drained in the
+// background and the answer ID whose events AnswerEvents streams is returned.
 //
 // Generation does not inherit the request's cancellation: a client that drops
 // after the first token must not stop it, or a resume would find a truncated
@@ -45,30 +48,19 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 	if req.Mode == types.AnswerModeAgent {
 		return s.startAgentStream(ctx, req)
 	}
-	principal, retrieved, err := s.prepare(ctx, req)
+	principal, err := s.prepareStream(ctx, req)
 	if err != nil {
 		return uuid.Nil, err
 	}
-	if len(retrieved.Results) == 0 {
-		return s.startNoSourcesStream(ctx, principal.ID, req, retrieved), nil
-	}
 
+	id := s.streams.start(principal.ID)
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
 	// A child of the request span, not a link: the generation outlives the
 	// request, and OpenTelemetry allows a child to end after its parent has
 	// ended; Langfuse then renders the detached generation inside its request.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModePipeline, req.ConversationID)
 	stopWatching := watchShutdown(genCtx, cancel)
-	start := time.Now()
-	stream, err := s.generator.GenerateStream(genCtx, answerTurns(retrieved.Query, retrieved.Results))
-	if err != nil {
-		stopWatching()
-		cancel()
-		tracing.End(span, err)
-		return uuid.Nil, err
-	}
-
-	id := s.streams.start(principal.ID)
+	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	s.generations.Add(1)
 	go func() {
 		defer s.generations.Done()
@@ -76,37 +68,89 @@ func (s *answerService) StartAnswerStream(ctx context.Context, req *types.Answer
 		defer stopWatching()
 		var spanErr error
 		defer func() { tracing.End(span, spanErr) }()
-		spanErr = s.generate(genCtx, id, principal.ID, retrieved, stream, start, req)
+		spanErr = s.generatePipeline(genCtx, id, principal.ID, req)
 	}()
 	return id, nil
 }
 
-// startAgentStream validates req, makes the Agent Answer's first chat call on
-// the detached, timeout-bounded context, and only then creates the answer's
-// hub entry. A provider rejection on that first call, or a history compaction
-// before it, is therefore the same JSON error the non-streamed answer returns,
-// with no SSE headers and no error event. It drains the rest of the loop in
-// the background.
+// prepareStream runs the checks a streamed Pipeline Answer still answers as
+// JSON before its SSE response: the caller, validation, the Conversation's
+// ownership and history, a configured chat role, and the retrieval config's
+// own role checks. Every model call and the search itself then run inside the
+// stream.
+func (s *answerService) prepareStream(ctx context.Context, req *types.AnswerRequest) (types.Principal, error) {
+	principal, err := s.preparePipeline(ctx, req)
+	if err != nil {
+		return types.Principal{}, err
+	}
+	if err := s.retrieval.CheckConfig(&req.RetrievalRequest); err != nil {
+		return types.Principal{}, err
+	}
+	return principal, nil
+}
+
+// generatePipeline drains one streamed Pipeline Answer: it retrieves, answers
+// the fixed no-source sentence when nothing was found, or opens the chat
+// stream and drains it. Every failure here ends the stream with the terminal
+// error event, a provider rejection included, carrying the same message the
+// JSON answer's 502 has. Failure is logged once where it becomes the error
+// event; content never reaches the log.
+func (s *answerService) generatePipeline(ctx context.Context, id, principalID uuid.UUID,
+	req *types.AnswerRequest,
+) error {
+	defer s.streams.finish(id)
+	retrieved, err := s.retrieval.Retrieve(ctx, &req.RetrievalRequest)
+	if err != nil {
+		cause := fmt.Errorf("retrieve for streamed pipeline answer: %w", err)
+		s.failOrStop(ctx, id, cause)
+		return cause
+	}
+	if len(retrieved.Results) == 0 {
+		return s.finishNoSources(ctx, id, principalID, req, retrieved)
+	}
+
+	start := time.Now()
+	progress := types.StartProgress(ctx, types.AnswerProgressStepGenerate, nil)
+	stream, err := s.generator.GenerateStream(ctx, answerTurns(retrieved.Query, retrieved.Results))
+	if err != nil {
+		progress.Fail()
+		cause := fmt.Errorf("open streamed pipeline answer: %w", err)
+		s.failOrStop(ctx, id, cause)
+		return cause
+	}
+	return s.generate(ctx, id, principalID, retrieved, stream, start, progress, req)
+}
+
+// progressObserver appends each Answer Event of type progress to answerID's
+// stream, so a client sees what the answer is doing before its first token. An
+// append after the stream ended or reached its event cap is ignored, as for
+// every other event.
+func (s *answerService) progressObserver(id uuid.UUID) types.AnswerProgressObserver {
+	return func(event types.AnswerProgressEvent) {
+		s.streams.append(id, types.AnswerEventProgress, event)
+	}
+}
+
+// startAgentStream validates req and checks the Conversation and the agent
+// wiring before creating the answer's hub entry. The history compaction and
+// the Agent Answer's first chat call then run inside the stream, so the SSE
+// response opens at once and those failures, a provider rejection included,
+// end it with the terminal error event. It drains the rest of the loop in the
+// background.
 func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerRequest) (uuid.UUID, error) {
-	principal, history, err := s.prepareAgent(ctx, req)
+	principal, err := s.prepareAgentBeforeModel(ctx, req)
 	if err != nil {
 		return uuid.Nil, err
 	}
+
+	id := s.streams.start(principal.ID)
 	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.generationTimeout)
 	// A child of the request span, as in StartAnswerStream: the agent loop
 	// outlives the request, and the trace keeps the detached generation under
 	// the request that started it.
 	genCtx, span := startAnswerSpan(genCtx, types.AnswerModeAgent, req.ConversationID)
 	stopWatching := watchShutdown(genCtx, cancel)
-	turn, err := s.agent.Begin(genCtx, req, history, true)
-	if err != nil {
-		stopWatching()
-		cancel()
-		tracing.End(span, err)
-		return uuid.Nil, err
-	}
-
-	id := s.streams.start(principal.ID)
+	genCtx = types.WithProgress(genCtx, s.progressObserver(id))
 	var gate interfaces.ToolApprovalGate
 	if s.approvals != nil {
 		gate = s.approvals.Gate(principal.ID, id, req.ConversationID)
@@ -118,9 +162,35 @@ func (s *answerService) startAgentStream(ctx context.Context, req *types.AnswerR
 		defer stopWatching()
 		var spanErr error
 		defer func() { tracing.End(span, spanErr) }()
-		spanErr = s.generateAgent(genCtx, id, principal.ID, turn, gate, req)
+		spanErr = s.generateAgentStream(genCtx, id, principal.ID, req, gate)
 	}()
 	return id, nil
+}
+
+// generateAgentStream runs the Agent Answer steps that moved inside the
+// stream: the Conversation History compaction leading the turn, the first chat
+// call, and then the rest of the loop. A failure here ends the stream with the
+// terminal error event.
+func (s *answerService) generateAgentStream(ctx context.Context, id, principalID uuid.UUID,
+	req *types.AnswerRequest, gate interfaces.ToolApprovalGate,
+) error {
+	var history *types.CompactedHistory
+	if len(req.History) > 0 {
+		var err error
+		history, err = s.compactor.CompactHistory(ctx, req.History)
+		if err != nil {
+			cause := fmt.Errorf("prepare streamed agent answer: %w", err)
+			s.failOrStop(ctx, id, cause)
+			return cause
+		}
+	}
+	turn, err := s.agent.Begin(ctx, req, history, true)
+	if err != nil {
+		cause := fmt.Errorf("start streamed agent answer: %w", err)
+		s.failOrStop(ctx, id, cause)
+		return cause
+	}
+	return s.generateAgent(ctx, id, principalID, turn, gate, req)
 }
 
 // generateAgent drains one agent turn into the hub: tool_call, tool_approval,
@@ -179,25 +249,28 @@ func (s *answerService) generateAgent(ctx context.Context, id, principalID uuid.
 	return nil
 }
 
-// startNoSourcesStream buffers the fixed no-source answer without calling the
-// chat role, so the handler finds started, one token and done already there.
+// finishNoSources emits the fixed no-source answer without calling the chat
+// role: one token and done, after the retrieval progress that found nothing.
 // It records the turn before done, and ends with the error event instead when
 // the record fails.
-func (s *answerService) startNoSourcesStream(ctx context.Context, owner uuid.UUID, req *types.AnswerRequest,
+func (s *answerService) finishNoSources(ctx context.Context, id, owner uuid.UUID, req *types.AnswerRequest,
 	retrieved *types.RetrievalResult,
-) uuid.UUID {
-	id := s.streams.start(owner)
+) error {
 	answer := noSourcesReply(req.Query)
-	s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: answer})
+	if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: answer}) {
+		return errAnswerStreamEnded
+	}
 	if err := s.recordPipelineTurn(ctx, owner, req, retrieved, answer); err != nil {
 		s.failRecordTurn(ctx, id, req, err)
-		return id
+		return err
 	}
-	s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
+	if !s.streams.append(id, types.AnswerEventDone, types.AnswerDoneEvent{
 		Answer: answer,
 		Debug:  answerDebug(retrieved, types.TraceStep{}, types.TokenUsage{}, req.Debug),
-	})
-	return id
+	}) {
+		return errAnswerStreamEnded
+	}
+	return nil
 }
 
 // AnswerEvents returns the Answer Events of answerID after afterSeq. Only the
@@ -235,15 +308,22 @@ type answerReply struct {
 	duration     time.Duration
 }
 
-// generate drains one open chat stream into the hub. It emits token events as
-// the chat role produces text, one citation event per cited source after the
-// text, and one terminal done or error event. Failure is logged here, once,
-// where it becomes the error event; content never reaches the log.
+// generate drains one open chat stream into the hub. It reports generate as
+// started before the call and finished once the stream drains, emits token
+// events as the chat role produces text, one citation event per cited source
+// after the text, and one terminal done or error event. A failed generate
+// reports its status and ends the stream with the error event. Failure is
+// logged here, once, where it becomes the error event; content never reaches
+// the log.
 func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID uuid.UUID,
 	retrieved *types.RetrievalResult, stream <-chan types.StreamResponse, start time.Time,
-	req *types.AnswerRequest,
+	progress *types.Progress, req *types.AnswerRequest,
 ) error {
-	defer s.streams.finish(id)
+	fail := func(cause error) error {
+		progress.Fail()
+		s.failOrStop(ctx, id, cause)
+		return cause
+	}
 
 	var (
 		text         strings.Builder
@@ -253,26 +333,22 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 	for {
 		select {
 		case <-ctx.Done():
-			s.failOrStop(ctx, id, fmt.Errorf("generate streamed pipeline answer: %w", ctx.Err()))
-			return ctx.Err()
+			return fail(fmt.Errorf("generate streamed pipeline answer: %w", ctx.Err()))
 		case chunk, ok := <-stream:
 			if !ok {
-				cause := errors.New("generate streamed pipeline answer: the chat model closed the stream without a closing chunk")
-				s.failOrStop(ctx, id, cause)
-				return cause
+				return fail(errors.New("generate streamed pipeline answer: the chat model closed the stream without a closing chunk"))
 			}
 			switch chunk.ResponseType {
 			case types.ResponseTypeThinking, types.ResponseTypeToolCall:
 				// Thinking chunks are not answer text, and the answer prompt
 				// offers no tools, so neither becomes a token event.
 			case types.ResponseTypeError:
-				cause := errors.New("generate streamed pipeline answer: the chat stream ended with an error")
-				s.failOrStop(ctx, id, cause)
-				return cause
+				return fail(errors.New("generate streamed pipeline answer: the chat stream ended with an error"))
 			case types.ResponseTypeAnswer:
 				if chunk.Content != "" {
 					text.WriteString(chunk.Content)
 					if !s.streams.append(id, types.AnswerEventToken, types.AnswerTokenEvent{Text: chunk.Content}) {
+						progress.Fail()
 						return errAnswerStreamEnded
 					}
 				}
@@ -283,6 +359,7 @@ func (s *answerService) generate(ctx context.Context, id uuid.UUID, principalID 
 					usage = *chunk.Usage
 				}
 				finishReason = chunk.FinishReason
+				progress.Finish(nil)
 				return s.finishAnswer(ctx, id, principalID, retrieved, answerReply{
 					text:         text.String(),
 					finishReason: finishReason,
@@ -344,12 +421,41 @@ func (s *answerService) failOrStop(ctx context.Context, id uuid.UUID, cause erro
 	s.fail(ctx, id, cause)
 }
 
-// fail logs cause once and ends the stream with the generic client message.
-// The cause is a fixed summary, never a model response body.
+// fail logs cause once and ends the stream with the message the client sees.
+// A provider rejection is a degraded but handled case, so it is logged at WARN;
+// every other failure is logged at ERROR. A provider rejection keeps the same
+// role-naming message the JSON answer's 502 has, and everything else gets the
+// generic one. The cause is a fixed summary, never a model response body.
 func (s *answerService) fail(ctx context.Context, id uuid.UUID, cause error) {
-	logger.Ctx(ctx).Error("answer stream generation failed",
-		zap.String("role", "chat"), zap.Stringer("answer", id), zap.Error(cause))
-	s.streams.append(id, types.AnswerEventError, types.AnswerErrorEvent{Message: answerStreamErrorMessage})
+	fields := []zap.Field{zap.Stringer("answer", id), zap.Error(cause)}
+	if _, rejected := modelProviderRejection(cause); rejected {
+		logger.Ctx(ctx).Warn("answer stream generation failed", fields...)
+	} else {
+		logger.Ctx(ctx).Error("answer stream generation failed", fields...)
+	}
+	s.streams.append(id, types.AnswerEventError, types.AnswerErrorEvent{
+		Message: answerStreamFailureMessage(cause),
+	})
+}
+
+// modelProviderRejection returns cause as a model provider's AppError when the
+// provider refused the call, and false for every other error.
+func modelProviderRejection(cause error) (*apperrors.AppError, bool) {
+	appErr, ok := apperrors.IsAppError(cause)
+	if !ok || appErr.Code != apperrors.ErrModelProvider {
+		return nil, false
+	}
+	return appErr, true
+}
+
+// answerStreamFailureMessage is what a failed streamed answer tells the
+// client: the role-naming message of a provider rejection, or the generic
+// message for anything else.
+func answerStreamFailureMessage(cause error) string {
+	if appErr, rejected := modelProviderRejection(cause); rejected {
+		return appErr.Message
+	}
+	return answerStreamErrorMessage
 }
 
 // stopAtShutdown ends the stream when the server is going away. That is not a

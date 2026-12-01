@@ -551,6 +551,114 @@ func TestAgentForcesAFinalAnswerAtTheStepLimit(t *testing.T) {
 	}
 }
 
+func TestAnAgentAnswerReportsThinkAroundEveryChatCall(t *testing.T) {
+	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
+		Sources: []types.RetrievedChunk{source("found")},
+	}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "chunk_search", `{"query":"alpha"}`),
+		reply("Alpha [1]."),
+	}}
+	var events []string
+	ctx := types.WithProgress(context.Background(), func(event types.AnswerProgressEvent) {
+		step := ""
+		if event.Detail != nil {
+			step = fmt.Sprint(event.Detail.Step)
+		}
+		events = append(events, fmt.Sprintf("think:%s:%s", event.Status, step))
+	})
+	engine := NewEngine(NewRegistry(search), caller, 8)
+	turn, err := engine.Begin(ctx, &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+		Mode:             types.AnswerModeAgent,
+	}, nil, true)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := turn.Run(ctx, nil, func(event types.AgentEvent) {
+		events = append(events, "tool:"+string(event.Type))
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	want := []string{
+		"think:started:1", "think:finished:1",
+		"tool:tool_call", "tool:tool_result",
+		"think:started:2", "think:finished:2",
+	}
+	if !slices.Equal(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+}
+
+func TestTheForcedAgentCallAfterMaxStepsReportsItsOwnThinkStep(t *testing.T) {
+	search := &fakeTool{name: "chunk_search", result: &types.AgentToolResult{
+		Sources: []types.RetrievedChunk{source("found")},
+	}}
+	caller := &scriptedCaller{replies: []*types.ChatResponse{
+		toolCall("call_1", "chunk_search", `{"query":"alpha"}`),
+		reply("Answered [1]."),
+	}}
+	var events []string
+	ctx := types.WithProgress(context.Background(), func(event types.AnswerProgressEvent) {
+		step := ""
+		if event.Detail != nil {
+			step = fmt.Sprint(event.Detail.Step)
+		}
+		events = append(events, fmt.Sprintf("think:%s:%s", event.Status, step))
+	})
+	engine := NewEngine(NewRegistry(search), caller, 1)
+	turn, err := engine.Begin(ctx, &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+		Mode:             types.AnswerModeAgent,
+	}, nil, true)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := turn.Run(ctx, nil, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// The forced tool-free call is the second chat call, so it reports step 2
+	// even though only one tool-offering step ran.
+	want := []string{
+		"think:started:1", "think:finished:1",
+		"think:started:2", "think:finished:2",
+	}
+	if !slices.Equal(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+}
+
+func TestAFailedChatCallReportsThinkFailedWithItsStep(t *testing.T) {
+	caller := &scriptedCaller{errs: []error{errors.New("provider down")}}
+	var events []types.AnswerProgressEvent
+	ctx := types.WithProgress(context.Background(), func(event types.AnswerProgressEvent) {
+		events = append(events, event)
+	})
+	engine := NewEngine(NewRegistry(), caller, 8)
+
+	if _, err := engine.Begin(ctx, &types.AnswerRequest{
+		RetrievalRequest: types.RetrievalRequest{Query: "question"},
+		Mode:             types.AnswerModeAgent,
+	}, nil, true); err == nil {
+		t.Fatal("Begin = nil, want the chat failure")
+	}
+
+	if len(events) != 2 {
+		t.Fatalf("progress = %+v, want think started then failed", events)
+	}
+	if events[0].Status != types.AnswerProgressStatusStarted ||
+		events[0].Detail == nil || events[0].Detail.Step != 1 {
+		t.Errorf("started = %+v, want think started for step 1", events[0])
+	}
+	if failed := events[1]; failed.Step != types.AnswerProgressStepThink ||
+		failed.Status != types.AnswerProgressStatusFailed ||
+		failed.Detail == nil || failed.Detail.Step != 1 {
+		t.Errorf("failed = %+v, want think failed keeping step 1", failed)
+	}
+}
+
 func TestABlankFinalAnswerFailsTheRun(t *testing.T) {
 	caller := &scriptedCaller{replies: []*types.ChatResponse{{
 		Content: "   ", FinishReason: "stop",

@@ -13,6 +13,13 @@ import (
 // reranking when the config asks for it; it answers with *errors.AppError for
 // anything the client should see.
 type RetrievalService interface {
+	// CheckConfig returns the error Retrieve would answer for req before doing
+	// any work: a validation error for a config this build cannot run, or the
+	// service-unavailable error a missing model role it names would give. It
+	// makes no model call and searches nothing, so a streamed answer can call
+	// it before opening its stream and keep those errors JSON.
+	CheckConfig(req *types.RetrievalRequest) error
+
 	// Retrieve validates req, resolves the caller's readable Documents, runs
 	// the requested candidate Retrieval Techniques over them and returns their
 	// ranked Chunks, fused when more than one ran and reranked when requested,

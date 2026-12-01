@@ -90,15 +90,24 @@ func (f *fakeConversations) InsertConversationTurn(_ context.Context, principalI
 // result, so the answer tests can check what the service asked retrieval for
 // without a database or an embedding model.
 type stubAnswerRetrieval struct {
-	result *types.RetrievalResult
-	err    error
-	calls  int
-	got    *types.RetrievalRequest
+	result   *types.RetrievalResult
+	err      error
+	checkErr error
+	calls    int
+	got      *types.RetrievalRequest
+	// progress, when set, is reported through ctx before the result, as the
+	// steps it stands in for would report it.
+	progress []types.AnswerProgressEvent
 }
 
-func (s *stubAnswerRetrieval) Retrieve(_ context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
+func (s *stubAnswerRetrieval) CheckConfig(*types.RetrievalRequest) error { return s.checkErr }
+
+func (s *stubAnswerRetrieval) Retrieve(ctx context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
 	s.calls++
 	s.got = req
+	for _, event := range s.progress {
+		types.ReportProgress(ctx, event)
+	}
 	// The real service always answers the query it ran with; the stub stands
 	// in for it, so a result that left Query out ran with the request's.
 	if s.result != nil && s.result.Query == "" {
@@ -109,6 +118,8 @@ func (s *stubAnswerRetrieval) Retrieve(_ context.Context, req *types.RetrievalRe
 
 // forbiddenAnswerRetrieval fails the test when the answer service retrieves.
 type forbiddenAnswerRetrieval struct{ t *testing.T }
+
+func (f *forbiddenAnswerRetrieval) CheckConfig(*types.RetrievalRequest) error { return nil }
 
 func (f *forbiddenAnswerRetrieval) Retrieve(context.Context, *types.RetrievalRequest) (*types.RetrievalResult, error) {
 	f.t.Error("retrieval called when the answer must not retrieve")
@@ -190,13 +201,19 @@ type fakeHistoryCompactor struct {
 	err       error
 	calls     int
 	got       []types.ConversationTurn
+	// progress, when set, is reported through ctx as the real compactor
+	// reports the compact_history step.
+	progress []types.AnswerProgressEvent
 }
 
-func (f *fakeHistoryCompactor) CompactHistory(_ context.Context,
+func (f *fakeHistoryCompactor) CompactHistory(ctx context.Context,
 	history []types.ConversationTurn,
 ) (*types.CompactedHistory, error) {
 	f.calls++
 	f.got = slices.Clone(history)
+	for _, event := range f.progress {
+		types.ReportProgress(ctx, event)
+	}
 	return f.compacted, f.err
 }
 

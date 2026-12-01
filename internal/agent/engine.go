@@ -265,8 +265,12 @@ type turn struct {
 
 	messages []types.ChatMessage
 	// step is how many chat calls that offered tools have completed.
-	step     int
-	response *types.ChatResponse
+	step int
+	// chatCalls counts every chat call, the forced tool-free one after
+	// agent.max_steps included, so the think step of its progress Answer Event
+	// names the call it belongs to.
+	chatCalls int
+	response  *types.ChatResponse
 
 	sources []types.RetrievedChunk
 	markers map[uuid.UUID]int
@@ -332,7 +336,10 @@ func (t *turn) releaseTools() {
 }
 
 // call makes one chat call, offering the turn's tools when offerTools is set,
-// and appends its agent_step trace entry and usage.
+// reports it as an Answer Event of type progress whose step is think, and
+// appends its agent_step trace entry and usage. The think event's detail.step
+// is the 1-based number of this chat call, the forced tool-free call after
+// agent.max_steps included, and it stays on started, finished and failed.
 func (t *turn) call(ctx context.Context, offerTools bool) error {
 	var tools []types.ToolDefinition
 	if offerTools {
@@ -340,14 +347,20 @@ func (t *turn) call(ctx context.Context, offerTools bool) error {
 		// so the model is not invited to try one.
 		tools = t.registry.Definitions(t.offerApprovalRequired && !t.blocked)
 	}
+	t.chatCalls++
+	detail := &types.AnswerProgressDetail{Step: t.chatCalls}
+	progress := types.StartProgress(ctx, types.AnswerProgressStepThink, detail)
 	start := time.Now()
 	reply, err := t.engine.chat.GenerateWithTools(ctx, t.messages, tools)
 	if err != nil {
+		progress.Fail()
 		return fmt.Errorf("agent chat call: %w", err)
 	}
 	if reply == nil {
+		progress.Fail()
 		return errors.New("agent chat call: the chat model returned no reply")
 	}
+	progress.Finish(detail)
 	t.trace = append(t.trace, types.TraceStep{
 		Step:       types.TraceStepAgentStep,
 		DurationMS: time.Since(start).Milliseconds(),

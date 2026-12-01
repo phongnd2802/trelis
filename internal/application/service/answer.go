@@ -177,28 +177,16 @@ func (s *answerService) begin(ctx context.Context, req *types.AnswerRequest) (ty
 	return principal, nil
 }
 
-// prepare runs the steps a Pipeline Answer shares before generation: begin,
-// require a configured chat role, load the Conversation History when the
-// question belongs to a Conversation and retrieve the readable Chunks. A
-// conversation_id the caller does not own is the same not-found error as an
-// unknown one, returned before any retrieval or model call.
+// prepare runs the steps a Pipeline Answer shares before generation: the
+// pre-retrieval checks and then retrieval. A conversation_id the caller does
+// not own is the same not-found error as an unknown one, returned before any
+// retrieval or model call.
 func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 	types.Principal, *types.RetrievalResult, error,
 ) {
-	principal, err := s.begin(ctx, req)
+	principal, err := s.preparePipeline(ctx, req)
 	if err != nil {
 		return types.Principal{}, nil, err
-	}
-	// Ownership comes before the chat-role check, so a foreign Conversation
-	// is the same 404 whether or not models.chat is configured.
-	if req.ConversationID != nil {
-		if err := s.loadHistory(ctx, principal.ID, req); err != nil {
-			return types.Principal{}, nil, err
-		}
-	}
-	if s.generator == nil {
-		return types.Principal{}, nil, apperrors.NewServiceUnavailableError(
-			"pipeline answers need models.chat to be configured")
 	}
 	retrieved, err := s.retrieval.Retrieve(ctx, &req.RetrievalRequest)
 	if err != nil {
@@ -207,37 +195,54 @@ func (s *answerService) prepare(ctx context.Context, req *types.AnswerRequest) (
 	return principal, retrieved, nil
 }
 
-// prepareAgent runs the steps an Agent Answer shares before its first chat
-// call: begin, load the Conversation History when the question belongs to a
-// Conversation, prepare it for the prompt, and require the agent loop, which
-// is wired only when models.chat is configured. Ownership comes before the
-// chat-role check, as in prepare. A non-empty history is split and, when the
-// older turns exceed the budget, compacted into one summary before the first
-// call. Agent mode retrieves nothing up front; the chunk_search tool does that
-// when the model asks for it.
-func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerRequest) (
-	types.Principal, *types.CompactedHistory, error,
+// preparePipeline runs the Pipeline Answer steps that make no search: the
+// request checks and a configured chat role. The streamed answer runs the same
+// checks before opening its SSE response, and then the retrieval config's own
+// role checks.
+func (s *answerService) preparePipeline(ctx context.Context, req *types.AnswerRequest) (
+	types.Principal, error,
+) {
+	principal, err := s.prepareRequest(ctx, req)
+	if err != nil {
+		return types.Principal{}, err
+	}
+	if s.generator == nil {
+		return types.Principal{}, apperrors.NewServiceUnavailableError(
+			"pipeline answers need models.chat to be configured")
+	}
+	return principal, nil
+}
+
+// prepareRequest runs the checks every answer makes before any model call:
+// the caller, validation, and, when the request names a Conversation, its
+// ownership and the history turns whose source Documents are readable.
+func (s *answerService) prepareRequest(ctx context.Context, req *types.AnswerRequest) (
+	types.Principal, error,
 ) {
 	principal, err := s.begin(ctx, req)
 	if err != nil {
-		return types.Principal{}, nil, err
+		return types.Principal{}, err
 	}
-	// Ownership comes before the chat-role check, so a foreign Conversation
-	// is the same 404 whether or not models.chat is configured.
+	// Ownership comes before either chat-role check, so a foreign
+	// Conversation is the same 404 whether or not models.chat is configured.
 	if req.ConversationID != nil {
 		if err := s.loadHistory(ctx, principal.ID, req); err != nil {
-			return types.Principal{}, nil, err
+			return types.Principal{}, err
 		}
 	}
-	if s.agent == nil {
-		return types.Principal{}, nil, apperrors.NewServiceUnavailableError(
-			"agent answers need models.chat to be configured")
-	}
-	// Compaction has no safe fallback: without it the first chat call would
-	// carry more history than the configured budget allows.
-	if s.compactor == nil && len(req.History) > 0 {
-		return types.Principal{}, nil, errors.New(
-			"agent answers with Conversation History need WithHistoryCompactor to be configured")
+	return principal, nil
+}
+
+// prepareAgent runs the steps an Agent Answer shares before its first chat
+// call: the checks that make no model call and then the Conversation History
+// compaction. Agent mode retrieves nothing up front; the chunk_search tool
+// does that when the model asks for it.
+func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerRequest) (
+	types.Principal, *types.CompactedHistory, error,
+) {
+	principal, err := s.prepareAgentBeforeModel(ctx, req)
+	if err != nil {
+		return types.Principal{}, nil, err
 	}
 	if len(req.History) == 0 {
 		return principal, nil, nil
@@ -247,6 +252,31 @@ func (s *answerService) prepareAgent(ctx context.Context, req *types.AnswerReque
 		return types.Principal{}, nil, err
 	}
 	return principal, history, nil
+}
+
+// prepareAgentBeforeModel runs the Agent Answer checks that make no model
+// call: the request checks, the agent loop, which is wired only when
+// models.chat is configured, and the compactor a non-empty history needs. A
+// streamed answer runs these before opening its SSE response and leaves the
+// compaction to the stream.
+func (s *answerService) prepareAgentBeforeModel(ctx context.Context, req *types.AnswerRequest) (
+	types.Principal, error,
+) {
+	principal, err := s.prepareRequest(ctx, req)
+	if err != nil {
+		return types.Principal{}, err
+	}
+	if s.agent == nil {
+		return types.Principal{}, apperrors.NewServiceUnavailableError(
+			"agent answers need models.chat to be configured")
+	}
+	// Compaction has no safe fallback: without it the first chat call would
+	// carry more history than the configured budget allows.
+	if s.compactor == nil && len(req.History) > 0 {
+		return types.Principal{}, errors.New(
+			"agent answers with Conversation History need WithHistoryCompactor to be configured")
+	}
+	return principal, nil
 }
 
 // loadHistory checks that principalID owns req's Conversation and fills

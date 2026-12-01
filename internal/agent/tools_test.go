@@ -24,6 +24,8 @@ type recordingRetrieval struct {
 	principal *types.Principal
 }
 
+func (r *recordingRetrieval) CheckConfig(*types.RetrievalRequest) error { return nil }
+
 func (r *recordingRetrieval) Retrieve(ctx context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
 	r.requests = append(r.requests, req)
 	if principal, ok := types.PrincipalFromContext(ctx); ok {

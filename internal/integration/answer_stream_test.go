@@ -144,6 +144,13 @@ type streamDonePayload struct {
 	Debug        *answerDebug `json:"debug"`
 }
 
+// streamProgressPayload is the data body of a progress Answer Event.
+type streamProgressPayload struct {
+	Step   string         `json:"step"`
+	Status string         `json:"status"`
+	Detail map[string]any `json:"detail"`
+}
+
 // decodeFrame decodes a frame's data as T.
 func decodeFrame[T any](t *testing.T, frame answerStreamFrame) T {
 	t.Helper()
@@ -198,6 +205,7 @@ func TestStreamedAnswerEmitsTokensAndCitationsAndResumes(t *testing.T) {
 	var (
 		tokens    []string
 		citations []streamCitationPayload
+		progress  []streamProgressPayload
 		done      *streamDonePayload
 	)
 	for i, frame := range full {
@@ -212,6 +220,12 @@ func TestStreamedAnswerEmitsTokensAndCitationsAndResumes(t *testing.T) {
 			if started.AnswerID == "" {
 				t.Error("started carries no answer_id")
 			}
+		case "progress":
+			payload := decodeFrame[streamProgressPayload](t, frame)
+			if payload.Step == "" || payload.Status == "" {
+				t.Errorf("progress frame %d = %+v, want a step and a status", i, payload)
+			}
+			progress = append(progress, payload)
 		case "token":
 			tokens = append(tokens, decodeFrame[streamTokenPayload](t, frame).Text)
 		case "citation":
@@ -225,6 +239,9 @@ func TestStreamedAnswerEmitsTokensAndCitationsAndResumes(t *testing.T) {
 	}
 	if full[0].Event != "started" {
 		t.Errorf("first event = %q, want started", full[0].Event)
+	}
+	if len(progress) == 0 {
+		t.Error("the stream carried no progress Answer Event, want its retrieval and generation steps")
 	}
 	if full[len(full)-1].Event != "done" {
 		t.Errorf("last event = %q, want done", full[len(full)-1].Event)
@@ -402,5 +419,129 @@ func TestStreamedAnswerEmitsTokensAndCitationsAndResumes(t *testing.T) {
 	}
 	if ct := unreadable.Header.Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q, want the JSON error, not an SSE stream", ct)
+	}
+}
+
+// TestStreamedAnswerReportsProgressForEveryRetrievalStep is the end-to-end
+// case for Answer Events of type progress: a follow-up with query_rewrite, one search
+// and rerank reports each step in order, then generation opens and finishes
+// around the tokens, and the citations still follow.
+func TestStreamedAnswerReportsProgressForEveryRetrievalStep(t *testing.T) {
+	tr := start(t)
+	alice := tr.principalKey(t, "alice")
+
+	documentID := tr.upload(t, alice, "tax.md",
+		"# Thuế\n\nThuế TNCN là thuế thu nhập cá nhân.\n\nThuế TNCN năm 2024 là 10%.\n")
+	if got := tr.waitForIngest(t, alice, documentID); got.ParseStatus != "completed" {
+		t.Fatalf("Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+
+	// The rewrite prompt asks for the standalone query; the answer prompt
+	// carries the sources and the question.
+	tr.provider.Reply(modeltest.LastContains("Latest question:"), modeltest.Text("Thuế TNCN năm 2024"))
+	tr.provider.Reply(modeltest.Contains("Question:"),
+		modeltest.Text("Thuế TNCN năm 2024 là 10% [1]."))
+
+	conversationID := tr.createConversation(t, alice)
+	techniques := map[string]any{
+		"techniques": []string{"bm25", "query_rewrite", "rerank"},
+	}
+	// The first question has no history, so it runs without a rewrite; it
+	// leaves the turn the second one is a follow-up to.
+	tr.askInConversation(t, alice, conversationID, map[string]any{
+		"query":            "Thuế TNCN là gì?",
+		"retrieval_config": techniques,
+	})
+
+	resp := tr.streamAnswer(t, context.Background(), alice, map[string]any{
+		"query":            "và năm 2024 thì sao?",
+		"conversation_id":  conversationID,
+		"retrieval_config": techniques,
+	})
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /answer as a stream = %d %s, want 200", resp.StatusCode, body)
+	}
+	frames := collectAnswerStream(t, resp.Body)
+
+	var (
+		progress        []streamProgressPayload
+		progressIndexes []int
+		firstToken      = -1
+		lastToken       = -1
+		firstCitation   = -1
+		done            = -1
+	)
+	for i, frame := range frames {
+		switch frame.Event {
+		case "progress":
+			progress = append(progress, decodeFrame[streamProgressPayload](t, frame))
+			progressIndexes = append(progressIndexes, i)
+		case "token":
+			if firstToken < 0 {
+				firstToken = i
+			}
+			lastToken = i
+		case "citation":
+			if firstCitation < 0 {
+				firstCitation = i
+			}
+		case "done":
+			done = i
+		}
+	}
+
+	want := []struct{ step, status string }{
+		{"rewrite_query", "started"},
+		{"rewrite_query", "finished"},
+		{"search", "started"},
+		{"search", "finished"},
+		{"rerank", "started"},
+		{"rerank", "finished"},
+		{"generate", "started"},
+		{"generate", "finished"},
+	}
+	if len(progress) != len(want) {
+		t.Fatalf("progress Answer Events = %+v, want %v", progress, want)
+	}
+	for i, event := range progress {
+		if event.Step != want[i].step || event.Status != want[i].status {
+			t.Errorf("progress %d = %+v, want %s %s", i, event, want[i].step, want[i].status)
+		}
+	}
+	if got := progress[1].Detail["query"]; got != "Thuế TNCN năm 2024" {
+		t.Errorf("rewrite finished query = %v, want the standalone query", got)
+	}
+	if got := progress[2].Detail["technique"]; got != "bm25" {
+		t.Errorf("search started technique = %v, want bm25", got)
+	}
+	sources, ok := progress[3].Detail["sources"].(float64)
+	if !ok || sources <= 0 {
+		t.Fatalf("search finished sources = %v, want a positive count", progress[3].Detail["sources"])
+	}
+	if got := progress[3].Detail["technique"]; got != "bm25" {
+		t.Errorf("search finished technique = %v, want bm25", got)
+	}
+	if got := progress[5].Detail["sources"]; got != sources {
+		t.Errorf("rerank finished sources = %v, want the %v bm25 found", got, sources)
+	}
+
+	// Retrieval and opening the chat stream report before the first token;
+	// generate finishes after the last one, and the citations follow it.
+	if firstToken < 0 || lastToken < 0 {
+		t.Fatal("the stream carried no token")
+	}
+	if progressIndexes[6] >= firstToken {
+		t.Errorf("generate started at frame %d, want it before the first token at %d",
+			progressIndexes[6], firstToken)
+	}
+	if progressIndexes[7] <= lastToken {
+		t.Errorf("generate finished at frame %d, want it after the last token at %d",
+			progressIndexes[7], lastToken)
+	}
+	if firstCitation < progressIndexes[7] || done <= firstCitation {
+		t.Errorf("generate finished at %d, citations at %d, done at %d; want generate then citations then done",
+			progressIndexes[7], firstCitation, done)
 	}
 }
