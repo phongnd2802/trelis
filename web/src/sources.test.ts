@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from './api/client';
 import {
   createSourceCache,
+  documentHeading,
   documentLabel,
   sourceErrorText,
 } from './sources';
@@ -21,12 +22,22 @@ const chunk = {
   seq: 3,
   content: 'The chunk text.',
   context_header: '',
+  start_offset: 0,
+  end_offset: 15,
 };
 
 describe('documentLabel', () => {
   it('uses the title and falls back to the file name', () => {
     expect(documentLabel(documentInfo)).toBe('Tax Guide');
     expect(documentLabel({ ...documentInfo, title: '' })).toBe('tax.md');
+  });
+});
+
+describe('documentHeading', () => {
+  it('adds the file name only when it differs from the title', () => {
+    expect(documentHeading(documentInfo)).toBe('Tax Guide (tax.md)');
+    expect(documentHeading({ ...documentInfo, title: 'tax.md' })).toBe('tax.md');
+    expect(documentHeading({ ...documentInfo, title: '' })).toBe('tax.md');
   });
 });
 

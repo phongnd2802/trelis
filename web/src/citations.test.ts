@@ -10,7 +10,7 @@ import type {
 } from 'mdast';
 import { describe, expect, it } from 'vitest';
 
-import { remarkCitations } from './citations';
+import { citationSelection, citationSiblings, citationSource, remarkCitations } from './citations';
 import type { Citation } from './types';
 
 const citations: Citation[] = [
@@ -257,5 +257,42 @@ describe('remarkCitations', () => {
     const tree = run(root(definition('9'), paragraph(reference, text('.'))));
 
     expect(childrenOf(tree, 1)).toEqual([reference, text('.')]);
+  });
+});
+
+describe('citationSiblings', () => {
+  const answerCitations: Citation[] = [
+    { marker: 3, chunk_id: 'chunk-3', document_id: 'doc-1' },
+    { marker: 1, chunk_id: 'chunk-1', document_id: 'doc-2' },
+    { marker: 2, chunk_id: 'chunk-2', document_id: 'doc-1' },
+    { marker: 2, chunk_id: 'chunk-2', document_id: 'doc-1' },
+    { marker: 4, chunk_id: 'chunk-4', document_id: 'doc-1' },
+  ];
+
+  it('keeps the same Document’s citations once each in marker order, with the source itself', () => {
+    const source = citationSource(answerCitations[0]);
+
+    expect(citationSiblings(source, answerCitations)).toEqual([
+      { marker: 2, chunkId: 'chunk-2', documentId: 'doc-1' },
+      { marker: 3, chunkId: 'chunk-3', documentId: 'doc-1' },
+      { marker: 4, chunkId: 'chunk-4', documentId: 'doc-1' },
+    ]);
+  });
+
+  it('includes a source the answer cites nowhere else on its own', () => {
+    const source = { ...citationSource(answerCitations[1]), documentId: 'doc-9' };
+
+    expect(citationSiblings(source, answerCitations)).toEqual([
+      { marker: 1, chunkId: 'chunk-1', documentId: 'doc-9' },
+    ]);
+  });
+
+  it('fills the siblings onto the selected source', () => {
+    const source = citationSource(answerCitations[0]);
+
+    expect(citationSelection(source, answerCitations)).toEqual({
+      ...source,
+      siblings: citationSiblings(source, answerCitations),
+    });
   });
 });

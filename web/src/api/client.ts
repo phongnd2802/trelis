@@ -5,7 +5,6 @@ import type {
   Conversation,
   ConversationCreated,
   DocumentAccessList,
-  DocumentInfo,
   DocumentRow,
   IngestEvent,
   IngestEventType,
@@ -222,9 +221,9 @@ export function getChunk(key: string, chunkId: string): Promise<Chunk> {
   return getJSON<Chunk>(`/api/chunks/${encodeURIComponent(chunkId)}`, key);
 }
 
-/** Returns one readable Document's metadata by id, or throws a 404 ApiError. */
-export function getDocument(key: string, documentId: string): Promise<DocumentInfo> {
-  return getJSON<DocumentInfo>(`/api/documents/${encodeURIComponent(documentId)}`, key);
+/** Returns one readable Document by id, as GET /documents/{id} answers it. */
+export function getDocument(key: string, documentId: string): Promise<DocumentRow> {
+  return getJSON<DocumentRow>(`/api/documents/${encodeURIComponent(documentId)}`, key);
 }
 
 /** Creates a Conversation owned by the caller for a follow-up question series. */

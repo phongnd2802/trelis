@@ -1,7 +1,7 @@
 import type { LinkReference, Parent, Root, Text } from 'mdast';
 
 import { markerSegments } from './answer';
-import type { Citation, SelectedSource } from './types';
+import type { Citation, SelectedSource, SourceRef } from './types';
 
 /** CITATION_ATTRIBUTES names the cite element's data attributes, shared by the plugin and Markdown. */
 export const CITATION_ATTRIBUTES = {
@@ -11,12 +11,49 @@ export const CITATION_ATTRIBUTES = {
 } as const;
 
 /** citationSource builds the source panel's view of a citation. */
-export function citationSource(citation: Citation): SelectedSource {
+export function citationSource(citation: Citation): SourceRef {
   return {
     marker: citation.marker,
     chunkId: citation.chunk_id,
     documentId: citation.document_id,
   };
+}
+
+/**
+ * citationSiblings returns the sources of source's Document that citations
+ * cite, unique by marker and in marker order, with source itself included.
+ */
+export function citationSiblings(
+  source: SourceRef,
+  citations: Citation[],
+): SourceRef[] {
+  const seen = new Set<number>();
+  const sameDocument = [
+    ...citations,
+    {
+      marker: source.marker,
+      chunk_id: source.chunkId,
+      document_id: source.documentId,
+    },
+  ]
+    .filter((citation) => citation.document_id === source.documentId)
+    .sort((left, right) => left.marker - right.marker);
+
+  return sameDocument
+    .filter((citation) => {
+      if (seen.has(citation.marker)) return false;
+      seen.add(citation.marker);
+      return true;
+    })
+    .map(citationSource);
+}
+
+/** citationSelection is source with its answer's sibling sources filled in. */
+export function citationSelection(
+  source: SourceRef,
+  citations: Citation[],
+): SelectedSource {
+  return { ...source, siblings: citationSiblings(source, citations) };
 }
 
 type CitationSegment = Extract<

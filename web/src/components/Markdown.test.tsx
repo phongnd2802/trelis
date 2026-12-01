@@ -11,6 +11,11 @@ const documentInfo = {
   title: 'Tax Guide',
   file_name: 'tax.md',
   file_type: 'md',
+  file_size: 10,
+  parse_status: 'completed' as const,
+  owned: true,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
 };
 
 const chunk = {
@@ -19,6 +24,8 @@ const chunk = {
   seq: 3,
   content: 'The chunk text.',
   context_header: '',
+  start_offset: 0,
+  end_offset: 15,
 };
 
 const sources: SourceCache = {

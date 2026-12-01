@@ -22,6 +22,7 @@ import {
   streamAnswer,
 } from '../api/client';
 import { CONVERSATION_GONE_NOTICE } from '../conversations';
+import { citationSelection } from '../citations';
 import { EXAMPLE_QUESTIONS } from '../exampleQuestions';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import type { SourceCache } from '../sources';
@@ -161,8 +162,9 @@ const FAILURE_TOAST = 'answer-failure';
 
 /**
  * AskScreen renders the question form and each question's streamed Pipeline
- * or Agent Answer, with citation buttons that open the cited Chunk in a
- * source panel and Tool Approval cards inside an Agent Answer's steps.
+ * or Agent Answer, with citation buttons that open the cited Document preview
+ * with the Chunk marked and Tool Approval cards inside an Agent Answer's
+ * steps.
  */
 export function AskScreen({
   apiKey,
@@ -218,13 +220,49 @@ export function AskScreen({
     [],
   );
 
-  const openSource = useCallback<OpenSource>(
-    (source, trigger) => {
+  const openSource = useCallback(
+    (source: SelectedSource, trigger: HTMLButtonElement) => {
       sourceButtonRef.current = trigger;
       onOpenSource(source, trigger);
     },
     [onOpenSource],
   );
+
+  const openSourceRef = useRef(openSource);
+  const turnCitationsRef = useRef(new Map<string, Citation[]>());
+  const turnOpenersRef = useRef(new Map<string, OpenSource>());
+
+  useEffect(() => {
+    openSourceRef.current = openSource;
+  }, [openSource]);
+
+  useEffect(() => {
+    const active = new Set(turns.map((turn) => turn.id));
+    for (const turn of turns) {
+      turnCitationsRef.current.set(turn.id, turn.citations);
+    }
+    for (const id of turnOpenersRef.current.keys()) {
+      if (!active.has(id)) {
+        turnOpenersRef.current.delete(id);
+        turnCitationsRef.current.delete(id);
+      }
+    }
+  }, [turns]);
+
+  // One opener per turn keeps its citation chips mounted while an answer
+  // streams and the source panel opens; it reads the turn's current citations
+  // at click time.
+  function openerFor(turn: Turn): OpenSource {
+    const known = turnOpenersRef.current.get(turn.id);
+    if (known) return known;
+    const opener: OpenSource = (source, trigger) =>
+      openSourceRef.current(
+        citationSelection(source, turnCitationsRef.current.get(turn.id) ?? []),
+        trigger,
+      );
+    turnOpenersRef.current.set(turn.id, opener);
+    return opener;
+  }
 
   function updateTurn(id: string, update: (turn: Turn) => Turn) {
     setTurns((current) =>
@@ -693,158 +731,161 @@ export function AskScreen({
             </div>
           </div>
         )}
-        {turns.map((turn) => (
-          <article
-            className="space-y-4 border-b pb-6 last:border-b-0"
-            key={turn.id}
-            aria-busy={turn.status === 'streaming'}
-          >
-            <div className="flex items-start gap-2.5">
-              <span
-                aria-hidden="true"
-                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
-              >
-                <User className="size-4" />
-              </span>
-              <h2 className="min-w-0 flex-1 text-question font-semibold">
-                {turn.question}
-              </h2>
-            </div>
-            <div className="flex items-start gap-2.5">
-              <span
-                aria-hidden="true"
-                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
-              >
-                T
-              </span>
-              <div className="min-w-0 flex-1 space-y-3">
-                {turn.steps.length > 0 && (
-                  <AgentSteps
-                    steps={turn.steps}
-                    open={turn.stepsOpen}
-                    active={turn.status === 'streaming'}
-                    onToggle={() => toggleSteps(turn.id)}
-                    onOpenSource={openSource}
-                    onResolveApproval={(step, decision, remember) =>
-                      void resolveApproval(turn.id, step, decision, remember)
-                    }
-                  />
-                )}
-                {turn.withheld ? (
-                  <p className="text-sm text-muted-foreground">{WITHHELD_NOTICE}</p>
-                ) : (
-                  turn.answer && (
-                    <Markdown
+        {turns.map((turn) => {
+          const openTurnSource = openerFor(turn);
+          return (
+            <article
+              className="space-y-4 border-b pb-6 last:border-b-0"
+              key={turn.id}
+              aria-busy={turn.status === 'streaming'}
+            >
+              <div className="flex items-start gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="flex size-7 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground"
+                >
+                  <User className="size-4" />
+                </span>
+                <h2 className="min-w-0 flex-1 text-question font-semibold">
+                  {turn.question}
+                </h2>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
+                >
+                  T
+                </span>
+                <div className="min-w-0 flex-1 space-y-3">
+                  {turn.steps.length > 0 && (
+                    <AgentSteps
+                      steps={turn.steps}
+                      open={turn.stepsOpen}
+                      active={turn.status === 'streaming'}
+                      onToggle={() => toggleSteps(turn.id)}
+                      onOpenSource={openTurnSource}
+                      onResolveApproval={(step, decision, remember) =>
+                        void resolveApproval(turn.id, step, decision, remember)
+                      }
+                    />
+                  )}
+                  {turn.withheld ? (
+                    <p className="text-sm text-muted-foreground">{WITHHELD_NOTICE}</p>
+                  ) : (
+                    turn.answer && (
+                      <Markdown
+                        citations={turn.citations}
+                        sources={sources}
+                        onOpenSource={openTurnSource}
+                        cursor={turn.status === 'streaming'}
+                        hoverPreview={active}
+                      >
+                        {turn.answer}
+                      </Markdown>
+                    )
+                  )}
+                  {turn.citations.length > 0 && (
+                    <SourceCards
                       citations={turn.citations}
                       sources={sources}
-                      onOpenSource={openSource}
-                      cursor={turn.status === 'streaming'}
-                      hoverPreview={active}
-                    >
-                      {turn.answer}
-                    </Markdown>
-                  )
-                )}
-                {turn.citations.length > 0 && (
-                  <SourceCards
-                    citations={turn.citations}
-                    sources={sources}
-                    onOpenSource={openSource}
-                  />
-                )}
-                {turn.status === 'done' && !turn.withheld && (
-                  <div className="flex items-center gap-1">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      aria-label="Copy answer"
-                      onClick={() => void copyAnswer(turn)}
-                    >
-                      {copiedTurn === turn.id ? (
-                        <Check aria-hidden="true" />
-                      ) : (
-                        <CopyIcon aria-hidden="true" />
-                      )}
-                      <span aria-hidden="true">
-                        {copiedTurn === turn.id ? 'Copied' : 'Copy'}
+                      onOpenSource={openTurnSource}
+                    />
+                  )}
+                  {turn.status === 'done' && !turn.withheld && (
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        aria-label="Copy answer"
+                        onClick={() => void copyAnswer(turn)}
+                      >
+                        {copiedTurn === turn.id ? (
+                          <Check aria-hidden="true" />
+                        ) : (
+                          <CopyIcon aria-hidden="true" />
+                        )}
+                        <span aria-hidden="true">
+                          {copiedTurn === turn.id ? 'Copied' : 'Copy'}
+                        </span>
+                      </Button>
+                      <span
+                        className="sr-only"
+                        aria-live="polite"
+                        data-slot="copy-status"
+                        key={copiedTurn === turn.id ? copiedNonce : 0}
+                      >
+                        {copiedTurn === turn.id ? 'Copied' : ''}
                       </span>
-                    </Button>
-                    <span
-                      className="sr-only"
-                      aria-live="polite"
-                      data-slot="copy-status"
-                      key={copiedTurn === turn.id ? copiedNonce : 0}
-                    >
-                      {copiedTurn === turn.id ? 'Copied' : ''}
-                    </span>
-                  </div>
-                )}
-                {turn.rewrittenQuery && turn.rewrittenQuery !== turn.question && (
-                  <div className="space-y-1">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      aria-expanded={Boolean(turn.rewriteOpen)}
-                      onClick={() => toggleRewrittenQuery(turn.id)}
-                    >
-                      {turn.rewriteOpen
-                        ? 'Hide rewritten query'
-                        : 'Show rewritten query'}
-                    </Button>
-                    {turn.rewriteOpen && (
-                      <p className="text-sm break-words text-muted-foreground">
-                        Searched for: {turn.rewrittenQuery}
-                      </p>
+                    </div>
+                  )}
+                  {turn.rewrittenQuery && turn.rewrittenQuery !== turn.question && (
+                    <div className="space-y-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        aria-expanded={Boolean(turn.rewriteOpen)}
+                        onClick={() => toggleRewrittenQuery(turn.id)}
+                      >
+                        {turn.rewriteOpen
+                          ? 'Hide rewritten query'
+                          : 'Show rewritten query'}
+                      </Button>
+                      {turn.rewriteOpen && (
+                        <p className="text-sm break-words text-muted-foreground">
+                          Searched for: {turn.rewrittenQuery}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {turn.status === 'streaming' &&
+                    !turn.answer &&
+                    turn.steps.length === 0 && (
+                      <LoadingSkeleton
+                        label="Searching…"
+                        lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
+                      />
                     )}
-                  </div>
-                )}
-                {turn.status === 'streaming' &&
-                  !turn.answer &&
-                  turn.steps.length === 0 && (
-                    <LoadingSkeleton
-                      label="Searching…"
-                      lines={['h-3 w-3/4', 'h-3 w-full', 'h-3 w-2/3']}
-                    />
+                  {turn.status === 'streaming' &&
+                    !turn.answer &&
+                    turn.steps.length > 0 &&
+                    turn.steps.every((step) => step.status !== 'running') && (
+                      <LoadingSkeleton
+                        label="Writing the answer…"
+                        lines={['h-3 w-2/3', 'h-3 w-full']}
+                      />
+                    )}
+                  {turn.status === 'error' && (
+                    <div className="space-y-2">
+                      <p className="text-sm break-words text-destructive" role="alert">
+                        This answer failed: {turn.error}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          retryAnswer({
+                            question: turn.question,
+                            conversationId: turn.conversationId,
+                            mode: turn.mode,
+                          })
+                        }
+                      >
+                        Retry
+                      </Button>
+                    </div>
                   )}
-                {turn.status === 'streaming' &&
-                  !turn.answer &&
-                  turn.steps.length > 0 &&
-                  turn.steps.every((step) => step.status !== 'running') && (
-                    <LoadingSkeleton
-                      label="Writing the answer…"
-                      lines={['h-3 w-2/3', 'h-3 w-full']}
-                    />
+                  {turn.status === 'stopped' && (
+                    <p className="text-sm text-muted-foreground">Stopped.</p>
                   )}
-                {turn.status === 'error' && (
-                  <div className="space-y-2">
-                    <p className="text-sm break-words text-destructive" role="alert">
-                      This answer failed: {turn.error}
-                    </p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() =>
-                        retryAnswer({
-                          question: turn.question,
-                          conversationId: turn.conversationId,
-                          mode: turn.mode,
-                        })
-                      }
-                    >
-                      Retry
-                    </Button>
-                  </div>
-                )}
-                {turn.status === 'stopped' && (
-                  <p className="text-sm text-muted-foreground">Stopped.</p>
-                )}
+                </div>
               </div>
-            </div>
-          </article>
-        ))}
+            </article>
+          );
+        })}
       </section>
 
       <div className="shrink-0 border-t bg-background">

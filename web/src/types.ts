@@ -26,6 +26,10 @@ export interface Chunk {
   seq: number;
   content: string;
   context_header: string;
+  /** start_offset is the Chunk's first rune in the Document's parsed text. */
+  start_offset: number;
+  /** end_offset is the rune after the Chunk's last one. */
+  end_offset: number;
 }
 
 /** DocumentInfo is the Document metadata the source panel shows. */
@@ -222,11 +226,20 @@ export interface ConversationCreated {
   created_at: string;
 }
 
-/** SelectedSource is the citation the source panel is showing. */
-export interface SelectedSource {
+/** SourceRef names one cited Chunk: its marker, Chunk and Document. */
+export interface SourceRef {
   marker: number;
   chunkId: string;
   documentId: string;
+}
+
+/** SelectedSource is the citation the source panel is showing. */
+export interface SelectedSource extends SourceRef {
+  /**
+   * siblings are the sources of the same Document cited in the same answer,
+   * unique by marker and in marker order, with this source among them.
+   */
+  siblings: SourceRef[];
 }
 
 /** MCPServerSource is where an MCP server entry comes from. */
@@ -339,4 +352,4 @@ export interface MCPServerConnectResult {
 }
 
 /** OpenSource opens the source panel for a source from the clicked control. */
-export type OpenSource = (source: SelectedSource, trigger: HTMLButtonElement) => void;
+export type OpenSource = (source: SourceRef, trigger: HTMLButtonElement) => void;
