@@ -290,14 +290,6 @@ func TestConvertClassifiesRetryableAndPermanentFailures(t *testing.T) {
 			want:    ErrRejected,
 			message: "failure",
 		},
-		{
-			name: "empty markdown",
-			fake: func(f *fakeDocling) {
-				f.result["document"] = map[string]any{"md_content": " \n\t", "json_content": map[string]any{}}
-			},
-			want:    ErrRejected,
-			message: "Markdown",
-		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -321,6 +313,29 @@ func TestConvertClassifiesRetryableAndPermanentFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConvertReturnsBlankMarkdownAsAnEmptySuccess(t *testing.T) {
+	fake := newFakeDocling(t)
+	fake.result["document"] = map[string]any{
+		"md_content": " \n\t",
+		"json_content": map[string]any{
+			"body": map[string]any{"children": []any{}},
+		},
+	}
+
+	result, err := newTestClient(t, fake).Convert(context.Background(), ConvertRequest{
+		FileName: "source.pdf", Content: []byte("%PDF"),
+	}, func() {})
+	if err != nil {
+		t.Fatalf("Convert = %v, want a blank conversion to succeed", err)
+	}
+	if strings.TrimSpace(result.Markdown) != "" {
+		t.Errorf("Markdown = %q, want the blank text unchanged", result.Markdown)
+	}
+	if len(result.Document) == 0 {
+		t.Error("Document is empty, want the DoclingDocument kept")
 	}
 }
 

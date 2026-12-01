@@ -374,7 +374,8 @@ func run(configPath string, args []string) (err error) {
 	figureRepo := repository.NewFigureRepository(dbStore)
 	// One Starter serves both roles: the ingest start and the delete cleanup.
 	documentService := service.NewDocumentService(dbStore, docRepo, principalRepo, eventRepo,
-		chunkRepo, figureRepo, files, starter, starter)
+		chunkRepo, figureRepo, files, starter, starter,
+		service.WithImageUploads(cfg.Parsing.Docling.Enabled()))
 	// Docling is the fallback converter for a Source File anydoc cannot read
 	// or one that is a scan (ADR-0019). An empty base URL disables it, so
 	// such a file fails with "OCR not configured" instead of waiting for a

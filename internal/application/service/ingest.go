@@ -324,7 +324,9 @@ func (s *ingestService) ConvertSource(ctx context.Context, documentID, uploadID 
 	result, err := s.converter.Convert(ctx, types.ConversionRequest{
 		FileName: doc.FileName,
 		Content:  fileContent,
-		ForceOCR: reason == types.ConversionReasonScanned,
+		// A scan and an image both have no text layer to trust, so every page
+		// is OCRed. After an anydoc error Docling decides for itself.
+		ForceOCR: reason == types.ConversionReasonScanned || reason == types.ConversionReasonImage,
 	}, heartbeat)
 	if err != nil {
 		return types.ConvertedSource{}, err

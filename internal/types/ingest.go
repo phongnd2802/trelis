@@ -17,9 +17,9 @@ type ConvertedSource struct {
 type ParseOutcome struct {
 	// Chunks is how many embedded Chunks were stored.
 	Chunks int
-	// NeedsConversion is ConversionReasonAnydocError or
-	// ConversionReasonScanned when the Source File needs the fallback
-	// converter, else empty.
+	// NeedsConversion is ConversionReasonAnydocError,
+	// ConversionReasonScanned or ConversionReasonImage when the Source File
+	// needs the fallback converter, else empty.
 	NeedsConversion ConversionReason
 }
 

@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileType,
+  Image,
   Presentation,
   type LucideIcon,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ const ICONS: Record<FileTypeGroup, LucideIcon> = {
   spreadsheet: FileSpreadsheet,
   presentation: Presentation,
   ebook: BookOpen,
+  image: Image,
   other: File,
 };
 
@@ -28,6 +30,7 @@ const COLOURS: Record<FileTypeGroup, string> = {
   spreadsheet: 'text-green-600 dark:text-green-400',
   presentation: 'text-orange-600 dark:text-orange-400',
   ebook: 'text-muted-foreground',
+  image: 'text-purple-600 dark:text-purple-400',
   other: 'text-muted-foreground',
 };
 

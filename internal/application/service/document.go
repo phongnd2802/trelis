@@ -36,6 +36,22 @@ type documentService struct {
 	fileSvc    interfaces.FileService
 	ingest     interfaces.IngestStarter
 	cleanup    interfaces.DocumentDeleteStarter
+	// converter says whether a Converter (Docling) is configured. Image Source
+	// Files are accepted only then, because an image has no text anydoc can
+	// index without OCR.
+	converter bool
+}
+
+// DocumentServiceOption configures the Document use cases.
+type DocumentServiceOption func(*documentService)
+
+// WithImageUploads accepts image Source Files when converter is true. An
+// image needs a Converter, so the server enables it only when Docling is
+// configured; with it off, an image upload is refused with the reason.
+func WithImageUploads(converter bool) DocumentServiceOption {
+	return func(s *documentService) {
+		s.converter = converter
+	}
 }
 
 // NewDocumentService returns the Document use cases.
@@ -44,9 +60,14 @@ func NewDocumentService(store db.Store, repo interfaces.DocumentRepository,
 	chunks interfaces.ChunkRepository, figures interfaces.FigureRepository,
 	fileSvc interfaces.FileService,
 	ingest interfaces.IngestStarter, cleanup interfaces.DocumentDeleteStarter,
+	opts ...DocumentServiceOption,
 ) interfaces.DocumentUseCases {
-	return &documentService{store: store, repo: repo, principals: principals, events: events,
+	s := &documentService{store: store, repo: repo, principals: principals, events: events,
 		chunks: chunks, figures: figures, fileSvc: fileSvc, ingest: ingest, cleanup: cleanup}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // withOwnership marks doc as owned when callerID is its owner.
@@ -69,7 +90,7 @@ func (s *documentService) CreateDocumentFromFile(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	fileType, hash, safeFilename, err := validateUploadFile(file)
+	fileType, hash, safeFilename, err := validateUploadFile(file, s.converter)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +174,7 @@ func (s *documentService) ReplaceDocumentFile(ctx context.Context, id uuid.UUID,
 	if err != nil {
 		return nil, err
 	}
-	fileType, hash, safeFilename, err := validateUploadFile(file)
+	fileType, hash, safeFilename, err := validateUploadFile(file, s.converter)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,8 @@ package parser
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,6 +55,48 @@ func TestFormatRouterRoutesOtherFileTypesToAnydoc(t *testing.T) {
 	}
 }
 
+// TestFormatRouterSendsAnImageStraightToConversion covers #270: an image is
+// never handed to anydoc, which cannot read it, but reported as needing OCR.
+func TestFormatRouterSendsAnImageStraightToConversion(t *testing.T) {
+	for _, ext := range []string{"png", "jpg", "jpeg", "tif", "tiff"} {
+		t.Run(ext, func(t *testing.T) {
+			_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
+				FileContent: []byte("not an image"),
+				FileName:    "page." + ext,
+				FileType:    ext,
+			})
+			var needs *types.NeedsConversionError
+			if !errors.As(err, &needs) {
+				t.Fatalf("Parse(%s) = %v, want *types.NeedsConversionError", ext, err)
+			}
+			if needs.Reason != types.ConversionReasonImage {
+				t.Errorf("reason = %q, want %q", needs.Reason, types.ConversionReasonImage)
+			}
+		})
+	}
+}
+
+// TestSupportedFileTypesFollowsTheConverterSetting covers the upload gate:
+// image types are listed and accepted only while a Converter is configured.
+func TestSupportedFileTypesFollowsTheConverterSetting(t *testing.T) {
+	for _, ext := range []string{"png", "jpg", "jpeg", "tif", "tiff"} {
+		t.Run(ext, func(t *testing.T) {
+			if SupportsFileType(ext, false) {
+				t.Errorf("SupportsFileType(%q, false) = true without a Converter", ext)
+			}
+			if slices.Contains(SupportedFileTypes(false), ext) {
+				t.Errorf("SupportedFileTypes(false) lists %q without a Converter", ext)
+			}
+			if !SupportsFileType(ext, true) {
+				t.Errorf("SupportsFileType(%q, true) = false with a Converter", ext)
+			}
+			if !slices.Contains(SupportedFileTypes(true), ext) {
+				t.Errorf("SupportedFileTypes(true) does not list %q", ext)
+			}
+		})
+	}
+}
+
 func TestPlainTextParserRejectsContentThatCannotBeStored(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -86,29 +130,33 @@ func TestPlainTextParserRejectsContentThatCannotBeStored(t *testing.T) {
 // reads it; the content is garbage, so a conversion error is fine, but never
 // ErrUnsupportedFileType.
 func TestEveryUploadableFileTypeHasAParser(t *testing.T) {
-	fileTypes := SupportedFileTypes()
-	if len(fileTypes) == 0 {
-		t.Fatal("SupportedFileTypes is empty")
-	}
-	for _, ext := range fileTypes {
-		t.Run(ext, func(t *testing.T) {
-			if !SupportsFileType(ext) {
-				t.Errorf("SupportsFileType(%q) = false for a listed type", ext)
+	for _, converter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("converter=%t", converter), func(t *testing.T) {
+			fileTypes := SupportedFileTypes(converter)
+			if len(fileTypes) == 0 {
+				t.Fatal("SupportedFileTypes is empty")
 			}
-			_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
-				FileContent: []byte("not a real document"),
-				FileName:    "upload." + ext,
-				FileType:    ext,
-			})
-			if errors.Is(err, ErrUnsupportedFileType) {
-				t.Fatalf("Parse(%q) = %v: upload accepts this type but no parser reads it", ext, err)
+			for _, ext := range fileTypes {
+				t.Run(ext, func(t *testing.T) {
+					if !SupportsFileType(ext, converter) {
+						t.Errorf("SupportsFileType(%q, %t) = false for a listed type", ext, converter)
+					}
+					_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{
+						FileContent: []byte("not a real document"),
+						FileName:    "upload." + ext,
+						FileType:    ext,
+					})
+					if errors.Is(err, ErrUnsupportedFileType) {
+						t.Fatalf("Parse(%q) = %v: upload accepts this type but no parser reads it", ext, err)
+					}
+				})
 			}
 		})
 	}
 }
 
 func TestFormatRouterRejectsAnUnsupportedFileType(t *testing.T) {
-	if SupportsFileType("exe") {
+	if SupportsFileType("exe", false) || SupportsFileType("exe", true) {
 		t.Fatal(`SupportsFileType("exe") = true`)
 	}
 	_, err := NewFormatRouter(false, 50).Parse(context.Background(), &types.ParseRequest{

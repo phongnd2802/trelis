@@ -26,13 +26,16 @@ const (
 	// ConversionReasonScanned means the file has too little text to index,
 	// such as a PDF with no text layer.
 	ConversionReasonScanned ConversionReason = "scanned"
+	// ConversionReasonImage means the file is an image, which only OCR reads.
+	ConversionReasonImage ConversionReason = "image"
 )
 
 // NeedsConversionError means a Source File the parser supports cannot be
 // indexed from its own text and needs the fallback converter. It is not a
 // failure: ingest converts the file and parses the result again.
 type NeedsConversionError struct {
-	// Reason is ConversionReasonAnydocError or ConversionReasonScanned.
+	// Reason is ConversionReasonAnydocError, ConversionReasonScanned or
+	// ConversionReasonImage.
 	Reason ConversionReason
 }
 
