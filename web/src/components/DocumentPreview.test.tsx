@@ -6,13 +6,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { deferred } from '../test/http';
 import { ApiError, UnauthorizedError } from '../api/client';
 import { PREVIEW_MAX_BYTES } from '../fileTypes';
-import type { DocumentRow } from '../types';
+import type { ChunkHighlight, DocumentRow } from '../types';
 import { DocumentPreview } from './DocumentPreview';
 
 const getDocumentFile = vi.hoisted(() => vi.fn());
+const getDocumentMarkdown = vi.hoisted(() => vi.fn());
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
-  return { ...actual, getDocumentFile };
+  return { ...actual, getDocumentFile, getDocumentMarkdown };
 });
 
 const parseCsv = vi.hoisted(() => vi.fn());
@@ -47,6 +48,16 @@ function fileBlob(content: string, type: string): Blob {
   return new Blob([content], { type });
 }
 
+/** highlightIn returns the rune range of content inside text. */
+function highlightIn(text: string, content: string): ChunkHighlight {
+  const before = Array.from(text.slice(0, text.indexOf(content))).length;
+  return {
+    start: before,
+    end: before + Array.from(content).length,
+    content,
+  };
+}
+
 let urlCount = 0;
 const createObjectURL = vi.fn<(blob: Blob) => string>(
   () => `blob:preview-${(urlCount += 1)}`,
@@ -58,6 +69,7 @@ beforeEach(() => {
   createObjectURL.mockClear();
   revokeObjectURL.mockClear();
   getDocumentFile.mockReset();
+  getDocumentMarkdown.mockReset();
   parseCsv.mockReset();
   renderAsync.mockReset();
   readXlsxFile.mockReset();
@@ -74,12 +86,14 @@ beforeEach(() => {
 
 interface RenderOptions {
   document?: DocumentRow;
+  highlight?: ChunkHighlight;
   onUnauthorized?: () => void;
   onClose?: () => void;
 }
 
 function renderPreview({
   document = documentRow(),
+  highlight,
   onUnauthorized = vi.fn(),
   onClose = vi.fn(),
 }: RenderOptions = {}) {
@@ -87,6 +101,7 @@ function renderPreview({
     <DocumentPreview
       apiKey="secret"
       document={document}
+      highlight={highlight}
       onClose={onClose}
       onUnauthorized={onUnauthorized}
     />,
@@ -639,5 +654,296 @@ describe('DocumentPreview', () => {
     ).toBeInTheDocument();
     expect(screen.queryByTitle('Tax Guide PDF')).not.toBeInTheDocument();
     expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it('fetches the parsed Markdown lazily and keeps it for the next switch', async () => {
+    getDocumentFile.mockResolvedValue(
+      fileBlob('# Original title', 'text/markdown'),
+    );
+    getDocumentMarkdown.mockResolvedValue(
+      '# Parsed title\n\nParsed body.',
+    );
+    const user = userEvent.setup();
+    renderPreview();
+
+    expect(
+      await screen.findByRole('heading', { name: 'Original title' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('radiogroup', { name: 'View' })).toBeInTheDocument();
+    expect(getDocumentMarkdown).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('radio', { name: 'Parsed' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Parsed title' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Parsed body.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: 'Original' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Original title' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: 'Parsed' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Parsed title' }),
+    ).toBeInTheDocument();
+    expect(getDocumentMarkdown).toHaveBeenCalledTimes(1);
+    expect(getDocumentMarkdown).toHaveBeenCalledWith('secret', 'doc-1');
+  });
+
+  it('falls back to the Source File and calls out a Chunk whose parsed text was never stored', async () => {
+    getDocumentMarkdown.mockRejectedValue(
+      new ApiError('markdown not stored', 404),
+    );
+    const user = userEvent.setup();
+    renderPreview({
+      document: documentRow({ file_name: 'slides.pptx', file_type: 'pptx' }),
+      highlight: { start: 0, end: 12, content: 'Cited words.' },
+    });
+
+    expect(
+      screen.getByRole('radio', { name: 'Parsed' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    expect(
+      await screen.findByText("Preview isn't available for .pptx files."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Original' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByText('Cited Chunk')).toBeInTheDocument();
+    expect(screen.getByText('Cited words.')).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "Parsed text isn't available for this Document (ingested before it was kept)",
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: 'Parsed' }));
+    expect(
+      await screen.findByText(
+        "Parsed text isn't available for this Document (ingested before it was kept)",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Cited Chunk')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Retry' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: 'Original' }));
+    expect(screen.getByText('Cited Chunk')).toBeInTheDocument();
+    expect(getDocumentMarkdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls out a Chunk on Parsed when its offsets are stale', async () => {
+    getDocumentMarkdown.mockResolvedValue('The current parsed text.');
+    renderPreview({
+      document: documentRow({ file_name: 'slides.pptx', file_type: 'pptx' }),
+      highlight: { start: 4, end: 11, content: 'old text' },
+    });
+
+    expect(await screen.findByText('Cited Chunk')).toBeInTheDocument();
+    expect(screen.getByText('old text')).toBeInTheDocument();
+    expect(document.querySelector('mark')).toBeNull();
+  });
+
+  it('does not call out the Chunk on the Source File when Parsed marks it', async () => {
+    const markdown = '# Slide notes\n\nCited slide text.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    const user = userEvent.setup();
+    renderPreview({
+      document: documentRow({ file_name: 'slides.pptx', file_type: 'pptx' }),
+      highlight: highlightIn(markdown, 'Cited slide text.'),
+    });
+
+    expect(
+      await screen.findByText('Cited slide text.'),
+    ).toHaveAttribute('data-chunk-highlight');
+
+    await user.click(screen.getByRole('radio', { name: 'Original' }));
+
+    expect(
+      screen.getByText("Preview isn't available for .pptx files."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Cited slide text.')).not.toBeInTheDocument();
+  });
+
+  it('retries a parsed fetch that failed', async () => {
+    getDocumentFile.mockResolvedValue(
+      fileBlob('# Tax rules', 'text/markdown'),
+    );
+    getDocumentMarkdown
+      .mockRejectedValueOnce(
+        new ApiError('The parsed text is unavailable.', 500),
+      )
+      .mockResolvedValueOnce('# Recovered parsed');
+    const user = userEvent.setup();
+    renderPreview();
+
+    await screen.findByRole('heading', { name: 'Tax rules' });
+    await user.click(screen.getByRole('radio', { name: 'Parsed' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The parsed text is unavailable.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Recovered parsed' }),
+    ).toBeInTheDocument();
+    expect(getDocumentMarkdown).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes a 401 from the parsed fetch to onUnauthorized', async () => {
+    getDocumentMarkdown.mockRejectedValueOnce(
+      new UnauthorizedError('invalid key'),
+    );
+    const { onUnauthorized } = renderPreview({
+      document: documentRow({ file_name: 'slides.pptx', file_type: 'pptx' }),
+      highlight: { start: 0, end: 5, content: 'Cited' },
+    });
+
+    await waitFor(() => expect(onUnauthorized).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('opens a Markdown Document on its Source File and marks the highlighted text', async () => {
+    const text = '# Tax rules\n\nThe tax is due on time.';
+    getDocumentFile.mockResolvedValue(fileBlob(text, 'text/markdown'));
+    renderPreview({ highlight: highlightIn(text, 'The tax is due') });
+
+    expect(
+      await screen.findByRole('heading', { name: 'Tax rules' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('radio', { name: 'Original' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    const mark = await screen.findByText('The tax is due');
+    expect(mark.tagName).toBe('MARK');
+    expect(mark).toHaveAttribute('data-chunk-highlight');
+    expect(getDocumentMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('marks a highlighted plain-text Document in its pre', async () => {
+    const text = 'Line one\nPay the tax.';
+    getDocumentFile.mockResolvedValue(fileBlob(text, 'text/plain'));
+    renderPreview({
+      document: documentRow({
+        title: 'Notes',
+        file_name: 'notes.txt',
+        file_type: 'txt',
+      }),
+      highlight: highlightIn(text, 'Pay the tax.'),
+    });
+
+    const mark = await screen.findByText('Pay the tax.');
+    expect(mark.tagName).toBe('MARK');
+    expect(mark.closest('pre')).not.toBeNull();
+    expect(getDocumentMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('opens a DOCX on Parsed and marks the highlighted text', async () => {
+    const markdown = '# Contract\n\nSigned by both parties.';
+    getDocumentFile.mockResolvedValue(
+      fileBlob(
+        'docx',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      ),
+    );
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderPreview({
+      document: documentRow({
+        file_name: 'contract.docx',
+        file_type: 'docx',
+      }),
+      highlight: highlightIn(markdown, 'Signed by both'),
+    });
+
+    expect(
+      screen.getByRole('radio', { name: 'Parsed' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    const mark = await screen.findByText('Signed by both');
+    expect(mark.tagName).toBe('MARK');
+    expect(getDocumentMarkdown).toHaveBeenCalledWith('secret', 'doc-1');
+    expect(renderAsync).not.toHaveBeenCalled();
+  });
+
+  it('opens a type with no file renderer on Parsed and marks the text', async () => {
+    const markdown = '# Slide notes\n\nCited slide text.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    renderPreview({
+      document: documentRow({ file_name: 'slides.pptx', file_type: 'pptx' }),
+      highlight: highlightIn(markdown, 'Cited slide text.'),
+    });
+
+    expect(
+      screen.getByRole('radio', { name: 'Parsed' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    const mark = await screen.findByText('Cited slide text.');
+    expect(mark.tagName).toBe('MARK');
+    expect(getDocumentFile).not.toHaveBeenCalled();
+  });
+
+  it('offers Parsed Markdown for a Source File over the preview limit', async () => {
+    const markdown = '# Huge\n\nParsed body.';
+    getDocumentMarkdown.mockResolvedValue(markdown);
+    const user = userEvent.setup();
+    renderPreview({
+      document: documentRow({ file_size: PREVIEW_MAX_BYTES + 1 }),
+      highlight: highlightIn(markdown, 'Parsed body.'),
+    });
+
+    expect(
+      await screen.findByText(/over the 20 MB preview limit/),
+    ).toBeInTheDocument();
+    expect(getDocumentFile).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('radio', { name: 'Parsed' }));
+
+    const mark = await screen.findByText('Parsed body.');
+    expect(mark.tagName).toBe('MARK');
+    expect(getDocumentFile).not.toHaveBeenCalled();
+  });
+
+  it('shows the callout when the highlight offsets are stale', async () => {
+    const text = 'The current text.';
+    getDocumentFile.mockResolvedValue(fileBlob(text, 'text/markdown'));
+    renderPreview({
+      highlight: {
+        start: 4,
+        end: 17,
+        content: 'Old **cited** passage',
+      },
+    });
+
+    expect(await screen.findByText('Cited Chunk')).toBeInTheDocument();
+    expect(screen.getByText('cited').tagName).toBe('STRONG');
+    expect(document.querySelector('mark')).toBeNull();
+    expect(getDocumentMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('scrolls the first highlighted Chunk into view once', async () => {
+    const text = '# One\n\nAlpha bravo.\n\nCharlie delta.';
+    getDocumentFile.mockResolvedValue(fileBlob(text, 'text/markdown'));
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      renderPreview({
+        highlight: highlightIn(text, 'Alpha bravo.\n\nCharlie delta.'),
+      });
+
+      expect(await screen.findByText('Alpha bravo.')).toBeInTheDocument();
+      expect(await screen.findByText('Charlie delta.')).toBeInTheDocument();
+      await waitFor(() =>
+        expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' }),
+      );
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
   });
 });

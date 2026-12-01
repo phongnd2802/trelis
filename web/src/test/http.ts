@@ -29,6 +29,16 @@ export function blobResponse(body: Blob): Response {
   } as unknown as Response;
 }
 
+/** Builds a text response-like object for a fetch mock. */
+export function textResponse(body: string, contentType = 'text/markdown'): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: headers(contentType),
+    text: async () => body,
+  } as unknown as Response;
+}
+
 /** ControlledStream is an SSE response whose frames the test sends. */
 export interface ControlledStream {
   response: Response;

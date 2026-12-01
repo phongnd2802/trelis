@@ -36,6 +36,17 @@ export interface DocumentInfo {
   file_type: string;
 }
 
+/**
+ * ChunkHighlight is a Chunk to mark in a Document's parsed Markdown: its rune
+ * offsets into that text and its own content, which is shown when the offsets
+ * are stale or the parsed text was never stored.
+ */
+export interface ChunkHighlight {
+  start: number;
+  end: number;
+  content: string;
+}
+
 /** ParseStatus is where a Document is in its ingest. */
 export type ParseStatus = 'pending' | 'processing' | 'completed' | 'failed';
 

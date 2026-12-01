@@ -6,6 +6,7 @@ import {
   sseFrame,
   sseResponse,
   stubFetch,
+  textResponse,
 } from '../test/http';
 import type { IngestEvent } from '../types';
 import {
@@ -18,6 +19,8 @@ import {
   DuplicateDocumentError,
   getConversation,
   getDocumentFile,
+  getDocumentMarkdown,
+  isMarkdownNotStored,
   isNotFound,
   listDocuments,
   listMcpServers,
@@ -116,6 +119,58 @@ describe('getDocumentFile', () => {
     await expect(getDocumentFile('secret', 'doc-1')).rejects.toThrow(
       'Document not found',
     );
+  });
+});
+
+describe('getDocumentMarkdown', () => {
+  it('returns the stored Markdown fetched with the Bearer key', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      textResponse('# Tax rules\n\nPay on time.'),
+    );
+
+    const markdown = await getDocumentMarkdown('secret', 'doc-1');
+
+    expect(markdown).toBe('# Tax rules\n\nPay on time.');
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/documents/doc-1/markdown',
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer secret' }),
+      }),
+    );
+  });
+
+  it('recognises the 404 for a Document with no stored Markdown', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1003, message: 'markdown not stored' } },
+        404,
+      ),
+    );
+
+    const error = await getDocumentMarkdown('secret', 'doc-1').catch(
+      (failure: unknown) => failure,
+    );
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(isMarkdownNotStored(error)).toBe(true);
+  });
+
+  it('does not mistake another 404 for a missing parsed text', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { success: false, error: { code: 1003, message: 'Document not found' } },
+        404,
+      ),
+    );
+
+    const error = await getDocumentMarkdown('secret', 'doc-1').catch(
+      (failure: unknown) => failure,
+    );
+
+    expect(isMarkdownNotStored(error)).toBe(false);
   });
 });
 
