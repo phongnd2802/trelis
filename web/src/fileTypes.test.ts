@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  IMAGE_MIME_TYPES,
   PREVIEW_MAX_BYTES,
   PREVIEW_MAX_ROWS,
   fileTypeGroup,
@@ -29,6 +30,11 @@ describe('fileTypeGroup', () => {
     ['pptm', 'presentation'],
     ['odp', 'presentation'],
     ['epub', 'ebook'],
+    ['png', 'image'],
+    ['jpg', 'image'],
+    ['jpeg', 'image'],
+    ['tif', 'image'],
+    ['tiff', 'image'],
     ['zip', 'other'],
     ['', 'other'],
   ] as const)('maps %s to the %s group', (fileType, group) => {
@@ -52,6 +58,11 @@ describe('previewKind', () => {
     ['docm', 'docx'],
     ['xlsx', 'xlsx'],
     ['xlsm', 'xlsx'],
+    ['png', 'image'],
+    ['jpg', 'image'],
+    ['jpeg', 'image'],
+    ['tif', 'none'],
+    ['tiff', 'none'],
     ['doc', 'none'],
     ['odt', 'none'],
     ['rtf', 'none'],
@@ -70,6 +81,20 @@ describe('previewKind', () => {
   it('normalises the case and a leading dot', () => {
     expect(previewKind('.XLSX')).toBe('xlsx');
     expect(previewKind('.TXT')).toBe('plain');
+  });
+});
+
+describe('IMAGE_MIME_TYPES', () => {
+  it('is the single source for the displayable image types', () => {
+    expect(IMAGE_MIME_TYPES).toEqual({
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+    });
+    for (const fileType of Object.keys(IMAGE_MIME_TYPES)) {
+      expect(fileTypeGroup(fileType)).toBe('image');
+      expect(previewKind(fileType)).toBe('image');
+    }
   });
 });
 

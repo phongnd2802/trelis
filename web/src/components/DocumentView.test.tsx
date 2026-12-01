@@ -217,6 +217,94 @@ describe('DocumentView', () => {
     expect(typed.type).toBe('application/pdf');
   });
 
+  it('shows a PNG as an image on a blob URL pinned to image/png', async () => {
+    const file = fileBlob('<html>not an image</html>', 'text/html');
+    getDocumentFile.mockResolvedValue(file);
+    renderView({
+      document: documentRow({
+        title: 'A scan',
+        file_name: 'scan.png',
+        file_type: 'png',
+      }),
+    });
+
+    const image = await screen.findByRole('img', { name: 'A scan' });
+    expect(image).toHaveAttribute('src', 'blob:preview-1');
+    expect(image).toHaveClass('h-auto', 'max-w-full', 'object-contain');
+    const typed = createObjectURL.mock.calls[0][0] as Blob;
+    expect(typed.type).toBe('image/png');
+  });
+
+  it('pins a JPEG to image/jpeg, never the server Content-Type', async () => {
+    getDocumentFile.mockResolvedValue(
+      fileBlob('not a jpeg', 'application/octet-stream'),
+    );
+    renderView({
+      document: documentRow({
+        title: 'A photo',
+        file_name: 'photo.jpg',
+        file_type: 'jpg',
+      }),
+    });
+
+    await screen.findByRole('img', { name: 'A photo' });
+    const typed = createObjectURL.mock.calls[0][0] as Blob;
+    expect(typed.type).toBe('image/jpeg');
+  });
+
+  it('offers a TIFF as Download only', async () => {
+    getDocumentFile.mockResolvedValue(fileBlob('II*', 'image/tiff'));
+    renderView({
+      document: documentRow({ file_name: 'scan.tif', file_type: 'tif' }),
+    });
+
+    expect(
+      await screen.findByText("Preview isn't available for .tif files."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
+    expect(getDocumentFile).not.toHaveBeenCalled();
+  });
+
+  it('revokes an image object URL when the Document changes', async () => {
+    const first = deferred<Blob>();
+    const second = deferred<Blob>();
+    getDocumentFile.mockImplementation((_key: string, id: string) =>
+      id === 'doc-1' ? first.promise : second.promise,
+    );
+    const view = renderView({
+      document: documentRow({
+        id: 'doc-1',
+        file_name: 'one.png',
+        file_type: 'png',
+      }),
+    });
+
+    await act(async () => {
+      first.resolve(fileBlob('one', 'text/html'));
+    });
+    await screen.findByRole('img', { name: 'Tax Guide' });
+    const url = createObjectURL.mock.results[0].value as string;
+
+    view.rerender(
+      viewElement({
+        document: documentRow({
+          id: 'doc-2',
+          title: 'Second',
+          file_name: 'two.png',
+          file_type: 'png',
+        }),
+      }),
+    );
+
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith(url));
+    await act(async () => {
+      second.resolve(fileBlob('two', 'text/html'));
+    });
+    expect(
+      await screen.findByRole('img', { name: 'Second' }),
+    ).toBeInTheDocument();
+  });
+
   it('parses CSV rows with the first row as the header', async () => {
     const text = 'Name,Qty\nWidget,2\nGadget,5';
     getDocumentFile.mockResolvedValue(fileBlob(text, 'text/csv'));

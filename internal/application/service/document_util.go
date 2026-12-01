@@ -24,12 +24,18 @@ const unknownFileType = "unknown"
 
 // validateImportFileType applies the extension constraints shared by every
 // file import path and reports a user-facing reason when one is violated.
-func validateImportFileType(fileType string) error {
+// converter says whether a Converter is configured; an image upload without
+// one names OCR as the missing piece instead of looking like an unsupported
+// type.
+func validateImportFileType(fileType string, converter bool) error {
 	fileType = secutils.NormalizeImportExtension(fileType)
 	if fileType == "" || fileType == unknownFileType {
 		return werrors.NewBadRequestError("Unable to determine file type")
 	}
-	if !secutils.IsSupportedImportExtension(fileType) {
+	if !converter && secutils.IsImageImportExtension(fileType) {
+		return werrors.NewBadRequestError("Image uploads need OCR, which is not configured")
+	}
+	if !secutils.IsSupportedImportExtension(fileType, converter) {
 		return werrors.NewBadRequestError(fmt.Sprintf("Unsupported file type: %s", fileType))
 	}
 	return nil
@@ -47,10 +53,10 @@ func getFileType(filename string) string {
 // validateUploadFile applies the checks every upload path shares: a supported
 // extension, a non-empty body, its content hash and a safe file name. It
 // returns the file type, the hash and the safe name, or a client-facing error.
-func validateUploadFile(file *multipart.FileHeader) (fileType, hash, safeName string, err error) {
+func validateUploadFile(file *multipart.FileHeader, converter bool) (fileType, hash, safeName string, err error) {
 	fileName := file.Filename
 	fileType = getFileType(fileName)
-	if err := validateImportFileType(fileType); err != nil {
+	if err := validateImportFileType(fileType, converter); err != nil {
 		return "", "", "", err
 	}
 	if file.Size == 0 {

@@ -456,7 +456,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Uploads one file as a new Document. \"principals\" and \"groups\" each name a comma-separated list added to the Access List; the uploader is always on it. \"everyone\", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Answers 409 when the caller already uploaded the same content; the earlier Document in that answer carries owned true.",
+                "description": "Uploads one file as a new Document. \"principals\" and \"groups\" each name a comma-separated list added to the Access List; the uploader is always on it. \"everyone\", true or false and false when absent, makes the Document readable by every Principal, including ones created later. Supported file types are the plain-text types (txt, md, markdown), the office and PDF types anydoc reads (pdf, doc, docx, docm, odt, rtf, ppt, pptx, pptm, odp, xls, xlsx, xlsm, ods, epub, csv), and the image types png, jpg, jpeg, tif and tiff. An image needs OCR (Docling) configured and is refused with that reason otherwise. Answers 409 when the caller already uploaded the same content; the earlier Document in that answer carries owned true.",
                 "consumes": [
                     "multipart/form-data"
                 ],
@@ -514,7 +514,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Malformed upload, invalid everyone value, unknown Principal or Group, or unsupported file type",
+                        "description": "Malformed upload, invalid everyone value, unknown Principal or Group, unsupported file type, or an image upload without OCR (Docling) configured",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }
@@ -951,7 +951,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Replaces the Document's Source File with the uploaded one, under a new upload ID, and starts ingesting the new upload. The Access List is unchanged. Only the owner may replace it; the access and owner checks run before the body is read. Answers 409 with the earlier Document when the caller already has a Document with the same content. A concurrent re-upload answers 412; a concurrent delete answers 404. The old Chunks are removed before this returns. The returned Document and the earlier Document in a 409 carry owned true.",
+                "description": "Replaces the Document's Source File with the uploaded one, under a new upload ID, and starts ingesting the new upload. The Access List is unchanged. Only the owner may replace it; the access and owner checks run before the body is read. Supported file types are the plain-text types (txt, md, markdown), the office and PDF types anydoc reads (pdf, doc, docx, docm, odt, rtf, ppt, pptx, pptm, odp, xls, xlsx, xlsm, ods, epub, csv), and the image types png, jpg, jpeg, tif and tiff. An image needs OCR (Docling) configured and is refused with that reason otherwise. Answers 409 with the earlier Document when the caller already has a Document with the same content. A concurrent re-upload answers 412; a concurrent delete answers 404. The old Chunks are removed before this returns. The returned Document and the earlier Document in a 409 carry owned true.",
                 "consumes": [
                     "multipart/form-data"
                 ],
@@ -999,7 +999,7 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Malformed upload, invalid Document ID or unsupported file type",
+                        "description": "Malformed upload, invalid Document ID, unsupported file type, or an image upload without OCR (Docling) configured",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }

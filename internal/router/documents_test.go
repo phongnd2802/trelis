@@ -154,9 +154,24 @@ func newServer(t *testing.T, principals ...string) *server {
 	return newServerWith(t, nil, principals...)
 }
 
+// newServerWithConverter is newServer with image uploads enabled, as a
+// configured Docling Converter enables them.
+func newServerWithConverter(t *testing.T, principals ...string) *server {
+	t.Helper()
+	return newServerConfigured(t, nil, true, principals...)
+}
+
 // newServerWith is newServer with extra DocumentHandler options, so a stream
 // test can shorten its timings.
 func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, principals ...string) *server {
+	t.Helper()
+	return newServerConfigured(t, docOpts, false, principals...)
+}
+
+// newServerConfigured builds the server with every option the tests vary.
+func newServerConfigured(t *testing.T, docOpts []handler.DocumentHandlerOption, converter bool,
+	principals ...string,
+) *server {
 	t.Helper()
 	pool := dbtest.Migrated(t)
 	store := db.NewStore(pool)
@@ -180,7 +195,7 @@ func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, princi
 		repository.NewDocumentRepository(store), principalRepo,
 		repository.NewIngestEventRepository(store), repository.NewChunkRepository(store),
 		repository.NewFigureRepository(store),
-		c.files, c.ingest, c.ingest)
+		c.files, c.ingest, c.ingest, service.WithImageUploads(converter))
 	c.docs = handler.NewDocumentHandler(docs, testMaxFileSize, docOpts...)
 	c.h = New(Readiness{}, authn, handler.NewPrincipalHandler(principalSvc), nil,
 		c.docs, nil, nil, nil,
@@ -703,6 +718,72 @@ func TestMalformedUploadsAre400(t *testing.T) {
 	c.h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("JSON upload = %d, want 400", rec.Code)
+	}
+}
+
+func TestAnImageUploadNeedsOcrConfigured(t *testing.T) {
+	c := newServer(t, "alice")
+
+	rec := c.upload("alice", upFile("page.png", "\x89PNG\r\n\x1a\n"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("image upload = %d %s, want 400", rec.Code, rec.Body)
+	}
+	if e := decode(t, rec); e.Error == nil || !strings.Contains(e.Error.Message, "Image uploads need OCR") {
+		t.Errorf("body = %s, want the OCR message", rec.Body)
+	}
+
+	id := c.uploaded("alice", upFile("luat.txt", "Luật 04/2007"))
+	rec = c.replace("alice", id, upFile("page.jpg", "\xff\xd8\xff"))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("image replacement = %d %s, want 400", rec.Code, rec.Body)
+	}
+	if e := decode(t, rec); e.Error == nil || !strings.Contains(e.Error.Message, "Image uploads need OCR") {
+		t.Errorf("replacement body = %s, want the OCR message", rec.Body)
+	}
+	if got := c.ingest.terminatedRefs(); len(got) != 0 {
+		t.Errorf("TerminateIngest called with %v after a refused replacement, want never", got)
+	}
+}
+
+func TestAnImageUploadIsAcceptedWithOcrConfigured(t *testing.T) {
+	c := newServerWithConverter(t, "alice")
+	cases := []struct {
+		name     string
+		file     form
+		wantType string
+	}{
+		{name: "png", file: upFile("page.png", "\x89PNG\r\n\x1a\n"), wantType: "png"},
+		{name: "jpeg", file: upFile("photo.jpeg", "\xff\xd8\xff\xe0"), wantType: "jpeg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := c.upload("alice", tc.file)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("image upload = %d %s, want 200", rec.Code, rec.Body)
+			}
+			if got := decodeDoc(t, rec).FileType; got != tc.wantType {
+				t.Errorf("file_type = %q, want %q", got, tc.wantType)
+			}
+		})
+	}
+	if got := c.ingest.startedIDs(); len(got) != len(cases) {
+		t.Errorf("StartIngest called %d times, want once per accepted image", len(got))
+	}
+}
+
+func TestAnImageReplacementIsAcceptedWithOcrConfigured(t *testing.T) {
+	c := newServerWithConverter(t, "alice")
+	id := c.uploaded("alice", upFile("luat.txt", "Luật 04/2007"))
+
+	rec := c.replace("alice", id, upFile("page.tif", "II*\x00"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("image replacement = %d %s, want 200", rec.Code, rec.Body)
+	}
+	if got := decodeDoc(t, rec).FileType; got != "tif" {
+		t.Errorf("file_type = %q, want tif", got)
+	}
+	if got := c.ingest.terminatedRefs(); len(got) != 1 {
+		t.Errorf("TerminateIngest called %d times, want the previous upload once", len(got))
 	}
 }
 

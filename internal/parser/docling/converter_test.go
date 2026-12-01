@@ -73,6 +73,74 @@ func TestConverterMapsARejectionToTheParseReason(t *testing.T) {
 	}
 }
 
+func TestConverterReturnsBlankMarkdownWithAnEmptyLayout(t *testing.T) {
+	fake := newFakeDocling(t)
+	fake.result["document"] = map[string]any{
+		"md_content": "",
+		"json_content": map[string]any{
+			"body": map[string]any{"children": []any{}},
+		},
+	}
+	converter := NewConverter(newTestClient(t, fake))
+
+	result, err := converter.Convert(context.Background(), types.ConversionRequest{
+		FileName: "scan.png", Content: []byte("\x89PNG\r\n\x1a\n"),
+	}, func() {})
+	if err != nil {
+		t.Fatalf("Convert = %v, want a blank conversion to succeed", err)
+	}
+	if result.Markdown != "" {
+		t.Errorf("Markdown = %q, want empty", result.Markdown)
+	}
+	var entries []LayoutEntry
+	if err := json.Unmarshal(result.Layout, &entries); err != nil {
+		t.Fatalf("layout %s: %v", result.Layout, err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("layout = %+v, want no entries for blank Markdown", entries)
+	}
+}
+
+func TestConverterMapsADoclingLimitFailureToTheParseReason(t *testing.T) {
+	cases := []struct {
+		name string
+		fake func(*fakeDocling)
+	}{
+		{
+			name: "task failure",
+			fake: func(f *fakeDocling) { f.pollStatuses = []string{"failure"} },
+		},
+		{
+			name: "result failure",
+			fake: func(f *fakeDocling) { f.result["status"] = "failure" },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeDocling(t)
+			tc.fake(fake)
+			converter := NewConverter(newTestClient(t, fake))
+
+			_, err := converter.Convert(context.Background(), types.ConversionRequest{
+				FileName: "scan.png", Content: []byte("\x89PNG\r\n\x1a\n"),
+			}, func() {})
+			var unparseable *types.UnparseableError
+			if !errors.As(err, &unparseable) {
+				t.Fatalf("Convert = %v, want *types.UnparseableError", err)
+			}
+			if unparseable.Reason != "the Source File could not be parsed" {
+				t.Errorf("reason = %q, want the stored reason", unparseable.Reason)
+			}
+			if !errors.Is(err, ErrRejected) {
+				t.Errorf("Convert = %v, want the permanent rejection kept", err)
+			}
+			if errors.Is(err, ErrUnavailable) {
+				t.Errorf("Convert = %v, want no retry for a Docling limit", err)
+			}
+		})
+	}
+}
+
 func TestConverterKeepsARetryableFailureRetryable(t *testing.T) {
 	fake := newFakeDocling(t)
 	fake.statusCode = 503

@@ -35,6 +35,7 @@ const PdfPreview = lazy(() => import('./preview/PdfPreview'));
 const CsvPreview = lazy(() => import('./preview/CsvPreview'));
 const DocxPreview = lazy(() => import('./preview/DocxPreview'));
 const XlsxPreview = lazy(() => import('./preview/XlsxPreview'));
+const ImagePreview = lazy(() => import('./preview/ImagePreview'));
 
 /** PreviewTab chooses the Source File or its parsed Markdown. */
 type PreviewTab = 'source' | 'parsed';
@@ -290,6 +291,14 @@ export function DocumentView({
         return <DocxPreview blob={loaded} />;
       case 'xlsx':
         return <XlsxPreview blob={loaded} />;
+      case 'image':
+        return (
+          <ImagePreview
+            blob={loaded}
+            fileType={document.file_type}
+            title={document.title}
+          />
+        );
       case 'none':
         return null;
     }

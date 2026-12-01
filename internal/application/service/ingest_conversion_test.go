@@ -75,31 +75,38 @@ func conversionDoc() *types.Document {
 }
 
 func TestParseAndChunkReportsTheConversionReasonAndStoresNothing(t *testing.T) {
-	doc := conversionDoc()
-	parser := &fakeDocumentParser{err: &types.NeedsConversionError{Reason: types.ConversionReasonScanned}}
-	files := &fakeSourceFile{content: []byte("%PDF")}
-	svc, chunks, events, _ := conversionService(t, doc, parser, files, &fakeSourceConverter{
-		name: types.DocumentParserDocling,
-	})
+	for _, reason := range []types.ConversionReason{
+		types.ConversionReasonScanned,
+		types.ConversionReasonImage,
+	} {
+		t.Run(string(reason), func(t *testing.T) {
+			doc := conversionDoc()
+			parser := &fakeDocumentParser{err: &types.NeedsConversionError{Reason: reason}}
+			files := &fakeSourceFile{content: []byte("%PDF")}
+			svc, chunks, events, _ := conversionService(t, doc, parser, files, &fakeSourceConverter{
+				name: types.DocumentParserDocling,
+			})
 
-	outcome, err := svc.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, 1, nil)
-	if err != nil {
-		t.Fatalf("ParseAndChunk: %v", err)
-	}
-	if outcome.NeedsConversion != types.ConversionReasonScanned {
-		t.Errorf("NeedsConversion = %q, want %q", outcome.NeedsConversion, types.ConversionReasonScanned)
-	}
-	if outcome.Chunks != 0 {
-		t.Errorf("Chunks = %d, want none stored", outcome.Chunks)
-	}
-	if len(chunks.sets) != 0 {
-		t.Errorf("ReplaceChunks ran %d times, want no Chunk set for an unconverted file", len(chunks.sets))
-	}
-	if len(events.inserted) != 1 || events.inserted[0].Type != types.IngestEventParseStarted {
-		t.Errorf("events = %+v, want only parse_started", events.inserted)
-	}
-	if len(files.written) != 0 {
-		t.Errorf("objects written = %v, want none", files.written)
+			outcome, err := svc.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, 1, nil)
+			if err != nil {
+				t.Fatalf("ParseAndChunk: %v", err)
+			}
+			if outcome.NeedsConversion != reason {
+				t.Errorf("NeedsConversion = %q, want %q", outcome.NeedsConversion, reason)
+			}
+			if outcome.Chunks != 0 {
+				t.Errorf("Chunks = %d, want none stored", outcome.Chunks)
+			}
+			if len(chunks.sets) != 0 {
+				t.Errorf("ReplaceChunks ran %d times, want no Chunk set for an unconverted file", len(chunks.sets))
+			}
+			if len(events.inserted) != 1 || events.inserted[0].Type != types.IngestEventParseStarted {
+				t.Errorf("events = %+v, want only parse_started", events.inserted)
+			}
+			if len(files.written) != 0 {
+				t.Errorf("objects written = %v, want none", files.written)
+			}
+		})
 	}
 }
 
@@ -188,6 +195,35 @@ func TestParseAndChunkIndexesAConvertedSource(t *testing.T) {
 	}
 }
 
+// TestParseAndChunkFailsWhenAnImageOcrFindsNoText covers an image whose
+// conversion succeeds but carries no text: it fails as unparseable and stores
+// nothing, exactly as an empty Document does.
+func TestParseAndChunkFailsWhenAnImageOcrFindsNoText(t *testing.T) {
+	doc := conversionDoc()
+	doc.FileType = "png"
+	convertedKey := file.ConvertedMarkdownKey(doc.ID, doc.UploadID)
+	files := &fakeSourceFile{
+		objects: map[string][]byte{convertedKey: []byte(" \n\t\n")},
+	}
+	svc, chunks, _, _ := conversionService(t, doc, &fakeDocumentParser{}, files, nil)
+
+	_, err := svc.ParseAndChunk(context.Background(), doc.ID, doc.UploadID, 2,
+		&types.ConvertedSource{Converter: types.DocumentParserDocling, Key: convertedKey})
+	var unparseable *types.UnparseableError
+	if !errors.As(err, &unparseable) {
+		t.Fatalf("ParseAndChunk = %v, want *types.UnparseableError", err)
+	}
+	if unparseable.Reason != "the Source File has no extractable text" {
+		t.Errorf("reason = %q, want %q", unparseable.Reason, "the Source File has no extractable text")
+	}
+	if len(chunks.sets) != 0 {
+		t.Errorf("ReplaceChunks ran %d times, want nothing stored", len(chunks.sets))
+	}
+	if _, ok := files.written[file.MarkdownKey(doc.ID, doc.UploadID)]; ok {
+		t.Error("parsed Markdown was stored for a conversion with no text")
+	}
+}
+
 func TestParseAndChunkRecordsTheParserThatRan(t *testing.T) {
 	sample := readLegalSample(t)
 	doc := conversionDoc()
@@ -268,6 +304,25 @@ func TestConvertSourceLeavesForceOCROffAfterAnAnydocError(t *testing.T) {
 	}
 	if converter.requests[0].ForceOCR {
 		t.Error("ForceOCR = true, want Docling to decide after an anydoc error")
+	}
+}
+
+func TestConvertSourceForcesOCROnAnImage(t *testing.T) {
+	doc := conversionDoc()
+	doc.FileType = "png"
+	converter := &fakeSourceConverter{
+		name:   types.DocumentParserDocling,
+		result: &types.ConversionResult{Markdown: "text", Layout: []byte("[]")},
+	}
+	svc, _, _, _ := conversionService(t, doc, &fakeDocumentParser{},
+		&fakeSourceFile{content: []byte("\x89PNG")}, converter)
+
+	if _, err := svc.ConvertSource(context.Background(), doc.ID, doc.UploadID,
+		types.ConversionReasonImage, func() {}); err != nil {
+		t.Fatalf("ConvertSource: %v", err)
+	}
+	if !converter.requests[0].ForceOCR {
+		t.Error("ForceOCR = false, want every page of an image OCRed")
 	}
 }
 

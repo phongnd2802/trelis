@@ -95,7 +95,9 @@ type ConvertRequest struct {
 }
 
 // Result is a finished conversion: the Markdown to index and the
-// DoclingDocument the layout map is aligned from.
+// DoclingDocument the layout map is aligned from. Markdown may be blank when
+// OCR found no text; ingest then fails the Document as having no extractable
+// text, exactly as it fails an empty one.
 type Result struct {
 	Markdown string
 	Document json.RawMessage
@@ -250,9 +252,8 @@ func (c *Client) result(ctx context.Context, taskID string) (*Result, error) {
 	if answer.Status != "success" && answer.Status != "partial_success" {
 		return nil, fmt.Errorf("%w: task %s result status %q", ErrRejected, taskID, answer.Status)
 	}
-	if strings.TrimSpace(answer.Document.Markdown) == "" {
-		return nil, fmt.Errorf("%w: task %s returned no Markdown", ErrRejected, taskID)
-	}
+	// Blank Markdown is a successful conversion that found no text, not a
+	// rejection: ingest reports it as a Source File with no extractable text.
 	return &Result{Markdown: answer.Document.Markdown, Document: answer.Document.DocumentJSON}, nil
 }
 

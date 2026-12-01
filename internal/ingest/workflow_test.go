@@ -681,32 +681,39 @@ func TestIngestWorkflowCancelledAfterABatchFailureEndsWithoutMarkingFailed(t *te
 }
 
 func TestIngestWorkflowConvertsAFallbackSourceThenParsesIt(t *testing.T) {
-	stubs := &stubActivities{chunks: 7, needsConversion: types.ConversionReasonScanned}
-	env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000011")
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error = %v, want success", err)
-	}
+	for _, reason := range []types.ConversionReason{
+		types.ConversionReasonScanned,
+		types.ConversionReasonImage,
+	} {
+		t.Run(string(reason), func(t *testing.T) {
+			stubs := &stubActivities{chunks: 7, needsConversion: reason}
+			env := runWorkflow(t, stubs, "b1c2d3e4-0000-0000-0000-000000000011")
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatalf("workflow error = %v, want success", err)
+			}
 
-	parse, complete, batches, failed, events := stubs.snapshot()
-	if parse != 2 {
-		t.Errorf("ParseAndChunk ran %d times, want once before and once after the conversion", parse)
-	}
-	if complete != 1 || len(batches) != 3 {
-		t.Errorf("complete and batch calls = %d and %d, want one and three", complete, len(batches))
-	}
-	if len(failed) != 0 {
-		t.Errorf("MarkFailed called with %q, want never on success", failed)
-	}
-	if len(stubs.convertCalls) != 1 || stubs.convertCalls[0] != types.ConversionReasonScanned {
-		t.Errorf("converter ran with %v, want once with the scanned reason", stubs.convertCalls)
-	}
-	want := []*types.ConvertedSource{{Converter: types.DocumentParserDocling, Key: "converted.md"}}
-	if len(stubs.convertedCalls) != 1 || *stubs.convertedCalls[0] != *want[0] {
-		t.Errorf("converted parse input = %+v, want %+v", stubs.convertedCalls, want)
-	}
-	wantEvents := []string{"parse", "convert", "parse", "delete_superseded"}
-	if len(events) < len(wantEvents) || !slices.Equal(events[:len(wantEvents)], wantEvents) {
-		t.Errorf("activity events = %v, want %v then the batches and complete", events, wantEvents)
+			parse, complete, batches, failed, events := stubs.snapshot()
+			if parse != 2 {
+				t.Errorf("ParseAndChunk ran %d times, want once before and once after the conversion", parse)
+			}
+			if complete != 1 || len(batches) != 3 {
+				t.Errorf("complete and batch calls = %d and %d, want one and three", complete, len(batches))
+			}
+			if len(failed) != 0 {
+				t.Errorf("MarkFailed called with %q, want never on success", failed)
+			}
+			if len(stubs.convertCalls) != 1 || stubs.convertCalls[0] != reason {
+				t.Errorf("converter ran with %v, want once with the %s reason", stubs.convertCalls, reason)
+			}
+			want := []*types.ConvertedSource{{Converter: types.DocumentParserDocling, Key: "converted.md"}}
+			if len(stubs.convertedCalls) != 1 || *stubs.convertedCalls[0] != *want[0] {
+				t.Errorf("converted parse input = %+v, want %+v", stubs.convertedCalls, want)
+			}
+			wantEvents := []string{"parse", "convert", "parse", "delete_superseded"}
+			if len(events) < len(wantEvents) || !slices.Equal(events[:len(wantEvents)], wantEvents) {
+				t.Errorf("activity events = %v, want %v then the batches and complete", events, wantEvents)
+			}
+		})
 	}
 }
 
