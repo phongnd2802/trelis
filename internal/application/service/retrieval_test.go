@@ -2499,6 +2499,304 @@ func TestRetrieveWithoutAChatModelCannotDecompose(t *testing.T) {
 	}
 }
 
+// progressRecorder collects the Answer Events of type progress a context carries.
+// Technique searches run concurrently, so every append is guarded.
+type progressRecorder struct {
+	mu     sync.Mutex
+	events []types.AnswerProgressEvent
+}
+
+// observe is the observer installed on the context.
+func (r *progressRecorder) observe(event types.AnswerProgressEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+// all returns the events recorded so far, in order.
+func (r *progressRecorder) all() []types.AnswerProgressEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]types.AnswerProgressEvent(nil), r.events...)
+}
+
+func TestRetrieveReportsProgressForRewriteSearchesAndRerank(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	bm25ChunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")
+	denseChunkID := uuid.MustParse("0190d2a8-0000-7000-8000-000000000002")
+
+	chunks := &fakeChunkSearch{
+		bm25Matches: []*types.ChunkMatch{{
+			Chunk: &types.Chunk{ID: bm25ChunkID, DocumentID: docID, Seq: 0, Content: "Alpha."}, Score: 2,
+		}},
+		denseMatches: []*types.ChunkMatch{{
+			Chunk: &types.Chunk{ID: denseChunkID, DocumentID: docID, Seq: 1, Content: "Beta."}, Score: 0.9,
+		}},
+	}
+	embedder := &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"}
+	reranker := &fakeReranker{scores: []float64{0.9, 0.1}, model: "test-rerank"}
+	rewriter := &fakeGenerator{reply: &types.ChatResponse{Content: "rewritten query"}}
+	retrieval := NewRetrievalService(
+		&fakeReadableDocuments{readable: []uuid.UUID{docID}}, chunks, embedder, reranker, rewriter)
+
+	recorder := &progressRecorder{}
+	ctx := types.WithProgress(callerContext(principalID), recorder.observe)
+	req := &types.RetrievalRequest{
+		Query: "follow-up",
+		TopK:  intPointer(5),
+		RetrievalConfig: &types.RetrievalConfig{Techniques: []types.RetrievalTechnique{
+			types.RetrievalTechniqueBM25, types.RetrievalTechniqueDense,
+			types.RetrievalTechniqueRerank, types.RetrievalTechniqueQueryRewrite,
+		}},
+		History: oneRewriteHistory(),
+	}
+	if _, err := retrieval.Retrieve(ctx, req); err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	events := recorder.all()
+	if len(events) != 8 {
+		t.Fatalf("progress Answer Events = %+v, want rewrite, two searches and rerank, each started and finished", events)
+	}
+	if got := events[0]; got.Step != types.AnswerProgressStepRewriteQuery ||
+		got.Status != types.AnswerProgressStatusStarted || got.Detail != nil {
+		t.Errorf("event 0 = %+v, want rewrite_query started with no detail", got)
+	}
+	if got := events[1]; got.Step != types.AnswerProgressStepRewriteQuery ||
+		got.Status != types.AnswerProgressStatusFinished ||
+		!reflect.DeepEqual(got.Detail, &types.AnswerProgressDetail{Query: "rewritten query"}) {
+		t.Errorf("event 1 = %+v, want rewrite_query finished with the rewritten query", got)
+	}
+
+	// The two techniques search concurrently, so either may report first; each
+	// started must precede its own finished, with the technique and count.
+	searches := events[2:6]
+	starts := make(map[string]int, 2)
+	finishes := make(map[string]int, 2)
+	for i, event := range searches {
+		if event.Step != types.AnswerProgressStepSearch || event.Detail == nil ||
+			event.Detail.Technique == "" {
+			t.Fatalf("search event %d = %+v, want a search naming its technique", i, event)
+		}
+		technique := event.Detail.Technique
+		switch event.Status {
+		case types.AnswerProgressStatusStarted:
+			starts[technique] = i
+		case types.AnswerProgressStatusFinished:
+			if event.Detail.Sources == nil || *event.Detail.Sources != 1 {
+				t.Errorf("search %s finished = %+v, want one source", technique, event)
+			}
+			finishes[technique] = i
+		default:
+			t.Errorf("search %s status = %q, want started or finished", technique, event.Status)
+		}
+	}
+	for _, technique := range []types.RetrievalTechnique{types.RetrievalTechniqueBM25, types.RetrievalTechniqueDense} {
+		name := string(technique)
+		start, started := starts[name]
+		finish, finished := finishes[name]
+		if !started || !finished || start >= finish {
+			t.Errorf("search %s progress = started %v at %d, finished %v at %d; want started then finished",
+				name, started, start, finished, finish)
+		}
+	}
+
+	if got := events[6]; got.Step != types.AnswerProgressStepRerank ||
+		got.Status != types.AnswerProgressStatusStarted || got.Detail != nil {
+		t.Errorf("event 6 = %+v, want rerank started with no detail", got)
+	}
+	kept := 2
+	if got := events[7]; got.Step != types.AnswerProgressStepRerank ||
+		got.Status != types.AnswerProgressStatusFinished ||
+		!reflect.DeepEqual(got.Detail, &types.AnswerProgressDetail{Sources: &kept}) {
+		t.Errorf("event 7 = %+v, want rerank finished with the Chunks kept after the cut", got)
+	}
+	for _, event := range events {
+		if strings.Contains(fmt.Sprint(event.Detail), "Alpha") ||
+			strings.Contains(fmt.Sprint(event.Detail), "Beta") {
+			t.Errorf("progress detail = %v carries Chunk text", event.Detail)
+		}
+	}
+}
+
+func TestRerankProgressReportsTheChunksKeptAfterTheTopKCut(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunks := &fakeChunkSearch{bm25Matches: []*types.ChunkMatch{
+		{Chunk: &types.Chunk{ID: uuid.New(), DocumentID: docID, Content: "Alpha."}, Score: 2},
+		{Chunk: &types.Chunk{ID: uuid.New(), DocumentID: docID, Content: "Beta."}, Score: 1},
+	}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}}, chunks,
+		nil, &fakeReranker{scores: []float64{0.9, 0.1}, model: "test-rerank"}, nil)
+	recorder := &progressRecorder{}
+	ctx := types.WithProgress(callerContext(principalID), recorder.observe)
+
+	result, err := retrieval.Retrieve(ctx, &types.RetrievalRequest{
+		Query: "who won?",
+		TopK:  intPointer(1),
+		RetrievalConfig: &types.RetrievalConfig{Techniques: []types.RetrievalTechnique{
+			types.RetrievalTechniqueBM25, types.RetrievalTechniqueRerank,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if len(result.Results) != 1 {
+		t.Fatalf("results = %+v, want the one kept Chunk", result.Results)
+	}
+
+	events := recorder.all()
+	finished := events[len(events)-1]
+	if finished.Step != types.AnswerProgressStepRerank ||
+		finished.Status != types.AnswerProgressStatusFinished {
+		t.Fatalf("last event = %+v, want rerank finished", finished)
+	}
+	if finished.Detail == nil || finished.Detail.Sources == nil || *finished.Detail.Sources != 1 {
+		t.Errorf("rerank finished detail = %+v, want sources 1, the Chunk kept after the cut to top_k=1",
+			finished.Detail)
+	}
+}
+
+func TestRetrieveReportsHistoryCompactionBeforeTheRewrite(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunks := &fakeChunkSearch{bm25Matches: []*types.ChunkMatch{{
+		Chunk: &types.Chunk{ID: uuid.New(), DocumentID: docID, Content: "Alpha."}, Score: 2,
+	}}}
+	chat := &fakeGenerator{replies: []*types.ChatResponse{
+		{Content: "summary of the earlier turns"},
+		{Content: "rewritten query"},
+	}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}},
+		chunks, nil, nil, chat, WithHistoryBudget(1))
+	history := []types.ConversationTurn{
+		{Seq: 1, Question: "old question", Answer: "old answer"},
+		{Seq: 2, Question: "latest question", Answer: "latest answer"},
+	}
+
+	recorder := &progressRecorder{}
+	ctx := types.WithProgress(callerContext(principalID), recorder.observe)
+	if _, err := retrieval.Retrieve(ctx, rewriteRequest("follow-up", history)); err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+
+	var steps []types.AnswerProgressStep
+	for _, event := range recorder.all() {
+		steps = append(steps, event.Step)
+	}
+	want := []types.AnswerProgressStep{
+		types.AnswerProgressStepCompactHistory, types.AnswerProgressStepCompactHistory,
+		types.AnswerProgressStepRewriteQuery, types.AnswerProgressStepRewriteQuery,
+		types.AnswerProgressStepSearch, types.AnswerProgressStepSearch,
+	}
+	if !slices.Equal(steps, want) {
+		t.Errorf("progress steps = %v, want %v", steps, want)
+	}
+	if got := recorder.all()[0]; got.Status != types.AnswerProgressStatusStarted || got.Detail != nil {
+		t.Errorf("compaction started = %+v, want no detail", got)
+	}
+	if got := recorder.all()[1]; got.Status != types.AnswerProgressStatusFinished || got.Detail != nil {
+		t.Errorf("compaction finished = %+v, want no detail", got)
+	}
+}
+
+func TestRetrieveReportsAFailedSearchAndRerank(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	request := func() *types.RetrievalRequest {
+		return &types.RetrievalRequest{
+			Query: "who won?",
+			TopK:  intPointer(5),
+			RetrievalConfig: &types.RetrievalConfig{Techniques: []types.RetrievalTechnique{
+				types.RetrievalTechniqueDense, types.RetrievalTechniqueRerank,
+			}},
+		}
+	}
+
+	t.Run("embedding failure", func(t *testing.T) {
+		retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}},
+			&fakeChunkSearch{}, &fakeEmbedder{err: errors.New("embedding down")},
+			&fakeReranker{}, nil)
+		recorder := &progressRecorder{}
+		ctx := types.WithProgress(callerContext(principalID), recorder.observe)
+
+		if _, err := retrieval.Retrieve(ctx, request()); err == nil {
+			t.Fatal("Retrieve = nil, want the embedding failure")
+		}
+		events := recorder.all()
+		want := []struct {
+			step   types.AnswerProgressStep
+			status types.AnswerProgressStatus
+		}{
+			{types.AnswerProgressStepSearch, types.AnswerProgressStatusStarted},
+			{types.AnswerProgressStepSearch, types.AnswerProgressStatusFailed},
+		}
+		if len(events) != len(want) {
+			t.Fatalf("progress Answer Events = %+v, want %v", events, want)
+		}
+		for i, event := range events {
+			if event.Step != want[i].step || event.Status != want[i].status {
+				t.Errorf("event %d = %+v, want %s %s", i, event, want[i].step, want[i].status)
+			}
+		}
+		if events[0].Detail == nil || events[0].Detail.Technique != string(types.RetrievalTechniqueDense) {
+			t.Errorf("search started detail = %+v, want the dense technique", events[0].Detail)
+		}
+		if events[1].Detail == nil || events[1].Detail.Technique != string(types.RetrievalTechniqueDense) ||
+			events[1].Detail.Sources != nil {
+			t.Errorf("failed search detail = %+v, want only the dense technique", events[1].Detail)
+		}
+	})
+
+	t.Run("rerank failure", func(t *testing.T) {
+		chunks := &fakeChunkSearch{denseMatches: []*types.ChunkMatch{{
+			Chunk: &types.Chunk{ID: uuid.New(), DocumentID: docID, Content: "Alpha."}, Score: 0.9,
+		}}}
+		retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}},
+			chunks, &fakeEmbedder{vectors: [][]float32{{1}}, model: "test-embedding"},
+			&fakeReranker{err: errors.New("rerank down")}, nil)
+		recorder := &progressRecorder{}
+		ctx := types.WithProgress(callerContext(principalID), recorder.observe)
+
+		if _, err := retrieval.Retrieve(ctx, request()); err == nil {
+			t.Fatal("Retrieve = nil, want the rerank failure")
+		}
+		events := recorder.all()
+		if len(events) != 4 {
+			t.Fatalf("progress Answer Events = %+v, want search and rerank, started and failed", events)
+		}
+		if events[2].Step != types.AnswerProgressStepRerank ||
+			events[2].Status != types.AnswerProgressStatusStarted {
+			t.Errorf("event 2 = %+v, want rerank started", events[2])
+		}
+		if events[3].Step != types.AnswerProgressStepRerank ||
+			events[3].Status != types.AnswerProgressStatusFailed || events[3].Detail != nil {
+			t.Errorf("event 3 = %+v, want rerank failed with no detail", events[3])
+		}
+	})
+}
+
+func TestRetrieveWithoutAnObserverReportsNothing(t *testing.T) {
+	principalID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000a1")
+	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
+	chunks := &fakeChunkSearch{bm25Matches: []*types.ChunkMatch{{
+		Chunk: &types.Chunk{ID: uuid.New(), DocumentID: docID, Content: "Alpha."}, Score: 2,
+	}}}
+	retrieval := NewRetrievalService(&fakeReadableDocuments{readable: []uuid.UUID{docID}},
+		chunks, nil, nil, &fakeGenerator{reply: &types.ChatResponse{Content: "rewritten"}})
+
+	// POST /retrieve and the JSON answer install no observer; the call still
+	// runs and answers normally.
+	got, err := retrieval.Retrieve(callerContext(principalID), rewriteRequest("follow-up", oneRewriteHistory()))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if len(got.Results) != 1 || len(got.Trace) != 2 {
+		t.Errorf("result = %+v, want the rewrite and search trace", got)
+	}
+}
+
 func TestRetrieveReranksAgainstTheOriginalQueryNotASubQuestion(t *testing.T) {
 	docID := uuid.MustParse("0190d2a8-0000-7000-8000-0000000000b1")
 	chunkOriginal := uuid.MustParse("0190d2a8-0000-7000-8000-000000000001")

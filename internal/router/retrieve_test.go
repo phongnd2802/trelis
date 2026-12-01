@@ -28,10 +28,13 @@ import (
 // stubRetrieval answers with a fixed result, so the router tests can check
 // the HTTP shape without an embedding model or a database.
 type stubRetrieval struct {
-	result *types.RetrievalResult
-	err    error
-	got    *types.RetrievalRequest
+	result   *types.RetrievalResult
+	err      error
+	checkErr error
+	got      *types.RetrievalRequest
 }
+
+func (s *stubRetrieval) CheckConfig(*types.RetrievalRequest) error { return s.checkErr }
 
 func (s *stubRetrieval) Retrieve(_ context.Context, req *types.RetrievalRequest) (*types.RetrievalResult, error) {
 	s.got = req

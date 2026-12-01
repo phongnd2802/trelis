@@ -114,14 +114,17 @@ type AnswerResult struct {
 type AnswerEventType string
 
 // The Answer Event types of a streamed answer, in the order the service emits
-// them. started comes first. For a Pipeline Answer, token events follow while
-// the chat role streams. For an Agent Answer, one tool_call and one
-// tool_result event per tool call precede the single token event; a call that
-// needs a Tool Approval sends tool_approval after its tool_call and
-// tool_approval_resolved before its tool_result. One citation event precedes
-// done for every cited source, and done or error is terminal.
+// them. started comes first. An Answer Event of type progress follows each
+// step of retrieval and generation as it starts, finishes or fails. For a
+// Pipeline Answer, token events then arrive while the chat role streams. For
+// an Agent Answer, one tool_call and one tool_result event per tool call
+// precede the single token event; a call that needs a Tool Approval sends
+// tool_approval after its tool_call and tool_approval_resolved before its
+// tool_result. One citation event precedes done for every cited source, and
+// done or error is terminal.
 const (
 	AnswerEventStarted              AnswerEventType = "started"
+	AnswerEventProgress             AnswerEventType = "progress"
 	AnswerEventToolCall             AnswerEventType = "tool_call"
 	AnswerEventToolApproval         AnswerEventType = "tool_approval"
 	AnswerEventToolApprovalResolved AnswerEventType = "tool_approval_resolved"
@@ -131,6 +134,83 @@ const (
 	AnswerEventDone                 AnswerEventType = "done"
 	AnswerEventError                AnswerEventType = "error"
 )
+
+// AnswerProgressStatus is the status of one step a progress Answer Event
+// reports: it started, finished or failed.
+type AnswerProgressStatus string
+
+// The statuses a progress Answer Event carries.
+const (
+	// AnswerProgressStatusStarted says the step began.
+	AnswerProgressStatusStarted AnswerProgressStatus = "started"
+	// AnswerProgressStatusFinished says the step completed.
+	AnswerProgressStatusFinished AnswerProgressStatus = "finished"
+	// AnswerProgressStatusFailed says the step did not complete; the terminal
+	// error event carries the message.
+	AnswerProgressStatusFailed AnswerProgressStatus = "failed"
+)
+
+// AnswerProgressStep names one step a progress Answer Event reports. The names
+// are their own public contract, separate from the debug trace's step names:
+// hyde is the trace's generate_hypothetical, and think is one chat call of an
+// Agent Answer.
+type AnswerProgressStep string
+
+// The steps a progress Answer Event reports.
+const (
+	// AnswerProgressStepCompactHistory folds the older Conversation History
+	// turns that no longer fit the budget into one summary.
+	AnswerProgressStepCompactHistory AnswerProgressStep = "compact_history"
+	// AnswerProgressStepRewriteQuery rewrites a follow-up into one standalone
+	// query before any Retrieval Technique searches.
+	AnswerProgressStepRewriteQuery AnswerProgressStep = "rewrite_query"
+	// AnswerProgressStepDecomposeQuery splits the question into sub-questions
+	// before any Retrieval Technique searches.
+	AnswerProgressStepDecomposeQuery AnswerProgressStep = "decompose_query"
+	// AnswerProgressStepHyDE writes a hypothetical answer for dense retrieval
+	// to embed in place of the query.
+	AnswerProgressStepHyDE AnswerProgressStep = "hyde"
+	// AnswerProgressStepSearch searches the readable Chunks with one Retrieval
+	// Technique; one technique can search more than once when a decomposed
+	// query adds sub-questions.
+	AnswerProgressStepSearch AnswerProgressStep = "search"
+	// AnswerProgressStepRerank reorders the candidate pool with the rerank
+	// model.
+	AnswerProgressStepRerank AnswerProgressStep = "rerank"
+	// AnswerProgressStepGenerate asks the chat role for the Pipeline Answer
+	// and streams its text.
+	AnswerProgressStepGenerate AnswerProgressStep = "generate"
+	// AnswerProgressStepThink is one chat call of an Agent Answer, including
+	// the forced tool-free call after agent.max_steps.
+	AnswerProgressStepThink AnswerProgressStep = "think"
+)
+
+// AnswerProgressDetail is the small metadata a progress Answer Event may
+// carry. A zero field is left out of the JSON, while a pointer keeps a real
+// zero ({"sources": 0}) visible. It never holds Chunk text.
+type AnswerProgressDetail struct {
+	Technique    string `json:"technique,omitempty"`
+	Sources      *int   `json:"sources,omitempty"`
+	Query        string `json:"query,omitempty"`
+	SubQuestions *int   `json:"sub_questions,omitempty"`
+	Step         int    `json:"step,omitempty"`
+}
+
+// AnswerProgressEvent is one Answer Event of type progress: a step of a
+// streamed answer starting, finishing or failing, so a client can show what
+// the answer is doing before its first token. Detail is small metadata and
+// never Chunk text: search carries {"technique"} on every status and
+// {"sources"} when it finishes; rerank carries {"sources"} when it finishes;
+// rewrite_query carries {"query"} when it finishes; decompose_query carries
+// {"sub_questions"} when it finishes; and think carries {"step"}, the 1-based
+// chat call, on every status. No other step carries detail, and failed keeps
+// only the field that identifies the step: the technique on search and the
+// step on think.
+type AnswerProgressEvent struct {
+	Step   AnswerProgressStep    `json:"step"`
+	Status AnswerProgressStatus  `json:"status"`
+	Detail *AnswerProgressDetail `json:"detail,omitempty"`
+}
 
 // AnswerEvent is one Answer Event: one event of a streamed answer. Seq
 // numbers the events of one answer from 1, so a client resumes with the seq

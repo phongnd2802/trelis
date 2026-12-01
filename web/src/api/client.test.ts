@@ -446,6 +446,31 @@ describe('streamAnswer', () => {
     expect(approvals).toEqual([]);
   });
 
+  it('ignores a progress Answer Event without ending the stream', async () => {
+    const fetchMock = stubFetch();
+    const stream = sseResponse();
+    fetchMock.mockResolvedValue(stream.response);
+    const tokens: string[] = [];
+
+    const done = streamAnswer('What changed?', 'secret', {
+      onToken: (text) => tokens.push(text),
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    stream.send(
+      sseFrame(
+        'progress',
+        { step: 'search', status: 'started', detail: { technique: 'bm25' } },
+        2,
+      ),
+    );
+    stream.send(sseFrame('token', { text: 'Alpha' }, 3));
+    stream.send(sseFrame('done', { answer: 'Alpha', finish_reason: 'stop' }, 4));
+    await done;
+
+    expect(tokens).toEqual(['Alpha']);
+  });
+
   it('dispatches each tool event with its parsed fields', async () => {
     const fetchMock = stubFetch();
     const stream = sseResponse();

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -256,15 +258,94 @@ func TestAStreamErrorChunkLogsNoProviderText(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("logged %d generation failures, want one: %v", len(entries), logs.All())
 	}
+	if entries[0].Level != zapcore.ErrorLevel {
+		t.Errorf("failure level = %s, want ERROR for a stream failure", entries[0].Level)
+	}
 	fields := entries[0].ContextMap()
-	if fields["role"] != "chat" {
-		t.Errorf("failure role = %v, want chat", fields["role"])
+	if role, ok := fields["role"]; ok {
+		t.Errorf("failure role = %v, want none: a failed step may have any model role", role)
 	}
 	if fields["answer"] != answerID.String() {
 		t.Errorf("failure answer = %v, want %s", fields["answer"], answerID)
 	}
 	if got := fmt.Sprint(fields["error"]); got != "generate streamed pipeline answer: the chat stream ended with an error" {
 		t.Errorf("failure cause = %q, want the fixed stream-error cause", got)
+	}
+}
+
+// assertLogCarriesNo fails when any log message or field holds text, which is
+// how the answer stream tests check that provider content stays out of the log.
+func assertLogCarriesNo(t *testing.T, logs *observer.ObservedLogs, text string) {
+	t.Helper()
+	for _, entry := range logs.All() {
+		if strings.Contains(entry.Message, text) {
+			t.Errorf("log message %q carries %q", entry.Message, text)
+		}
+		for name, value := range entry.ContextMap() {
+			if strings.Contains(fmt.Sprint(value), text) {
+				t.Errorf("log field %q = %v carries %q", name, value, text)
+			}
+		}
+	}
+}
+
+func TestARetrievalProviderRejectionLogsNoProviderText(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ctx := logger.WithContext(callerContext(uuid.New()), zap.New(core))
+	const providerText = "the embedding provider echoed secret document text"
+	svc := NewAnswerService(&stubAnswerRetrieval{err: apperrors.NewModelProviderError(
+		"embedding", http.StatusTooManyRequests, errors.New(providerText))},
+		&forbiddenAnswerGenerator{t}, nil, &fakeReadableDocuments{})
+
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+	if last := events[len(events)-1]; last.Type != types.AnswerEventError {
+		t.Fatalf("last event = %q, want the terminal error", last.Type)
+	}
+
+	assertLogCarriesNo(t, logs, providerText)
+	entries := logs.FilterMessage("answer stream generation failed").All()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d generation failures, want one", len(entries))
+	}
+	if entries[0].Level != zapcore.WarnLevel {
+		t.Errorf("failure level = %s, want WARN for a handled provider rejection", entries[0].Level)
+	}
+}
+
+func TestACompactionProviderRejectionLogsNoProviderText(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	ctx := logger.WithContext(callerContext(uuid.New()), zap.New(core))
+	const providerText = "the chat provider echoed secret document text"
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: true, turns: []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier", Answer: "earlier answer",
+	}}}
+	compactor := &fakeHistoryCompactor{err: apperrors.NewModelProviderError(
+		"chat", http.StatusUnauthorized, errors.New(providerText))}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(&scriptedAgentEngine{}), WithHistoryCompactor(compactor))
+
+	answerID, err := svc.StartAnswerStream(ctx,
+		agentConversationAnswerRequest("follow-up", conversationID, false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+	if last := events[len(events)-1]; last.Type != types.AnswerEventError {
+		t.Fatalf("last event = %q, want the terminal error", last.Type)
+	}
+
+	assertLogCarriesNo(t, logs, providerText)
+	entries := logs.FilterMessage("answer stream generation failed").All()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d generation failures, want one", len(entries))
+	}
+	if entries[0].Level != zapcore.WarnLevel {
+		t.Errorf("failure level = %s, want WARN for a handled provider rejection", entries[0].Level)
 	}
 }
 
@@ -401,7 +482,9 @@ func TestShutdownCancelsTheGeneration(t *testing.T) {
 
 func TestShutdownCancelsAGenerationWaitingForHeaders(t *testing.T) {
 	signal := make(chan struct{})
+	waiting := make(chan struct{})
 	gen := &fakeGenerator{stream: func(ctx context.Context) (<-chan types.StreamResponse, error) {
+		close(waiting)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}}
@@ -409,24 +492,24 @@ func TestShutdownCancelsAGenerationWaitingForHeaders(t *testing.T) {
 	principalID := uuid.New()
 	ctx := shutdown.WithSignal(callerContext(principalID), signal)
 
-	started := make(chan error, 1)
-	go func() {
-		_, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
-		started <- err
-	}()
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	select {
+	case <-waiting: // the generation is blocked waiting for the model's headers
+	case <-time.After(2 * time.Second):
+		t.Fatal("the generation never opened the chat stream")
+	}
 	close(signal) // the server begins shutting down while the call waits
 
-	select {
-	case err := <-started:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("StartAnswerStream = %v, want the shutdown to cancel the open call", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("StartAnswerStream kept waiting after shutdown")
+	events := collectAnswerEvents(t, callerContext(principalID), svc, answerID)
+	if last := events[len(events)-1]; last.Type != types.AnswerEventError {
+		t.Errorf("last event = %q, want the error event after shutdown", last.Type)
 	}
 }
 
-func TestStartAnswerStreamReturnsAProviderRejection(t *testing.T) {
+func TestAProviderRejectionOfThePipelineStreamEndsWithItsRoleMessage(t *testing.T) {
 	hub := newAnswerStreamHub(time.Hour, 100)
 	svc := &answerService{
 		retrieval:         &stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}},
@@ -434,16 +517,26 @@ func TestStartAnswerStreamReturnsAProviderRejection(t *testing.T) {
 		streams:           hub,
 		generationTimeout: time.Minute,
 	}
-	_, err := svc.StartAnswerStream(callerContext(uuid.New()), answerRequest("who won?", false))
-	appErr, ok := apperrors.IsAppError(err)
-	if !ok || appErr.Code != apperrors.ErrModelProvider || appErr.HTTPCode != http.StatusBadGateway {
-		t.Fatalf("StartAnswerStream = %v, want the provider-rejection 502", err)
+	ctx := callerContext(uuid.New())
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream = %v, want the stream to open and the failure to be an event", err)
 	}
-	if strings.Contains(appErr.Message, "secret") {
-		t.Errorf("error message = %q, want the provider's text left out", appErr.Message)
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	last := events[len(events)-1]
+	failure, ok := last.Data.(types.AnswerErrorEvent)
+	if !ok || last.Type != types.AnswerEventError {
+		t.Fatalf("last event = %+v, want the terminal error event", last)
 	}
-	if len(hub.streams) != 0 {
-		t.Errorf("hub holds %d streams, want none when the model call was rejected", len(hub.streams))
+	if want := "the chat model provider rejected the call (HTTP 401)"; failure.Message != want {
+		t.Errorf("error message = %q, want the role-naming %q", failure.Message, want)
+	}
+	if strings.Contains(failure.Message, "secret") {
+		t.Errorf("error message = %q, want the provider's text left out", failure.Message)
+	}
+	if len(hub.streams) != 1 {
+		t.Errorf("hub holds %d streams, want the one that carried the error", len(hub.streams))
 	}
 }
 
@@ -648,6 +741,356 @@ func TestAFailedStreamedGenerationRecordsNoTurn(t *testing.T) {
 	if conversations.inserts != 0 || conversations.getCalls != 1 {
 		t.Errorf("conversation calls = %d gets, %d records; want the ownership check and no record",
 			conversations.getCalls, conversations.inserts)
+	}
+}
+
+// pipelineProgress is the progress a retrieval run reports in the stream
+// tests: the rewrite, one technique's search and rerank, each started then
+// finished.
+func pipelineProgress() []types.AnswerProgressEvent {
+	sources := len(answerResults())
+	return []types.AnswerProgressEvent{
+		{Step: types.AnswerProgressStepRewriteQuery, Status: types.AnswerProgressStatusStarted},
+		{
+			Step: types.AnswerProgressStepRewriteQuery, Status: types.AnswerProgressStatusFinished,
+			Detail: &types.AnswerProgressDetail{Query: "standalone"},
+		},
+		{
+			Step: types.AnswerProgressStepSearch, Status: types.AnswerProgressStatusStarted,
+			Detail: &types.AnswerProgressDetail{Technique: string(types.RetrievalTechniqueBM25)},
+		},
+		{
+			Step: types.AnswerProgressStepSearch, Status: types.AnswerProgressStatusFinished,
+			Detail: &types.AnswerProgressDetail{
+				Technique: string(types.RetrievalTechniqueBM25),
+				Sources:   &sources,
+			},
+		},
+		{Step: types.AnswerProgressStepRerank, Status: types.AnswerProgressStatusStarted},
+		{
+			Step: types.AnswerProgressStepRerank, Status: types.AnswerProgressStatusFinished,
+			Detail: &types.AnswerProgressDetail{Sources: &sources},
+		},
+	}
+}
+
+// eventTypes names each event's type in order.
+func eventTypes(events []types.AnswerEvent) []types.AnswerEventType {
+	out := make([]types.AnswerEventType, 0, len(events))
+	for _, event := range events {
+		out = append(out, event.Type)
+	}
+	return out
+}
+
+func TestAStreamedPipelineAnswerReportsProgressThenTokensThenDone(t *testing.T) {
+	progress := pipelineProgress()
+	gen := &fakeGenerator{chunks: []types.StreamResponse{
+		answerToken("Alpha [1]."),
+		answerClose(nil, "stop"),
+	}}
+	svc := NewAnswerService(
+		&stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}, progress: progress},
+		gen, nil, &fakeReadableDocuments{})
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	var gotProgress []types.AnswerProgressEvent
+	for _, event := range events {
+		if event.Type == types.AnswerEventProgress {
+			gotProgress = append(gotProgress, event.Data.(types.AnswerProgressEvent))
+		}
+	}
+	wantProgress := append(slices.Clone(progress),
+		types.AnswerProgressEvent{
+			Step: types.AnswerProgressStepGenerate, Status: types.AnswerProgressStatusStarted,
+		},
+		types.AnswerProgressEvent{
+			Step: types.AnswerProgressStepGenerate, Status: types.AnswerProgressStatusFinished,
+		},
+	)
+	if !reflect.DeepEqual(gotProgress, wantProgress) {
+		t.Errorf("progress Answer Events = %+v, want %+v", gotProgress, wantProgress)
+	}
+
+	wantTypes := []types.AnswerEventType{types.AnswerEventStarted}
+	for range progress {
+		wantTypes = append(wantTypes, types.AnswerEventProgress)
+	}
+	wantTypes = append(wantTypes,
+		types.AnswerEventProgress, // generate started
+		types.AnswerEventToken,
+		types.AnswerEventProgress, // generate finished
+		types.AnswerEventCitation,
+		types.AnswerEventDone,
+	)
+	// collectAnswerEvents starts after seq 1, so started is added back here.
+	if got := append([]types.AnswerEventType{types.AnswerEventStarted}, eventTypes(events)...); !slices.Equal(got, wantTypes) {
+		t.Errorf("event types = %v, want %v", got, wantTypes)
+	}
+}
+
+func TestAFailedRetrievalAfterTheStreamOpenedEndsWithTheErrorEvent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cause error
+		want  string
+	}{
+		"generic": {
+			cause: errors.New("postgres down"),
+			want:  answerStreamErrorMessage,
+		},
+		"provider rejection": {
+			cause: apperrors.NewModelProviderError("embedding", http.StatusTooManyRequests,
+				errors.New("the provider said secret")),
+			want: "the embedding model provider rejected the call (HTTP 429)",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := NewAnswerService(&stubAnswerRetrieval{err: tc.cause},
+				&forbiddenAnswerGenerator{t}, nil, &fakeReadableDocuments{})
+			ctx := callerContext(uuid.New())
+
+			answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+			if err != nil {
+				t.Fatalf("StartAnswerStream = %v, want the stream opened before retrieval", err)
+			}
+			events := collectAnswerEvents(t, ctx, svc, answerID)
+
+			last := events[len(events)-1]
+			failure, ok := last.Data.(types.AnswerErrorEvent)
+			if !ok || last.Type != types.AnswerEventError {
+				t.Fatalf("last event = %+v, want the terminal error event", last)
+			}
+			if failure.Message != tc.want {
+				t.Errorf("error message = %q, want %q", failure.Message, tc.want)
+			}
+			if strings.Contains(failure.Message, "secret") ||
+				strings.Contains(failure.Message, "postgres") {
+				t.Errorf("error message = %q, want the cause left out", failure.Message)
+			}
+			if got := append([]types.AnswerEventType{types.AnswerEventStarted}, eventTypes(events)...); !slices.Equal(got,
+				[]types.AnswerEventType{types.AnswerEventStarted, types.AnswerEventError}) {
+				t.Errorf("event types = %v, want started then error", got)
+			}
+		})
+	}
+}
+
+func TestANoSourcesStreamReportsProgressThenTheFixedAnswer(t *testing.T) {
+	zero := 0
+	progress := []types.AnswerProgressEvent{
+		{
+			Step: types.AnswerProgressStepSearch, Status: types.AnswerProgressStatusStarted,
+			Detail: &types.AnswerProgressDetail{Technique: string(types.RetrievalTechniqueDense)},
+		},
+		{
+			Step: types.AnswerProgressStepSearch, Status: types.AnswerProgressStatusFinished,
+			Detail: &types.AnswerProgressDetail{
+				Technique: string(types.RetrievalTechniqueDense),
+				Sources:   &zero,
+			},
+		},
+	}
+	svc := NewAnswerService(
+		&stubAnswerRetrieval{result: &types.RetrievalResult{Results: []types.RetrievedChunk{}}, progress: progress},
+		&forbiddenAnswerGenerator{t}, nil, &fakeReadableDocuments{})
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	want := []types.AnswerEventType{
+		types.AnswerEventStarted,
+		types.AnswerEventProgress, types.AnswerEventProgress,
+		types.AnswerEventToken, types.AnswerEventDone,
+	}
+	if got := append([]types.AnswerEventType{types.AnswerEventStarted}, eventTypes(events)...); !slices.Equal(got, want) {
+		t.Fatalf("event types = %v, want %v", got, want)
+	}
+	if token := events[2].Data.(types.AnswerTokenEvent); token.Text != noSourcesAnswer {
+		t.Errorf("token = %q, want the fixed no-source sentence", token.Text)
+	}
+	if done := events[3].Data.(types.AnswerDoneEvent); done.Answer != noSourcesAnswer {
+		t.Errorf("done answer = %q, want the fixed no-source sentence", done.Answer)
+	}
+}
+
+func TestAResumedStreamReplaysTheProgressEvents(t *testing.T) {
+	progress := pipelineProgress()
+	opened := make(chan struct{})
+	release := make(chan struct{})
+	gen := &fakeGenerator{stream: func(context.Context) (<-chan types.StreamResponse, error) {
+		close(opened)
+		ch := make(chan types.StreamResponse)
+		go func() {
+			defer close(ch)
+			<-release
+			ch <- answerToken("Alpha [1].")
+			ch <- answerClose(nil, "stop")
+		}()
+		return ch, nil
+	}}
+	svc := NewAnswerService(
+		&stubAnswerRetrieval{result: &types.RetrievalResult{Results: answerResults()}, progress: progress},
+		gen, nil, &fakeReadableDocuments{})
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx, answerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	select {
+	case <-opened: // retrieval is done and generate started; the stream waits here
+	case <-time.After(5 * time.Second):
+		t.Fatal("the generation never opened the chat stream")
+	}
+
+	subscription, err := svc.AnswerEvents(ctx, answerID, 2)
+	if err != nil {
+		t.Fatalf("AnswerEvents after 2: %v", err)
+	}
+	var replayed []types.AnswerProgressEvent
+	for _, event := range subscription.Events {
+		if event.Type == types.AnswerEventProgress {
+			replayed = append(replayed, event.Data.(types.AnswerProgressEvent))
+		}
+	}
+	// Event 2 was the rewrite's started event, so a resume after it replays
+	// every later progress Answer Event, generate's started included.
+	want := append(slices.Clone(progress[1:]), types.AnswerProgressEvent{
+		Step: types.AnswerProgressStepGenerate, Status: types.AnswerProgressStatusStarted,
+	})
+	if !reflect.DeepEqual(replayed, want) {
+		t.Errorf("replayed progress = %+v, want %+v", replayed, want)
+	}
+
+	close(release)
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+	if last := events[len(events)-1]; last.Type != types.AnswerEventDone {
+		t.Errorf("last event = %q, want done after the resume", last.Type)
+	}
+}
+
+func TestAStreamedAnswerChecksTheRetrievalConfigBeforeOpeningTheStream(t *testing.T) {
+	want := apperrors.NewServiceUnavailableError("rerank needs models.rerank to be configured")
+	retrieval := &stubAnswerRetrieval{checkErr: want}
+	svc := NewAnswerService(retrieval, &fakeGenerator{}, nil, &fakeReadableDocuments{})
+
+	answerID, err := svc.StartAnswerStream(callerContext(uuid.New()), answerRequest("who won?", false))
+	if err != want {
+		t.Fatalf("StartAnswerStream = %v, want the config error passed through", err)
+	}
+	if answerID != uuid.Nil {
+		t.Errorf("answer id = %s, want none when the stream never opened", answerID)
+	}
+	if retrieval.calls != 0 {
+		t.Errorf("retrieval ran %d times, want the config checked before any search", retrieval.calls)
+	}
+}
+
+func TestAStreamedAgentFirstCallFailureEndsWithTheErrorEvent(t *testing.T) {
+	cause := apperrors.NewModelProviderError("chat", http.StatusUnauthorized, errors.New("secret"))
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, nil, nil,
+		WithAgentEngine(&scriptedAgentEngine{beginErr: cause}))
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx, agentAnswerRequest("who won?", false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream = %v, want the stream opened before the first chat call", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	last := events[len(events)-1]
+	failure, ok := last.Data.(types.AnswerErrorEvent)
+	if !ok || last.Type != types.AnswerEventError {
+		t.Fatalf("last event = %+v, want the terminal error event", last)
+	}
+	if want := "the chat model provider rejected the call (HTTP 401)"; failure.Message != want {
+		t.Errorf("error message = %q, want the role-naming %q", failure.Message, want)
+	}
+	if got := append([]types.AnswerEventType{types.AnswerEventStarted}, eventTypes(events)...); !slices.Equal(got,
+		[]types.AnswerEventType{types.AnswerEventStarted, types.AnswerEventError}) {
+		t.Errorf("event types = %v, want started then error", got)
+	}
+}
+
+func TestAStreamedAgentCompactionFailureEndsWithTheErrorEvent(t *testing.T) {
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: true, turns: []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier", Answer: "earlier answer",
+	}}}
+	compactor := &fakeHistoryCompactor{err: errors.New("chat down")}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Alpha.", FinishReason: "stop"}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx,
+		agentConversationAnswerRequest("follow-up", conversationID, false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream = %v, want the stream opened before compaction", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	last := events[len(events)-1]
+	if failure, ok := last.Data.(types.AnswerErrorEvent); !ok || last.Type != types.AnswerEventError ||
+		failure.Message != answerStreamErrorMessage {
+		t.Fatalf("last event = %+v, want the generic error event", last)
+	}
+	if engine.calls != 0 {
+		t.Errorf("the agent began %d times, want none after a failed compaction", engine.calls)
+	}
+}
+
+func TestAStreamedAgentCompactionReportsProgressBeforeTheFirstChat(t *testing.T) {
+	conversationID := uuid.New()
+	conversations := &fakeConversations{owned: true, turns: []types.ConversationTurn{{
+		Seq: 1, ConversationID: conversationID, Question: "earlier", Answer: "earlier answer",
+	}}}
+	compaction := []types.AnswerProgressEvent{
+		{Step: types.AnswerProgressStepCompactHistory, Status: types.AnswerProgressStatusStarted},
+		{Step: types.AnswerProgressStepCompactHistory, Status: types.AnswerProgressStatusFinished},
+	}
+	compactor := &fakeHistoryCompactor{
+		compacted: &types.CompactedHistory{
+			Turns: conversations.turns, Summary: "earlier summary",
+		},
+		progress: compaction,
+	}
+	engine := &scriptedAgentEngine{result: &types.AgentResult{Answer: "Alpha.", FinishReason: "stop"}}
+	svc := NewAnswerService(&forbiddenAnswerRetrieval{t}, nil, conversations, &fakeReadableDocuments{},
+		WithAgentEngine(engine), WithHistoryCompactor(compactor))
+	ctx := callerContext(uuid.New())
+
+	answerID, err := svc.StartAnswerStream(ctx,
+		agentConversationAnswerRequest("follow-up", conversationID, false))
+	if err != nil {
+		t.Fatalf("StartAnswerStream: %v", err)
+	}
+	events := collectAnswerEvents(t, ctx, svc, answerID)
+
+	if len(events) < 2 {
+		t.Fatalf("events = %+v, want the compaction progress first", events)
+	}
+	for i, event := range events[:2] {
+		progress, ok := event.Data.(types.AnswerProgressEvent)
+		if event.Type != types.AnswerEventProgress || !ok {
+			t.Fatalf("event %d = %+v, want a progress Answer Event", i, event)
+		}
+		if progress.Step != compaction[i].Step || progress.Status != compaction[i].Status {
+			t.Errorf("event %d = %+v, want %+v", i, progress, compaction[i])
+		}
+	}
+	if engine.calls != 1 || engine.gotHistory == nil || engine.gotHistory.Summary != "earlier summary" {
+		t.Errorf("agent Begin = %d calls with history %+v, want the compacted history", engine.calls, engine.gotHistory)
 	}
 }
 

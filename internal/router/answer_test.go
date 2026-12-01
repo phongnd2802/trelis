@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -286,7 +287,7 @@ func TestAnInternalAnswerFailureIs500(t *testing.T) {
 	}
 }
 
-func TestAChatProviderRejectionOnAStreamedAnswerIsJSON502(t *testing.T) {
+func TestAChatProviderRejectionOnAStreamedAnswerEndsWithItsRoleMessage(t *testing.T) {
 	p := modeltest.NewFakeProvider(t)
 	p.FailNext(modeltest.ChatCompletions, http.StatusUnauthorized, 1)
 	c, err := chat.NewChat("models.chat", config.ChatRole{
@@ -305,21 +306,32 @@ func TestAChatProviderRejectionOnAStreamedAnswerIsJSON502(t *testing.T) {
 	rec := postAnswerWithAccept(t, h, `{"query":"who won?"}`,
 		"text/event-stream", "Bearer trelis_alice")
 
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("POST /answer with Accept: text/event-stream = %d %s, want 502", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer with Accept: text/event-stream = %d %s, want an opened stream", rec.Code, rec.Body)
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("Content-Type = %q, want the JSON error, not an SSE stream", ct)
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type = %q, want the SSE stream", ct)
 	}
-	if rec.Header().Get("X-Accel-Buffering") != "" {
-		t.Error("the rejection carries SSE headers, want none")
+	frames := parseSSEFrames(t, rec.Body.String())
+	var events []string
+	for _, frame := range frames {
+		events = append(events, frame.event)
 	}
-	e := decode(t, rec)
-	if e.Success || e.Error == nil || e.Error.Code != int(apperrors.ErrModelProvider) {
-		t.Fatalf("body = %s, want the provider-rejection error envelope", rec.Body)
+	want := []string{"started", "progress", "progress", "error"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("events = %v, want %v:\n%s", events, want, rec.Body)
 	}
-	if want := "the chat model provider rejected the call (HTTP 401)"; e.Error.Message != want {
-		t.Errorf("message = %q, want %q", e.Error.Message, want)
+	if started := eventPayload[types.AnswerProgressEvent](t, frames[1]); started.Step != types.AnswerProgressStepGenerate ||
+		started.Status != types.AnswerProgressStatusStarted {
+		t.Errorf("progress started = %+v, want generate started", started)
+	}
+	if failed := eventPayload[types.AnswerProgressEvent](t, frames[2]); failed.Step != types.AnswerProgressStepGenerate ||
+		failed.Status != types.AnswerProgressStatusFailed || failed.Detail != nil {
+		t.Errorf("progress finished = %+v, want generate failed with no detail", failed)
+	}
+	failure := eventPayload[types.AnswerErrorEvent](t, frames[3])
+	if want := "the chat model provider rejected the call (HTTP 401)"; failure.Message != want {
+		t.Errorf("message = %q, want %q", failure.Message, want)
 	}
 	if strings.Contains(rec.Body.String(), "modeltest") {
 		t.Errorf("body = %s, want no provider error body", rec.Body)

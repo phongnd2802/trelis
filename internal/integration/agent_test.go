@@ -290,3 +290,121 @@ func TestAgentAnswerNeverSurfacesAnotherPrincipalsRestrictedDocument(t *testing.
 		}
 	}
 }
+
+// TestStreamedAgentAnswerReportsThinkAroundEachChatCall is the end-to-end
+// case for an Agent Answer's progress: each chat call reports think around
+// the tool events it asked for, and the answer still streams after them.
+func TestStreamedAgentAnswerReportsThinkAroundEachChatCall(t *testing.T) {
+	tr := start(t)
+	alice := tr.principalKey(t, "alice")
+
+	documentID := tr.upload(t, alice, "thue.md",
+		"# Thuế\n\nThuế TNCN là thuế thu nhập cá nhân. Mức giảm trừ gia cảnh là mười một triệu đồng mỗi tháng.\n")
+	if got := tr.waitForIngest(t, alice, documentID); got.ParseStatus != "completed" {
+		t.Fatalf("Document parse_status = %q (%q), want completed", got.ParseStatus, got.ParseError)
+	}
+	const query = "Thuế TNCN là gì?"
+	tr.provider.Script(modeltest.HasTool("chunk_search"),
+		modeltest.Call("chunk_search", `{"query":"Thuế TNCN"}`),
+		modeltest.Text("Thuế TNCN là thuế thu nhập cá nhân [1]."),
+	)
+
+	resp := tr.streamAnswer(t, context.Background(), alice, map[string]any{
+		"query":            query,
+		"mode":             "agent",
+		"top_k":            5,
+		"retrieval_config": map[string]any{"techniques": []string{"bm25"}},
+	})
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /answer mode agent as a stream = %d %s, want 200", resp.StatusCode, body)
+	}
+	frames := collectAnswerStream(t, resp.Body)
+
+	var (
+		events        []string
+		thinks        []streamProgressPayload
+		searches      []streamProgressPayload
+		toolCallIndex = -1
+		toolResultAt  = -1
+		firstSearchAt = -1
+		firstTokenAt  = -1
+		firstCitation = -1
+		doneAt        = -1
+	)
+	for i, frame := range frames {
+		events = append(events, frame.Event)
+		switch frame.Event {
+		case "progress":
+			progress := decodeFrame[streamProgressPayload](t, frame)
+			if progress.Step == "think" {
+				thinks = append(thinks, progress)
+			}
+			if progress.Step == "search" {
+				searches = append(searches, progress)
+				if firstSearchAt < 0 {
+					firstSearchAt = i
+				}
+			}
+		case "tool_call":
+			toolCallIndex = i
+		case "tool_result":
+			toolResultAt = i
+		case "token":
+			if firstTokenAt < 0 {
+				firstTokenAt = i
+			}
+		case "citation":
+			if firstCitation < 0 {
+				firstCitation = i
+			}
+		case "done":
+			doneAt = i
+		}
+	}
+	if frames[0].Event != "started" || frames[len(frames)-1].Event != "done" {
+		t.Fatalf("events = %v, want started first and done last", events)
+	}
+	if toolCallIndex < 0 || toolResultAt < 0 {
+		t.Fatalf("events = %v, want the tool call and its result", events)
+	}
+	if toolCallIndex > toolResultAt {
+		t.Errorf("tool_call at %d after tool_result at %d, want the call first", toolCallIndex, toolResultAt)
+	}
+	if len(thinks) != 4 {
+		t.Fatalf("think progress = %+v, want think around each of the two chat calls", thinks)
+	}
+	for i, event := range thinks {
+		wantStatus := "started"
+		if i%2 == 1 {
+			wantStatus = "finished"
+		}
+		if event.Status != wantStatus {
+			t.Errorf("think %d = %+v, want %s", i, event, wantStatus)
+		}
+		wantStep := float64(i/2 + 1)
+		if event.Detail["step"] != wantStep {
+			t.Errorf("think %s detail.step = %v, want %v", event.Status, event.Detail["step"], wantStep)
+		}
+	}
+	// chunk_search runs the shared retrieval service, so it reports a search
+	// progress Answer Event between the tool call and its result.
+	if len(searches) != 2 {
+		t.Errorf("search progress = %+v, want started and finished inside chunk_search", searches)
+	}
+	if firstSearchAt < toolCallIndex || firstSearchAt > toolResultAt {
+		t.Errorf("search progress at %d, want it between the tool call at %d and its result at %d",
+			firstSearchAt, toolCallIndex, toolResultAt)
+	}
+	if firstTokenAt < 0 || firstCitation < 0 || doneAt < 0 {
+		t.Fatalf("events = %v, want token, citation and done", events)
+	}
+	if thinks[3].Status != "finished" || firstTokenAt < toolResultAt {
+		t.Errorf("token at %d, want it after the last think and the tool result", firstTokenAt)
+	}
+	if firstCitation < firstTokenAt || doneAt <= firstCitation {
+		t.Errorf("token at %d, citation at %d, done at %d; want token then citation then done",
+			firstTokenAt, firstCitation, doneAt)
+	}
+}

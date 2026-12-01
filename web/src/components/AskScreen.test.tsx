@@ -805,24 +805,22 @@ describe('AskScreen', () => {
     expect(screen.getByText(/See \[/)).toBeInTheDocument();
   });
 
-  it('shows the message of a JSON failure before the stream starts', async () => {
+  it('shows a provider rejection that arrives as an error event', async () => {
+    const stream = sseResponse();
     const fetchMock = stubApiFetch((url) =>
-      url === '/api/answer'
-        ? Promise.resolve(
-            jsonResponse(
-              {
-                success: false,
-                error: { code: 1006, message: 'model provider rejected the call' },
-              },
-              502,
-            ),
-          )
-        : undefined,
+      url === '/api/answer' ? Promise.resolve(stream.response) : undefined,
     );
     const user = userEvent.setup();
     renderAsk();
 
     await ask(user);
+    await waitFor(() => expect(answerCalls(fetchMock)).toHaveLength(1));
+
+    await act(async () => {
+      stream.send(
+        sseFrame('error', { message: 'model provider rejected the call' }, 2),
+      );
+    });
 
     expect(
       await screen.findByText(

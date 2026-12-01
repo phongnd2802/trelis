@@ -90,6 +90,39 @@ func NewRetrievalService(documents interfaces.DocumentRepository, chunks interfa
 	return s
 }
 
+// CheckConfig validates req and returns the service-unavailable error a real
+// run would answer when a model role its config names is not configured,
+// without searching anything or calling a model. Retrieve calls it first, and
+// a streamed answer calls it before opening its stream, so those failures are
+// the same JSON error as the JSON answer's instead of an event.
+func (s *retrievalService) CheckConfig(req *types.RetrievalRequest) error {
+	if err := req.Validate(); err != nil {
+		return apperrors.NewValidationError(err.Error())
+	}
+	techniques := req.RetrievalConfig.Techniques
+	if slices.Contains(techniques, types.RetrievalTechniqueDense) && s.embedder == nil {
+		return apperrors.NewServiceUnavailableError(
+			"dense retrieval needs models.embedding to be configured")
+	}
+	if req.RetrievalConfig.RewritesQuery() && s.chat == nil {
+		return apperrors.NewServiceUnavailableError(
+			"query rewrite needs models.chat to be configured")
+	}
+	if req.RetrievalConfig.DecomposesQuery() && s.chat == nil {
+		return apperrors.NewServiceUnavailableError(
+			"query decomposition needs models.chat to be configured")
+	}
+	if req.RetrievalConfig.UsesHyDE() && s.chat == nil {
+		return apperrors.NewServiceUnavailableError(
+			"HyDE needs models.chat to be configured")
+	}
+	if req.RetrievalConfig.Reranks() && s.reranker == nil {
+		return apperrors.NewServiceUnavailableError(
+			"rerank needs models.rerank to be configured")
+	}
+	return nil
+}
+
 // Retrieve validates req, resolves the caller's readable Documents and runs
 // every candidate Retrieval Technique req names over them. One technique
 // answers with its own score and rank; several run concurrently and their
@@ -113,13 +146,8 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	if err != nil {
 		return nil, err
 	}
-	if err := req.Validate(); err != nil {
-		return nil, apperrors.NewValidationError(err.Error())
-	}
-	techniques := req.RetrievalConfig.Techniques
-	if slices.Contains(techniques, types.RetrievalTechniqueDense) && s.embedder == nil {
-		return nil, apperrors.NewServiceUnavailableError(
-			"dense retrieval needs models.embedding to be configured")
+	if err := s.CheckConfig(req); err != nil {
+		return nil, err
 	}
 	candidateTechniques := req.RetrievalConfig.CandidateTechniques()
 	rewriteOn := req.RetrievalConfig.RewritesQuery()
@@ -127,22 +155,6 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 	hydeOn := req.RetrievalConfig.UsesHyDE()
 	rerankOn := req.RetrievalConfig.Reranks()
 	parentChildOn := req.RetrievalConfig.ExpandsParents()
-	if rewriteOn && s.chat == nil {
-		return nil, apperrors.NewServiceUnavailableError(
-			"query rewrite needs models.chat to be configured")
-	}
-	if decomposeOn && s.chat == nil {
-		return nil, apperrors.NewServiceUnavailableError(
-			"query decomposition needs models.chat to be configured")
-	}
-	if hydeOn && s.chat == nil {
-		return nil, apperrors.NewServiceUnavailableError(
-			"HyDE needs models.chat to be configured")
-	}
-	if rerankOn && s.reranker == nil {
-		return nil, apperrors.NewServiceUnavailableError(
-			"rerank needs models.rerank to be configured")
-	}
 	// Non-nil slices keep an empty answer as "results": [] rather than null.
 	result := &types.RetrievalResult{
 		Results: []types.RetrievedChunk{},
@@ -278,9 +290,19 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 			Candidates: &distinct,
 		})
 	}
+	var rerankProgress *types.Progress
 	if rerankOn {
+		rerankProgress = types.StartProgress(ctx, types.AnswerProgressStepRerank, nil)
+		// The step finishes with the Chunks the answer actually keeps after
+		// the cut to top_k, so it is reported at the function's successful
+		// return, once the results are final.
+		defer func() {
+			kept := len(result.Results)
+			rerankProgress.Finish(&types.AnswerProgressDetail{Sources: &kept})
+		}()
 		reranked, step, err := s.rerank(ctx, query, pool)
 		if err != nil {
+			rerankProgress.Fail()
 			return nil, err
 		}
 		result.Trace = append(result.Trace, step)
@@ -298,6 +320,9 @@ func (s *retrievalService) Retrieve(ctx context.Context, req *types.RetrievalReq
 
 	expanded, step, err := s.expandParents(ctx, documentIDs, pool, *req.TopK)
 	if err != nil {
+		if rerankProgress != nil {
+			rerankProgress.Fail()
+		}
 		return nil, err
 	}
 	result.Trace = append(result.Trace, step)
@@ -352,9 +377,11 @@ func (s *retrievalService) chatCall(ctx context.Context, step string, technique 
 func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 	history []types.ConversationTurn, summary string,
 ) (string, types.TraceStep, error) {
+	progress := types.StartProgress(ctx, types.AnswerProgressStepRewriteQuery, nil)
 	reply, step, err := s.chatCall(ctx, types.TraceStepRewriteQuery,
 		types.RetrievalTechniqueQueryRewrite, rewriteTurns(history, query, summary))
 	if err != nil {
+		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("rewrite query: %w", err)
 	}
 	rewritten := query
@@ -364,6 +391,7 @@ func (s *retrievalService) rewriteQuery(ctx context.Context, query string,
 			rewritten = trimmed
 		}
 	}
+	progress.Finish(&types.AnswerProgressDetail{Query: rewritten})
 	step.RewrittenQuery = rewritten
 	return rewritten, step, nil
 }
@@ -383,10 +411,13 @@ func (s *retrievalService) CompactHistory(ctx context.Context,
 	if len(older) == 0 {
 		return compacted, nil
 	}
+	progress := types.StartProgress(ctx, types.AnswerProgressStepCompactHistory, nil)
 	summary, step, err := s.summarizeHistory(ctx, older)
 	if err != nil {
+		progress.Fail()
 		return nil, err
 	}
+	progress.Finish(nil)
 	compacted.Summary = summary
 	compacted.Step = step
 	return compacted, nil
@@ -444,15 +475,19 @@ func splitHistory(history []types.ConversationTurn, budget int) (older, kept []t
 // the original runs while the step still records the call; a provider
 // failure keeps its own error, mapped like the other model calls.
 func (s *retrievalService) decomposeQuery(ctx context.Context, query string) ([]string, types.TraceStep, error) {
+	progress := types.StartProgress(ctx, types.AnswerProgressStepDecomposeQuery, nil)
 	reply, step, err := s.chatCall(ctx, types.TraceStepDecomposeQuery,
 		types.RetrievalTechniqueQueryDecomposition, decomposeTurns(query))
 	if err != nil {
+		progress.Fail()
 		return nil, types.TraceStep{}, fmt.Errorf("decompose query: %w", err)
 	}
 	var subQuestions []string
 	if reply != nil {
 		subQuestions = parseSubQuestions(reply.Content, query)
 	}
+	count := len(subQuestions)
+	progress.Finish(&types.AnswerProgressDetail{SubQuestions: &count})
 	return subQuestions, step, nil
 }
 
@@ -535,13 +570,18 @@ func (s *retrievalService) runTechniques(ctx context.Context, available map[type
 func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID, text string,
 	depth int,
 ) ([]*types.ChunkMatch, []types.TraceStep, error) {
+	technique := string(types.RetrievalTechniqueDense)
+	progress := types.StartProgress(ctx, types.AnswerProgressStepSearch,
+		&types.AnswerProgressDetail{Technique: technique})
 	model := s.embedder.GetModelName()
 	start := time.Now()
 	vectors, err := s.embedder.Embed(ctx, []string{text})
 	if err != nil {
+		progress.Fail()
 		return nil, nil, fmt.Errorf("embed query: %w", err)
 	}
 	if len(vectors) != 1 {
+		progress.Fail()
 		return nil, nil, fmt.Errorf("embedding model returned %d vectors for one query", len(vectors))
 	}
 	steps := []types.TraceStep{{
@@ -554,6 +594,7 @@ func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID
 	start = time.Now()
 	matches, err := s.chunks.SearchDense(ctx, documentIDs, vectors[0], model, depth)
 	if err != nil {
+		progress.Fail()
 		return nil, nil, fmt.Errorf("search dense chunks: %w", err)
 	}
 	candidates := len(matches)
@@ -563,6 +604,8 @@ func (s *retrievalService) runDense(ctx context.Context, documentIDs []uuid.UUID
 		DurationMS: time.Since(start).Milliseconds(),
 		Candidates: &candidates,
 	})
+	sources := len(matches)
+	progress.Finish(&types.AnswerProgressDetail{Technique: technique, Sources: &sources})
 	return matches, steps, nil
 }
 
@@ -593,9 +636,11 @@ func (s *retrievalService) runDenseHyDE(ctx context.Context, documentIDs []uuid.
 func (s *retrievalService) generateHypothetical(ctx context.Context,
 	query string,
 ) (string, types.TraceStep, error) {
+	progress := types.StartProgress(ctx, types.AnswerProgressStepHyDE, nil)
 	reply, step, err := s.chatCall(ctx, types.TraceStepGenerateHypothetical,
 		types.RetrievalTechniqueHyDE, hydeTurns(query))
 	if err != nil {
+		progress.Fail()
 		return "", types.TraceStep{}, fmt.Errorf("generate hypothetical: %w", err)
 	}
 	hypothetical := query
@@ -604,6 +649,7 @@ func (s *retrievalService) generateHypothetical(ctx context.Context,
 			hypothetical = trimmed
 		}
 	}
+	progress.Finish(nil)
 	step.Hypothetical = hypothetical
 	return hypothetical, step, nil
 }
@@ -613,12 +659,18 @@ func (s *retrievalService) generateHypothetical(ctx context.Context,
 func (s *retrievalService) runBM25(ctx context.Context, documentIDs []uuid.UUID, query string,
 	depth int,
 ) ([]*types.ChunkMatch, []types.TraceStep, error) {
+	technique := string(types.RetrievalTechniqueBM25)
+	progress := types.StartProgress(ctx, types.AnswerProgressStepSearch,
+		&types.AnswerProgressDetail{Technique: technique})
 	start := time.Now()
 	matches, err := s.chunks.SearchBM25(ctx, documentIDs, query, depth)
 	if err != nil {
+		progress.Fail()
 		return nil, nil, fmt.Errorf("search bm25 chunks: %w", err)
 	}
 	candidates := len(matches)
+	sources := len(matches)
+	progress.Finish(&types.AnswerProgressDetail{Technique: technique, Sources: &sources})
 	return matches, []types.TraceStep{{
 		Step:       types.TraceStepSearch,
 		Technique:  types.RetrievalTechniqueBM25,

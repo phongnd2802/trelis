@@ -442,34 +442,52 @@ func TestAgentAnswerStreamsItsStepsBeforeTheAnswer(t *testing.T) {
 	for _, frame := range frames {
 		events = append(events, frame.event)
 	}
-	want := []string{"started", "tool_call", "tool_result", "token", "citation", "done"}
+	want := []string{
+		"started",
+		"progress", "progress", "tool_call", "tool_result",
+		"progress", "progress", "token", "citation", "done",
+	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v:\n%s", events, want, rec.Body)
 	}
-	call := eventPayload[types.AnswerToolCallEvent](t, frames[1])
+	firstThink := eventPayload[types.AnswerProgressEvent](t, frames[1])
+	if firstThink.Step != types.AnswerProgressStepThink || firstThink.Status != types.AnswerProgressStatusStarted ||
+		firstThink.Detail == nil || firstThink.Detail.Step != 1 {
+		t.Errorf("progress 1 = %+v, want think started for step 1", firstThink)
+	}
+	if done := eventPayload[types.AnswerProgressEvent](t, frames[2]); done.Step != types.AnswerProgressStepThink ||
+		done.Status != types.AnswerProgressStatusFinished || done.Detail == nil || done.Detail.Step != 1 {
+		t.Errorf("progress 2 = %+v, want think finished keeping step 1", done)
+	}
+	call := eventPayload[types.AnswerToolCallEvent](t, frames[3])
 	if call.Step != 1 || call.CallID != "call_1" || call.Tool != agent.ToolChunkSearch ||
 		string(call.Arguments) != `{"query":"alpha"}` {
 		t.Errorf("tool_call = %+v", call)
 	}
-	result := eventPayload[types.AnswerToolResultEvent](t, frames[2])
+	result := eventPayload[types.AnswerToolResultEvent](t, frames[4])
 	if result.CallID != "call_1" || len(result.Sources) != 1 || result.Sources[0].Marker != 1 ||
 		result.Sources[0].ChunkID != chunkID || result.Error != "" {
 		t.Errorf("tool_result = %+v, want source 1", result)
 	}
-	if token := eventPayload[types.AnswerTokenEvent](t, frames[3]); token.Text != "Alpha [1]." {
+	secondThink := eventPayload[types.AnswerProgressEvent](t, frames[5])
+	if secondThink.Step != types.AnswerProgressStepThink || secondThink.Status != types.AnswerProgressStatusStarted ||
+		secondThink.Detail == nil || secondThink.Detail.Step != 2 {
+		t.Errorf("progress 5 = %+v, want think started for step 2", secondThink)
+	}
+	if token := eventPayload[types.AnswerTokenEvent](t, frames[7]); token.Text != "Alpha [1]." {
 		t.Errorf("token = %q, want the answer as one event", token.Text)
 	}
-	citation := eventPayload[types.AnswerCitationEvent](t, frames[4])
+	citation := eventPayload[types.AnswerCitationEvent](t, frames[8])
 	if citation.Marker != 1 || citation.ChunkID != chunkID || citation.DocumentID != documentID {
 		t.Errorf("citation = %+v", citation)
 	}
-	done := eventPayload[types.AnswerDoneEvent](t, frames[5])
+	done := eventPayload[types.AnswerDoneEvent](t, frames[9])
 	if done.Answer != "Alpha [1]." || done.FinishReason != "stop" {
 		t.Errorf("done = %+v", done)
 	}
 }
 
-func TestAnAgentProviderRejectionOnTheFirstCallIsJSON502(t *testing.T) {
+func TestAnAgentProviderRejectionOnTheFirstCallEndsTheStreamWithItsRoleMessage(t *testing.T) {
 	p := modeltest.NewFakeProvider(t)
 	p.FailNext(modeltest.ChatCompletions, http.StatusUnauthorized, 1)
 	c, err := chat.NewChat("models.chat", config.ChatRole{
@@ -483,15 +501,34 @@ func TestAnAgentProviderRejectionOnTheFirstCallIsJSON502(t *testing.T) {
 
 	rec := postAnswerWithAccept(t, h, `{"query":"who won?","mode":"agent"}`,
 		"text/event-stream", "Bearer trelis_alice")
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("POST /answer = %d %s, want 502", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /answer = %d %s, want an opened stream", rec.Code, rec.Body)
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("Content-Type = %q, want the JSON error, not a stream", ct)
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type = %q, want the SSE stream", ct)
 	}
-	e := decode(t, rec)
-	if e.Success || e.Error == nil || e.Error.Code != int(apperrors.ErrModelProvider) {
-		t.Errorf("body = %s, want the provider-rejection envelope", rec.Body)
+	frames := parseSSEFrames(t, rec.Body.String())
+	var events []string
+	for _, frame := range frames {
+		events = append(events, frame.event)
+	}
+	want := []string{"started", "progress", "progress", "error"}
+	if !slices.Equal(events, want) {
+		t.Fatalf("events = %v, want %v:\n%s", events, want, rec.Body)
+	}
+	think := eventPayload[types.AnswerProgressEvent](t, frames[1])
+	if think.Step != types.AnswerProgressStepThink || think.Status != types.AnswerProgressStatusStarted ||
+		think.Detail == nil || think.Detail.Step != 1 {
+		t.Errorf("progress 1 = %+v, want think started for step 1", think)
+	}
+	if failed := eventPayload[types.AnswerProgressEvent](t, frames[2]); failed.Step != types.AnswerProgressStepThink ||
+		failed.Status != types.AnswerProgressStatusFailed ||
+		failed.Detail == nil || failed.Detail.Step != 1 {
+		t.Errorf("progress 2 = %+v, want think failed keeping step 1", failed)
+	}
+	failure := eventPayload[types.AnswerErrorEvent](t, frames[3])
+	if want := "the chat model provider rejected the call (HTTP 401)"; failure.Message != want {
+		t.Errorf("message = %q, want %q", failure.Message, want)
 	}
 	if strings.Contains(rec.Body.String(), "modeltest") {
 		t.Errorf("body = %s, want no provider error body", rec.Body)
@@ -532,11 +569,20 @@ func TestAnAgentFailureAfterTheFirstCallEndsTheStreamWithTheGenericError(t *test
 	for _, frame := range frames {
 		events = append(events, frame.event)
 	}
-	want := []string{"started", "tool_call", "tool_result", "error"}
+	want := []string{
+		"started",
+		"progress", "progress", "tool_call", "tool_result",
+		"progress", "progress", "error",
+	}
 	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v:\n%s", events, want, rec.Body)
 	}
-	failure := eventPayload[types.AnswerErrorEvent](t, frames[3])
+	if failed := eventPayload[types.AnswerProgressEvent](t, frames[6]); failed.Step != types.AnswerProgressStepThink ||
+		failed.Status != types.AnswerProgressStatusFailed ||
+		failed.Detail == nil || failed.Detail.Step != 2 {
+		t.Errorf("progress 6 = %+v, want think failed keeping step 2", failed)
+	}
+	failure := eventPayload[types.AnswerErrorEvent](t, frames[7])
 	if failure.Message == "" || strings.Contains(failure.Message, "provider failed") {
 		t.Errorf("error event = %+v, want the generic message without the cause", failure)
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/phongnd2802/trelis/internal/application/repository"
 	"github.com/phongnd2802/trelis/internal/application/service"
 	apperrors "github.com/phongnd2802/trelis/internal/errors"
 	"github.com/phongnd2802/trelis/internal/handler"
@@ -197,6 +198,69 @@ func TestAnswerStreamPreGenerationErrorsAreJSON(t *testing.T) {
 				t.Errorf("body = %s, want the %d error envelope", rec.Body, tc.wantCode)
 			}
 		})
+	}
+}
+
+func TestAStreamedAnswerWithAMissingRetrievalRoleIsJSONBeforeTheStream(t *testing.T) {
+	svc := service.NewAnswerService(
+		&stubRetrieval{checkErr: apperrors.NewServiceUnavailableError(
+			"rerank needs models.rerank to be configured")},
+		&stubStreamGenerator{}, nil, nil)
+	rec := postAnswerWithAccept(t, newAnswerRouter(svc),
+		`{"query":"who won?","retrieval_config":{"techniques":["bm25","rerank"]}}`,
+		"text/event-stream", "Bearer trelis_alice")
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /answer = %d %s, want 503", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want the JSON error, not an SSE stream", ct)
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "" {
+		t.Error("the config error carries SSE headers, want none")
+	}
+	e := decode(t, rec)
+	if e.Success || e.Error == nil || e.Error.Code != int(apperrors.ErrServiceUnavailable) ||
+		!strings.Contains(e.Error.Message, "models.rerank") {
+		t.Errorf("body = %s, want the service-unavailable error naming models.rerank", rec.Body)
+	}
+}
+
+func TestAStreamedAnswerWithoutAKeyIsJSON401(t *testing.T) {
+	rec := postAnswerWithAccept(t, newAnswerRouter(&stubAnswer{}),
+		`{"query":"who won?"}`, "text/event-stream", "")
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /answer without a key = %d %s, want 401", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want the JSON error, not an SSE stream", ct)
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "" {
+		t.Error("the 401 carries SSE headers, want none")
+	}
+}
+
+func TestAStreamedAnswerForAnUnknownConversationIsJSON404(t *testing.T) {
+	conversations := &stubAnswerConversations{getErr: repository.ErrConversationNotFound}
+	svc := service.NewAnswerService(&stubRetrieval{}, &stubStreamGenerator{}, conversations,
+		&stubReadableDocuments{})
+	rec := postAnswerWithAccept(t, newAnswerRouter(svc),
+		`{"query":"follow-up","conversation_id":"`+uuid.NewString()+`"}`,
+		"text/event-stream", "Bearer trelis_alice")
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /answer = %d %s, want 404", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want the JSON error, not an SSE stream", ct)
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "" {
+		t.Error("the 404 carries SSE headers, want none")
+	}
+	e := decode(t, rec)
+	if e.Success || e.Error == nil || e.Error.Code != int(apperrors.ErrNotFound) {
+		t.Errorf("body = %s, want the not-found error envelope", rec.Body)
 	}
 }
 
