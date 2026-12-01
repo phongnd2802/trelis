@@ -45,6 +45,7 @@ EMBEDDING_BODY = (
 STREAM_CHUNKS = (
     b'data: {"choices": [{"delta": {"content": "Hel"}}]}\n\n',
     b'data: {"choices": [{"delta": {"content": "lo"}}]}\n\n',
+    b'data: {"choices": [{"delta": {}}], "usage": {"prompt_tokens": 5, "total_tokens": 9}}\n\n',
     b"data: [DONE]\n\n",
 )
 FAILURE_BODY = b'{"error": {"message": "provider exploded"}}'
@@ -92,6 +93,8 @@ class FakeUpstreamHandler(BaseHTTPRequestHandler):
         )
         if b"upstream-failure" in body:
             self._send(500, "application/json", FAILURE_BODY)
+        elif b"no-usage" in body:
+            self._send(200, "application/json", b'{"object": "list", "data": []}')
         elif b"rate-limited" in body:
             self._send(
                 429,
@@ -648,6 +651,119 @@ def test_passthrough_forwards_and_saves_nothing(tmp_path, upstream):
     assert response.headers["x-request-id"] == "req-1"
     assert len(upstream.requests) == 1
     assert fixture_files(fixtures) == []
+
+
+def test_passthrough_appends_the_answer_usage_to_the_usage_log(tmp_path, upstream):
+    usage_log = tmp_path / "usage.jsonl"
+    body = b'{"model": "embedding-model", "input": ["alpha"]}'
+    config = ProxyConfig(
+        ProxyMode.PASSTHROUGH,
+        tmp_path / "fixtures",
+        {"embedding": upstream.url},
+        usage_log=usage_log,
+    )
+
+    with RunningProxy(config) as proxy:
+        response = post(proxy.base_url, "embedding", "/embeddings", body)
+
+    assert response.status_code == 200
+    [line] = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert line == {
+        "role": "embedding",
+        "model": "embedding-model",
+        "prompt_tokens": 7,
+        "total_tokens": 7,
+    }
+
+
+def test_a_replayed_call_appends_its_recorded_usage(tmp_path, upstream):
+    fixtures = tmp_path / "fixtures"
+    body = b'{"model": "embedding-model", "input": ["alpha"]}'
+    with RunningProxy(
+        ProxyConfig(ProxyMode.RECORD, fixtures, {"embedding": upstream.url})
+    ) as proxy:
+        post(proxy.base_url, "embedding", "/embeddings", body)
+    usage_log = tmp_path / "usage.jsonl"
+
+    with RunningProxy(ProxyConfig(ProxyMode.REPLAY, fixtures, usage_log=usage_log)) as proxy:
+        response = post(proxy.base_url, "embedding", "/embeddings", body)
+
+    assert response.content == EMBEDDING_BODY
+    [line] = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert line["role"] == "embedding"
+    assert line["model"] == "embedding-model"
+    assert (line["prompt_tokens"], line["total_tokens"]) == (7, 7)
+
+
+def test_a_streamed_answer_appends_the_usage_from_its_final_event(tmp_path, upstream):
+    usage_log = tmp_path / "usage.jsonl"
+    body = b'{"model": "chat-model", "messages": [{"role": "user", "content": "hi"}]}'
+    config = ProxyConfig(
+        ProxyMode.RECORD,
+        tmp_path / "fixtures",
+        {"chat": upstream.url},
+        usage_log=usage_log,
+    )
+
+    with RunningProxy(config) as proxy:
+        response = post(proxy.base_url, "chat", "/chat/completions", body)
+
+    assert response.status_code == 200
+    [line] = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert line == {
+        "role": "chat",
+        "model": "chat-model",
+        "prompt_tokens": 5,
+        "total_tokens": 9,
+    }
+
+
+def test_the_fake_embedding_role_appends_its_usage(tmp_path):
+    usage_log = tmp_path / "usage.jsonl"
+    config = ProxyConfig(
+        ProxyMode.REPLAY,
+        tmp_path / "fixtures",
+        fakes={"embedding"},
+        usage_log=usage_log,
+    )
+
+    with RunningProxy(config) as proxy:
+        response = post(
+            proxy.base_url,
+            "embedding",
+            "/embeddings",
+            b'{"model": "fake-model", "input": ["alpha beta"]}',
+        )
+
+    assert response.status_code == 200
+    [line] = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert line == {
+        "role": "embedding",
+        "model": "fake-model",
+        "prompt_tokens": 2,
+        "total_tokens": 2,
+    }
+
+
+def test_a_response_without_usage_writes_nulls_to_the_usage_log(tmp_path, upstream):
+    usage_log = tmp_path / "usage.jsonl"
+    config = ProxyConfig(
+        ProxyMode.PASSTHROUGH,
+        tmp_path / "fixtures",
+        {"embedding": upstream.url},
+        usage_log=usage_log,
+    )
+
+    with RunningProxy(config) as proxy:
+        post(proxy.base_url, "embedding", "/embeddings", b'{"model": "m", "input": ["no-usage"]}')
+
+    [line] = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert line == {
+        "role": "embedding",
+        "model": "m",
+        "prompt_tokens": None,
+        "total_tokens": None,
+    }
 
 
 def test_unknown_role_is_404_and_other_methods_are_405(tmp_path, upstream):

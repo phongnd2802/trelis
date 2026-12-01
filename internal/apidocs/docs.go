@@ -2133,7 +2133,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version and the model behind each configured role. It never carries a base URL, API key or price.",
+                "description": "Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version, the model behind each configured role and the effective chunking configuration. It never carries a base URL, API key or price.",
                 "produces": [
                     "application/json"
                 ],
@@ -2506,6 +2506,26 @@ const docTemplate = `{
                 "start_offset": {
                     "description": "StartOffset is the first rune of the Document's Markdown in Content",
                     "type": "integer"
+                }
+            }
+        },
+        "types.ChunkingInfo": {
+            "type": "object",
+            "properties": {
+                "chunk_overlap": {
+                    "type": "integer"
+                },
+                "chunk_size": {
+                    "type": "integer"
+                },
+                "parent_child": {
+                    "type": "boolean"
+                },
+                "parent_chunk_size": {
+                    "type": "integer"
+                },
+                "strategy": {
+                    "type": "string"
                 }
             }
         },
@@ -3308,6 +3328,9 @@ const docTemplate = `{
         "types.VersionInfo": {
             "type": "object",
             "properties": {
+                "chunking": {
+                    "$ref": "#/definitions/types.ChunkingInfo"
+                },
                 "models": {
                     "type": "object",
                     "additionalProperties": {

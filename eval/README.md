@@ -5,10 +5,12 @@ A separate Python program that measures Trelis from the outside
 a running Trelis through the public HTTP API, asking each question as that
 Golden question's Principal (or the run's default Principal), with that
 Principal's API key, so every run exercises the same path a real client takes.
-The Python harness never imports Go code, reads Postgres or calls the admin
-CLI; `scripts/eval-access-setup.sh` is the one operator step that does, to
-create the adversarial set's Principals, Groups and keys. Results are
-versioned files, not server state.
+The Python harness never imports Go code or reads Postgres; measurement goes
+through the public HTTP API. Two setup layers run scripts and the admin CLI:
+`scripts/eval-access-setup.sh` creates the adversarial set's Principals,
+Groups and keys, and the isolated-instance module (`trelis_eval/instance.py`,
+#272) creates a throwaway Trelis and its `eval` Principal for a chunking
+ablation. Results are versioned files, not server state, as ADR-0001 says.
 
 The harness fetches the MultiHop-RAG Benchmark Corpus, ingests a subset as
 Documents, waits for ingest to finish, reads and writes Golden Sets, and
@@ -283,7 +285,7 @@ agent:bm25+dense`; the agent config writes `agent-bm25+dense.jsonl` and scores
 Recall over every source its tools returned instead of the ranked metrics.
 [docs/metrics.md](docs/metrics.md#recall-over-every-source-recallall) defines
 that metric and the agent row. A null query is still asked and graded; it just
-has no retrieval metric. The results file (schema 4) records the shared judge
+has no retrieval metric. The results file (schema 5) records the shared judge
 model or null, the Grader names, each Grader's major and each Judge Fingerprint, and the summary line adds each Grader's mean and counts.
 
 To record and replay the judge too, point its base URL at the proxy: pass
@@ -313,7 +315,7 @@ its SHA-256 is checked against the header before any request. `--out` is a
 directory: each output keeps its input's file name, and differs from it only in
 the re-run Grades and a header note (`regraded_at`, `regraded_from`, the
 original file's digest `regraded_from_sha256`, and the judge model). A regrade
-writes schema 4 with the current Judge Fingerprints even when the source run
+writes schema 5 with the current Judge Fingerprints even when the source run
 predates the server identity; its `server` is then null, because its questions
 were asked before the server was recorded. Because the note keeps that digest,
 `report --labels` accepts a label file made from the run before it was
@@ -475,7 +477,7 @@ uv run --project eval trelis-eval calibrate store \
   --labels eval/labels/<name>.jsonl
 ```
 
-A schema-4 answer run records each Judge Spec's Judge Fingerprint, so the entry uses
+A schema-4 or later answer run records each Judge Spec's Judge Fingerprint, so the entry uses
 it directly. An older run is attributed to the current Judge Spec only when its
 `judge_model` and recorded Grader major equal the Judge Spec's; that entry is marked
 `inferred: true`. If either differs, the command refuses that Grader and names
@@ -641,9 +643,12 @@ and a worked dense-baseline example.
 ## Re-run a baseline
 
 `scripts/eval-stack.sh` replaces `make dev` for an Ablation Run. It builds
-Trelis from the checkout and starts it on `:8080` against the dev database,
-with the embedding role routed through the proxy, and keeps both running in
-the background. Add `--rerank` to route the rerank role too, so a
+Trelis from the checkout and starts it against the dev database, with the
+embedding role routed through the proxy, and keeps both running in the
+background. The script waits on `EVAL_TRELIS_URL` (default
+`http://localhost:8080`) and keeps its pids, logs, built binary and
+`usage.jsonl` under `EVAL_STATE_DIR` (default `.scratch/eval-stack`), so two
+stacks do not collide. Add `--rerank` to route the rerank role too, so a
 `bm25+dense+rerank` run records and replays its rerank calls as well:
 
 For an answer run, add `--chat` to route Trelis's chat role (answers,
@@ -685,10 +690,19 @@ scripts/eval-stack.sh down
 ```
 
 `up` prints the `export TRELIS_EVAL_MODEL_MODE=<mode>` line to use: `record`
-with `up record`, `replay` with `up replay`. The run must record the mode it
+with `up record`, `replay` with `up replay`, `passthrough` with
+`up passthrough`. The run must record the mode it
 actually used, because the report shows latency only for `live` and
 `passthrough` runs. The command above uses the replay stack; pass
 `--model-mode record` (or export it) for the recording run.
+
+`up` takes `record`, `replay` or `passthrough`. `passthrough` forwards every
+call to the provider and stores nothing, for a run whose latency or token
+usage you want to measure directly; it needs the same provider keys as
+`record`. `proxy-restart <mode> [--rerank] [--chat] [--judge]` stops only the
+proxy and starts it again on the same address in another mode, leaving Trelis
+up: the chunking ablation ingests with `passthrough`, then switches to
+`record` or `replay` for its query embeddings.
 
 The script exports `.local/models.env` when it exists, so the keys above can
 live there instead. Unlike `make dev`, where the file overrides the
@@ -698,24 +712,134 @@ environment, a variable already in the environment wins here. Without
 would reach the provider unrecorded.
 
 Before it starts the proxy or Trelis, `up` prints one line per routed role
-(embedding, and rerank with `--rerank`) with the model Trelis will send and
-how many fixtures already answer that role and model. The model comes from
-`TRELIS_MODELS_<ROLE>_MODEL` when set, otherwise the role's `model:` under
-`models:` in `config/trelis.yaml`, and `model: unknown` when neither names
-one. In record mode it warns when a role has fixtures but none for that
-model, because every call for the new model will then be paid; in replay
-mode it warns that every call will instead miss as a missing fixture. The
-same summary is available on its own with
+(embedding, and rerank, chat or judge when their flags are given) with the
+model Trelis will send and how many fixtures already answer that role and
+model. The model comes from `TRELIS_MODELS_<ROLE>_MODEL` when set, otherwise
+the role's `model:` under `models:` in `config/trelis.yaml`, and
+`model: unknown` when neither names one. In record and passthrough modes it
+warns when a role has fixtures but none for that model, because every call for
+the new model will then be paid; in replay mode it warns that every call will
+instead miss as a missing fixture. The same summary is available on its own
+with
 `uv run --project eval trelis-eval proxy fixtures --fixtures eval/fixtures/models`.
+
+The proxy appends one JSON line per answered call to
+`$EVAL_STATE_DIR/usage.jsonl`, with the role, model, `prompt_tokens` and
+`total_tokens`. Upstream, replayed and fake calls all count; a response
+without usage writes nulls. `trelis-eval chunking-ablation` sums it per
+variant to report the ingest's embedding tokens and cost.
 
 The stratified-500 corpus in the dev database belongs to the Principal
 `eval`, so the run needs one of its keys (`admin key create eval`, see
 above). Stop `make dev` first: the script refuses to start while something
-serves `:8080`. A replay run reproduces a recorded run's metrics exactly, and
+serves `EVAL_TRELIS_URL` (default `:8080`). A replay run reproduces a recorded
+run's metrics exactly, and
 its `dense/embed_query` step drops to a few milliseconds, so compare latency
 only between runs that made, or replayed, the same model calls.
 `eval/baselines/README.md` lists the kept reference rows and the command for
 each.
+
+## Run a chunking ablation
+
+`trelis-eval chunking-ablation` varies the chunking configuration, which lives
+in Trelis's config rather than in a request. For each variant it starts a
+throwaway Trelis, ingests the whole MultiHop-RAG Benchmark Corpus, runs one
+Retrieval Ablation Run per `--config` against it, and tears the instance down.
+The corpus is uploaded by the instance's `eval` Principal with itself on each
+Access List.
+
+```sh
+uv run --project eval trelis-eval chunking-ablation \
+  --variants eval/chunking-variants.yaml \
+  --golden-set eval/data/multihop-rag/strat500-golden.jsonl \
+  --config bm25 --config dense --config bm25+dense \
+  --model-mode record \
+  --out eval/runs/chunking-20261202
+```
+
+The variants file is a YAML list; every `chunking` key becomes
+`TRELIS_CHUNKING_<KEY_UPPER>`, and booleans are written as `true`/`false`:
+
+```yaml
+- name: tok512
+  chunking:
+    chunk_size: 512
+    chunk_overlap: 80
+- name: tok256
+  chunking:
+    chunk_size: 256
+    chunk_overlap: 40
+- name: parent
+  chunking:
+    chunk_size: 512
+    parent_child: true
+    parent_chunk_size: 2048
+```
+
+The whole file is validated before the first instance starts: a name must
+match `^[a-z0-9_]+$` (it becomes the instance name `chunk_<name>`), names must
+be unique, and `chunking` must be a non-empty mapping of scalar values. Any
+other key is passed through; a key the server does not know is ignored by the
+server, and the run header records what the server actually loaded from
+`GET /version`, never what the variants file asked for.
+
+The output has one directory per variant:
+
+```
+OUT/<variant>/manifest.jsonl     source_id -> document_id for every Corpus Document
+OUT/<variant>/<config>.jsonl     one Ablation Run, with variant and server chunking in the header
+```
+
+Render the matrix from every variant's files; it groups rows by variant and
+adds a Variant column whenever the variant names or chunking configs differ.
+The config appears in the cell only when the configs differ, so two variants
+that land on the same effective config are still told apart by name:
+
+```sh
+uv run --project eval trelis-eval report \
+  eval/runs/chunking-20261202/*/{bm25,dense,bm25+dense}.jsonl \
+  --out-dir eval/runs/chunking-20261202
+```
+
+A variant fails if any Document fails, errors or times out during ingest, or
+if any config aborts; the command prints `variant: failed ... reason=...` and
+still runs the next variant. The exit code is 1 if any variant failed. The
+instance is torn down after each variant, success or failure; `--keep` (one
+variant only) leaves it up and prints how to create another key and how to
+tear it down, without printing the key it already made.
+
+Ingest always uses the proxy in `passthrough` mode, because every Document
+must be embedded: those calls are paid even with `--model-mode replay`.
+`--model-mode` applies to the rest of the run, so query embeddings replay or
+record as usual. Pass `--chat` to route the chat role through the proxy too:
+a config using `query_rewrite`, `query_decomposition` or `hyde` needs it to
+record or replay those calls, and `--rerank` adds the rerank role. The proxy
+appends every
+answered call's role, model,
+`prompt_tokens` and `total_tokens` to the instance's `usage.jsonl`, and the
+summary prices the ingest's embedding calls from `eval/prices.toml` with
+`input_per_million`. Add the embedding model to that table with its input
+price and `output_per_million = 0` (embeddings have no output tokens) to get
+a cost; without an entry the line says `cost=unpriced` and still prints the
+token count.
+
+**Cost and time estimate.** The corpus is 609 Documents and about 17,000
+Chunks per variant, so one variant embeds about 8.7 million runes at the
+default 512-rune Chunks — a few million input tokens, depending on the
+language. At an illustrative $0.02 per million input tokens that is roughly
+$0.04–$0.18, but your provider's price is the one that counts. Ingesting the
+Documents dominates wall-clock time: budget tens of minutes per variant.
+These are estimates, not measurements; the command prints the actual
+embedding token count for each variant.
+
+The isolated-instance module (`eval/src/trelis_eval/instance.py`) keeps the
+corpus out of the lifecycle, so the OHR-Bench harness (#221) can pass its own
+Documents and reuse the same start, Principal, proxy-switch and teardown
+steps. It starts from an empty database by default; #221 can pass
+`fresh=False` to reuse an existing one. The
+harness doc's boundary still holds: measurement goes only through the public
+HTTP API; only this setup layer runs scripts and the admin CLI, as ADR-0001
+allows for setup.
 
 ## Smoke eval and regression gate
 

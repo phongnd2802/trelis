@@ -501,7 +501,7 @@ def downgrade_to_v2(path):
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     for record in records:
         record["schema_version"] = 2
-    for name in ("server", "server_end", "response_models", "invalid_reason"):
+    for name in ("server", "server_end", "response_models", "invalid_reason", "variant"):
         records[0].pop(name, None)
     path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
 

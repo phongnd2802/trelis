@@ -1557,7 +1557,11 @@ def test_proxy_fixtures_rejects_a_mode(tmp_path, capsys):
 
 @pytest.mark.parametrize(
     "options",
-    [["--fake", "embedding"], ["--fake-dimensions", "16"]],
+    [
+        ["--fake", "embedding"],
+        ["--fake-dimensions", "16"],
+        ["--usage-log", "usage.jsonl"],
+    ],
 )
 def test_proxy_fixtures_rejects_fake_options(tmp_path, capsys, options):
     code = main(["proxy", *options, "fixtures", "--fixtures", str(tmp_path)])
@@ -2268,6 +2272,7 @@ def test_calibrate_store_refuses_an_unattributable_run(tmp_path, monkeypatch, ca
         line["schema_version"] = 3
     lines[0]["judge_model"] = "another-judge"
     del lines[0]["grader_fingerprints"]
+    del lines[0]["variant"]
     results.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
     header = json.loads(labels_out.read_text(encoding="utf-8").splitlines()[0])
     header["run"]["sha256"] = file_sha256(results)
@@ -2572,7 +2577,7 @@ def test_answer_regrade_rewrites_the_grades_and_notes_the_original_file(
     assert "Faithfulness" in markdown
 
 
-def test_answer_regrade_writes_a_version_four_file_with_the_current_fingerprints(
+def test_answer_regrade_writes_a_version_five_file_with_the_current_fingerprints(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TRELIS_API_KEY", "test-key")
@@ -2590,6 +2595,7 @@ def test_answer_regrade_writes_a_version_four_file_with_the_current_fingerprints
     for line in lines:
         line["schema_version"] = 3
     del lines[0]["grader_fingerprints"]
+    del lines[0]["variant"]
     run_path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
     install_judge(
         monkeypatch,
@@ -2609,7 +2615,7 @@ def test_answer_regrade_writes_a_version_four_file_with_the_current_fingerprints
 
     assert code == 0
     header = json_lines(tmp_path / "regraded" / run_path.name)[0]
-    assert header["schema_version"] == 4
+    assert header["schema_version"] == 5
     assert header["grader_fingerprints"] == {
         "faithfulness": default_judge_specs()["faithfulness"].fingerprint
     }

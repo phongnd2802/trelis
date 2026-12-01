@@ -40,6 +40,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ._fields import non_negative_int
+
 SCHEMA_VERSION = 1
 """The fixture document layout this build reads and writes."""
 
@@ -241,6 +243,81 @@ def _request_model(request: Any) -> str | None:
         if isinstance(model, str):
             return model
     return None
+
+
+def _json_document(payload: bytes) -> Any:
+    """Decode one JSON payload, or return None when it is not JSON."""
+    try:
+        return json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _usage_from_document(document: Any) -> tuple[int | None, int | None]:
+    """Read ``prompt_tokens`` and ``total_tokens`` from one JSON answer."""
+    if not isinstance(document, dict):
+        return None, None
+    usage = document.get("usage")
+    if not isinstance(usage, dict):
+        return None, None
+    return non_negative_int(usage.get("prompt_tokens")), non_negative_int(usage.get("total_tokens"))
+
+
+def usage_from_payload(payload: bytes) -> tuple[int | None, int | None]:
+    """Read a response's token usage from a JSON or SSE body.
+
+    An SSE answer's final data event carries the usage; a non-SSE body is a
+    single JSON document. A response with no usage (an error, a rerank answer,
+    or a fake role that omitted it) yields nulls.
+    """
+    document = _json_document(payload)
+    if document is not None:
+        return _usage_from_document(document)
+    tokens: tuple[int | None, int | None] = (None, None)
+    for line in payload.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        data = line[len(b"data:") :].strip()
+        if not data or data == b"[DONE]":
+            continue
+        event = _json_document(data)
+        if event is not None:
+            found = _usage_from_document(event)
+            if found != (None, None):
+                tokens = found
+    return tokens
+
+
+class UsageLog:
+    """Append one JSON line per answered model call, for per-variant cost."""
+
+    def __init__(self, path: Path | None):
+        self.path = None if path is None else Path(path)
+        self._lock = threading.Lock()
+
+    def record(self, role: str, model: str | None, payload: bytes) -> None:
+        """Append one call's usage; a response without usage writes nulls."""
+        if self.path is None:
+            return
+        prompt_tokens, total_tokens = usage_from_payload(payload)
+        line = json.dumps(
+            {
+                "role": role,
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "total_tokens": total_tokens,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock, self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError as exc:
+            # The answer already reached Trelis; a missing usage line must not
+            # fail a model call that was paid for.
+            print(f"proxy: cannot append usage to {self.path}: {exc}", file=sys.stderr)
 
 
 def fake_embedding_vector(text: str, dimensions: int) -> list[float]:
@@ -454,12 +531,15 @@ class ProxyConfig:
     upstreams: dict[str, str] = field(default_factory=dict)
     fakes: frozenset[str] = frozenset()
     fake_dimensions: int = DEFAULT_FAKE_DIMENSIONS
+    usage_log: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", ProxyMode(self.mode))
         object.__setattr__(self, "fixtures_dir", Path(self.fixtures_dir))
         object.__setattr__(self, "upstreams", dict(self.upstreams))
         object.__setattr__(self, "fakes", parse_fakes(tuple(self.fakes)))
+        if self.usage_log is not None:
+            object.__setattr__(self, "usage_log", Path(self.usage_log))
         overlap = self.fakes & set(self.upstreams)
         if overlap:
             role = sorted(overlap)[0]
@@ -565,7 +645,9 @@ def serve(
     owns_client = client is None
     if client is None:
         client = httpx.Client(timeout=UPSTREAM_TIMEOUT)
-    return _ProxyServer((host, port), config, store, client, owns_client)
+    return _ProxyServer(
+        (host, port), config, store, client, owns_client, UsageLog(config.usage_log)
+    )
 
 
 def _error(message: str, kind: str) -> dict[str, Any]:
@@ -598,6 +680,7 @@ class _ProxyServer(ThreadingHTTPServer):
         store: FixtureStore,
         client: httpx.Client,
         owns_client: bool,
+        usage: UsageLog,
     ):
         # socketserver calls server_close() when the bind fails, before
         # __init__ returns, so server_close must find every attribute.
@@ -605,6 +688,7 @@ class _ProxyServer(ThreadingHTTPServer):
         self.store = store
         self.client = client
         self.owns_client = owns_client
+        self.usage = usage
         super().__init__(address, _ProxyHandler)
 
     def server_close(self) -> None:
@@ -667,7 +751,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._send_json(500, _error(str(exc), "fixture_error"))
                 return
             if fixture is not None:
-                self._send_fixture(fixture)
+                self._send_fixture(fixture, request)
                 return
         if config.mode is ProxyMode.REPLAY:
             self._replay_miss(role, path, key, request)
@@ -720,14 +804,17 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 ),
             )
             return
-        self._send_json(
-            200,
-            fake_embeddings_body(
-                inputs,
-                _request_model(request),
-                self.server.config.fake_dimensions,
-            ),
+        body = fake_embeddings_body(
+            inputs,
+            _request_model(request),
+            self.server.config.fake_dimensions,
         )
+        self.server.usage.record(
+            "embedding",
+            _request_model(request),
+            json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        )
+        self._send_json(200, body)
 
     def _body_length(self) -> int:
         """The request body's length, refusing framing the proxy cannot read."""
@@ -785,8 +872,13 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             {"error": {"message": message, "type": "replay_miss", "key": key}},
         )
 
-    def _send_fixture(self, fixture: Fixture) -> None:
+    def _send_fixture(self, fixture: Fixture, request: Any) -> None:
         response = fixture.response
+        self.server.usage.record(
+            fixture.role,
+            _request_model(request),
+            b"".join(response.chunks),
+        )
         if response.stream:
             self.send_response(response.status)
             self.send_header("Content-Type", response.content_type)
@@ -818,7 +910,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 "POST", url, content=body, headers=self._upstream_headers()
             ) as response:
                 if not 200 <= response.status_code < 300:
-                    self._relay_error(response)
+                    self._relay_error(response, role, request)
                 elif _is_stream(request, response.headers.get("Content-Type", "")):
                     self._relay_stream(response, key, role, path, request, save=save)
                 else:
@@ -841,9 +933,10 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         headers["Accept-Encoding"] = "identity"
         return headers
 
-    def _relay_error(self, response: httpx.Response) -> None:
+    def _relay_error(self, response: httpx.Response, role: str, request: Any) -> None:
         """Pass a non-2xx answer back with every header a retry may read."""
         payload = b"".join(response.iter_bytes())
+        self.server.usage.record(role, _request_model(request), payload)
         self._send_answer(response.status_code, _relayed_headers(response), payload)
 
     def _relay_body(
@@ -857,6 +950,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         save: bool,
     ) -> None:
         payload = b"".join(response.iter_bytes())
+        self.server.usage.record(role, _request_model(request), payload)
         if save:
             self._save_answer(
                 key,
@@ -914,6 +1008,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 self._end_chunks()
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+        self.server.usage.record(role, _request_model(request), b"".join(chunks))
         if save:
             self._save_answer(
                 key,

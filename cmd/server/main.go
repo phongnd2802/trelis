@@ -476,7 +476,7 @@ func run(configPath string, args []string) (err error) {
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
 	toolApprovals := handler.NewToolApprovalHandler(toolApprovalService)
 	mcpServers := handler.NewMCPServerHandler(mcpServerService)
-	version := handler.NewVersionHandler(buildinfo.Describe(cfg.Models, registry))
+	version := handler.NewVersionHandler(buildinfo.Describe(cfg.Models, registry, cfg.Chunking))
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},

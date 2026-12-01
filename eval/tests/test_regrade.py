@@ -318,7 +318,7 @@ def test_a_regraded_version_3_file_keeps_the_server_and_response_models(tmp_path
     assert header["server_end"] == changed
 
 
-def test_regrading_a_version_2_run_writes_a_version_4_file_without_a_server(tmp_path):
+def test_regrading_a_version_2_run_writes_a_version_5_file_without_a_server(tmp_path):
     question = scored_question(
         citations=(citation(1),),
         retrieved=(retrieved_record("chunk-1"),),
@@ -335,6 +335,7 @@ def test_regrading_a_version_2_run_writes_a_version_4_file_without_a_server(tmp_
         "response_models",
         "invalid_reason",
         "grader_fingerprints",
+        "variant",
     ):
         records[0].pop(name, None)
     input_path.write_text(
@@ -361,7 +362,7 @@ def test_regrading_a_version_2_run_writes_a_version_4_file_without_a_server(tmp_
         "faithfulness": default_judge_specs()["faithfulness"].fingerprint
     }
     output = json_lines(output_path)
-    assert {record["schema_version"] for record in output} == {4}
+    assert {record["schema_version"] for record in output} == {5}
     assert output[0]["server"] is None
     assert output[0]["response_models"] == {}
     assert "server_end" not in output[0]

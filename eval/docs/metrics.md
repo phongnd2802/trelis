@@ -316,7 +316,7 @@ it; any field change does. `eval/tests/test_judge_specs.py` pins each committed
 Grades are no longer comparable, or updates the pin because they still are.
 
 An answer run builds one judge client per distinct Judge Spec model and sends
-that Judge Spec's params. A schema-4 answer header records each judge-based Grader's
+that Judge Spec's params. A schema-4 or later answer header records each judge-based Grader's
 Judge Fingerprint; `answer regrade` records the current Judge Spec's Judge
 Fingerprint for every Grader it re-runs and keeps an older one for a Grader it
 did not.
@@ -454,8 +454,9 @@ config, including every Prompt Version behind a differing Prompt Set Version:
 e4f5a6b (bm25). Prompt Set Version: 11111111 (dense), 22222222 (bm25).
 Prompts: answer 1a2b3c4d (dense), 9f8e7d6c (bm25). Models: chat gpt-4o-mini
 (dense), gpt-4o (bm25).` `unknown` counts as a value, so mixing an older file
-with a version-3 or version-4 one shows the banner; matching runs show no
-banner. A role's
+with a version-3 or later one shows the banner; matching runs show no
+banner. A difference only in variant names or the effective chunking config
+appears as the Variant column, not in this banner. A role's
 response models are compared only across the runs that recorded it, so a
 retrieval run that made no chat call does not make a banner against an answer
 run on the same server.
@@ -700,12 +701,12 @@ alone do not change the exit
 code, but they are visible in the summary line (including the first recorded
 error message) and the results file.
 
-## JSONL schema, version 4
+## JSONL schema, version 5
 
 One Ablation Run writes one file at
 `<out-dir>/<run-id>/<config-name>.jsonl`; an agent config's `:` becomes `-`,
 so `agent:bm25+dense` writes `agent-bm25+dense.jsonl`. Every line is one JSON
-object, no blank lines, and every line carries `"schema_version": 4` and a
+object, no blank lines, and every line carries `"schema_version": 5` and a
 `"type"`:
 
 1. one `run` header;
@@ -715,18 +716,21 @@ object, no blank lines, and every line carries `"schema_version": 4` and a
 `trelis-eval` writes the file and `load_ablation_run` reads it. The reader
 validates the schema version, the record types and their order, and the field
 types, so a later ticket can build reports on the file without guessing. It
-accepts schema versions 1, 2, 3 and 4. A
+accepts schema versions 1, 2, 3, 4 and 5. A
 version-1 file has no `kind`, `mode`, `model_mode`, `judge_model`, `graders`,
 answer fields or summary `grades`; the reader loads it as a retrieval run
 whose model mode is `unknown`. The four files in `eval/baselines/` are version 1, and
 `trelis-eval report` keeps reading them. A version-1 or version-2 header must
 not carry `server`, `server_end`, `response_models` or `invalid_reason`, and a
-version-3 or version-4 header must carry `server` and `response_models`. A
-version-3 header's `server` must be present; a version-4 answer run may carry
-`server: null` only when it also carries `regraded_from`, because its questions
-were asked before the server was recorded. A non-regraded version-4 run needs a
-non-null `server`. A version-4 answer header also carries
-`grader_fingerprints`; versions 1–3 must not carry it.
+version-3, version-4 or version-5 header must carry `server` and
+`response_models`. A version-3 header's `server` must be present; a version-4
+or version-5 answer run may carry `server: null` only when it also carries
+`regraded_from`, because its questions were asked before the server was
+recorded. A non-regraded version-4 or version-5 run needs a non-null
+`server`. A version-4 or version-5 answer header also carries
+`grader_fingerprints`; versions 1–3 must not carry it. A version-5 header also
+carries `variant` (`null` for an ordinary run); versions 1–4 must not carry
+it.
 
 The header carries the SHA-256 of the Golden Set and manifest so a results
 file can be tied to the exact inputs. `kind` is `retrieval` for a file written
@@ -787,7 +791,8 @@ consistent with the no-content rule above. The query-stage fields were
 additive within version 2: a version-2 file written before them still loads,
 but a harness older than that change rejects a file whose trace carries one of
 them. `response_model` belongs to version 3, beside the header's server
-identity; `grader_fingerprints` belongs to version 4. The Golden Set's optional
+identity; `grader_fingerprints` belongs to version 4; `variant` belongs to
+version 5, beside the `chunking` object `GET /version` now returns. The Golden Set's optional
 `forbidden` field and the
 question and summary `leakage` objects are additive in the same way: a
 question without either is exactly as before, and a version-2 file written
@@ -801,13 +806,13 @@ summary line that carries `leakage` as an unknown field.
 A retrieval run:
 
 ```json
-{"schema_version": 4, "type": "run", "kind": "retrieval", "mode": "pipeline", "model_mode": "live", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "server": {"revision": "a1b2c3d", "prompt_set": "11111111", "prompts": {"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"}, "models": {"chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"}, "embedding": {"model": "text-embedding-3-small"}}}, "response_models": {}}
+{"schema_version": 5, "type": "run", "kind": "retrieval", "mode": "pipeline", "model_mode": "live", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "server": {"revision": "a1b2c3d", "prompt_set": "11111111", "prompts": {"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"}, "models": {"chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"}, "embedding": {"model": "text-embedding-3-small"}}, "chunking": {"strategy": "auto", "chunk_size": 512, "chunk_overlap": 80, "parent_child": false, "parent_chunk_size": 2048}}, "response_models": {}, "variant": null}
 ```
 
 An answer run adds `judge_model`, `graders` and `grader_fingerprints`:
 
 ```json
-{"schema_version": 4, "type": "run", "kind": "answer", "mode": "pipeline", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "server": {"revision": "a1b2c3d", "prompt_set": "11111111", "prompts": {"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"}, "models": {"chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"}, "embedding": {"model": "text-embedding-3-small"}}}, "response_models": {"chat": ["gpt-4o-2024-08-06"]}, "judge_model": "qwen3.8-flash", "graders": ["correctness"], "grader_versions": {"correctness": 1}, "grader_fingerprints": {"correctness": "3e55440d64d3"}}
+{"schema_version": 5, "type": "run", "kind": "answer", "mode": "pipeline", "model_mode": "replay", "run_id": "20260101T000000Z", "config": {"name": "dense", "techniques": ["dense"]}, "top_k": 10, "concurrency": 1, "golden_set": {"path": "eval/data/multihop-rag/subset-golden.jsonl", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "questions": 500}, "manifest": {"path": "eval/data/multihop-rag/manifest.jsonl", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}, "base_url": "http://localhost:8080", "harness_version": "0.1.0", "started_at": "2026-01-01T00:00:00+00:00", "server": {"revision": "a1b2c3d", "prompt_set": "11111111", "prompts": {"answer": "1a2b3c4d", "rewrite": "5e6f7a8b"}, "models": {"chat": {"model": "gpt-4o-mini", "protocol": "openai_completions"}, "embedding": {"model": "text-embedding-3-small"}}, "chunking": {"strategy": "auto", "chunk_size": 512, "chunk_overlap": 80, "parent_child": false, "parent_chunk_size": 2048}}, "response_models": {"chat": ["gpt-4o-2024-08-06"]}, "variant": null, "judge_model": "qwen3.8-flash", "graders": ["correctness"], "grader_versions": {"correctness": 1}, "grader_fingerprints": {"correctness": "3e55440d64d3"}}
 ```
 
 An Agent Answer run is the same header with `"mode": "agent"` and
@@ -823,7 +828,7 @@ as version 1 for each recorded Grader. `answer regrade` writes the major of
 each Grader it re-ran and keeps the stored major for the ones it did not.
 
 `grader_fingerprints` maps each judge-based Grader to its Judge Spec's 12-hex
-Judge Fingerprint. It is required on a version-4 answer run and may be empty, and a
+Judge Fingerprint. It is required on a version-4 or version-5 answer run and may be empty, and a
 regrade may leave out a Grader it copied through without re-running. A run
 written before schema 4 has none; the report can still attribute such a run to
 a fingerprint when its `judge_model` and recorded major match the current Judge Spec,
@@ -832,14 +837,21 @@ judge Grader used, or `null` when they used more than one; each Grader's model
 is in its Judge Spec.
 
 `server` is the data object `GET /version` returned when the run started, kept
-as returned: the code revision, the Prompt Set Version, every Prompt Version
-and each configured model role's model and protocol. It never carries a base
+as returned: the code revision, the Prompt Set Version, every Prompt Version,
+each configured model role's model and protocol, and the effective chunking
+configuration (`strategy`, `chunk_size`, `chunk_overlap`, `parent_child`,
+`parent_chunk_size`). It never carries a base
 URL or key. `response_models` maps a role to the sorted, distinct models the
 provider named in that run's chat-call trace steps: `generate`, `agent_step`,
 `rewrite_query`, `decompose_query`, `generate_hypothetical` and
 `compact_history` are `chat`, and any other step that names a response model is
 `other`. A step that names none contributes nothing, and a skipped or errored
-question contributes nothing.
+question contributes nothing. `variant` names the chunking variant the file
+measured, or is `null`; the report groups rows by variant and shows a Variant
+column when the runs' variant names or `chunking` objects differ. A cell
+shows the effective config only when the configs differ, so two variants with
+the same effective config are still told apart by name; an ordinary run beside
+variants shows its known `server.chunking` config.
 
 A run asks for `/version` immediately before its first question and again
 right after its last. A start call that fails raises and writes nothing. A
@@ -851,7 +863,7 @@ identity. An end call that fails keeps the finished run, with `invalid_reason`
 naming the status instead of a change (`server could not be confirmed at the
 end: HTTP 503 (code 1000)`) and no `server_end`. `trelis-eval report` refuses
 an invalid run with its reason and the gate fails it; `answer regrade` and
-`calibrate label` still read it. A regrade writes schema 4 with the current
+`calibrate label` still read it. A regrade writes schema 5 with the current
 `grader_fingerprints` even when the source run predates the server identity: its
 questions were asked before the server was recorded, so `server` is null, and
 the report shows the same `unknown` server columns as for an older file. A run
@@ -862,7 +874,7 @@ shape it can still load as.
 ### `question` — retrieval, scored
 
 ```json
-{"schema_version": 4, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha", "https://example.com/beta"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.82, "scores": {"dense": 0.82}}, {"chunk_id": "33333333-3333-3333-3333-333333333333", "document_id": "44444444-4444-4444-4444-444444444444", "source_id": null, "score": 0.77, "scores": {"dense": 0.77}}, {"chunk_id": "55555555-5555-5555-5555-555555555555", "document_id": "66666666-6666-6666-6666-666666666666", "source_id": "https://example.com/beta", "score": 0.71, "scores": {"dense": 0.71}}], "trace": [{"step": "embed_query", "technique": "dense", "duration_ms": 3, "model": "text-embedding-3-small"}, {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 3}], "metrics": {"recall@5": 1.0, "recall@10": 1.0, "mrr": 1.0, "ndcg@10": 0.9197207891481876}, "latency_ms": 12.4}
+{"schema_version": 5, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha", "https://example.com/beta"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.82, "scores": {"dense": 0.82}}, {"chunk_id": "33333333-3333-3333-3333-333333333333", "document_id": "44444444-4444-4444-4444-444444444444", "source_id": null, "score": 0.77, "scores": {"dense": 0.77}}, {"chunk_id": "55555555-5555-5555-5555-555555555555", "document_id": "66666666-6666-6666-6666-666666666666", "source_id": "https://example.com/beta", "score": 0.71, "scores": {"dense": 0.71}}], "trace": [{"step": "embed_query", "technique": "dense", "duration_ms": 3, "model": "text-embedding-3-small"}, {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 3}], "metrics": {"recall@5": 1.0, "recall@10": 1.0, "mrr": 1.0, "ndcg@10": 0.9197207891481876}, "latency_ms": 12.4}
 ```
 
 The unmapped Chunk at rank 2 stays in the ranked list as `null` and occupies a
@@ -897,14 +909,14 @@ question:
 ### `question` — answer, scored
 
 ```json
-{"schema_version": 4, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.82, "scores": {"dense": 0.82}}], "trace": [{"step": "embed_query", "technique": "dense", "duration_ms": 3, "model": "text-embedding-3-small"}, {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 1}, {"step": "generate", "technique": null, "duration_ms": 900, "model": "chat-model", "response_model": "gpt-4o-2024-08-06"}], "metrics": {"recall@5": 1.0, "recall@10": 1.0, "mrr": 1.0, "ndcg@10": 1.0}, "latency_ms": 1004.2, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
+{"schema_version": 5, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.82, "scores": {"dense": 0.82}}], "trace": [{"step": "embed_query", "technique": "dense", "duration_ms": 3, "model": "text-embedding-3-small"}, {"step": "search", "technique": "dense", "duration_ms": 6, "candidates": 1}, {"step": "generate", "technique": null, "duration_ms": 900, "model": "chat-model", "response_model": "gpt-4o-2024-08-06"}], "metrics": {"recall@5": 1.0, "recall@10": 1.0, "mrr": 1.0, "ndcg@10": 1.0}, "latency_ms": 1004.2, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
 ```
 
 An Agent Answer question records only Recall over all sources, and its trace
 names each tool call:
 
 ```json
-{"schema_version": 4, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha", "https://example.com/beta"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.0, "scores": {}}], "trace": [{"step": "agent_step", "technique": null, "duration_ms": 900, "model": "chat-model"}, {"step": "tool_call", "technique": null, "duration_ms": 40, "tool": "chunk_search"}, {"step": "agent_step", "technique": null, "duration_ms": 700, "model": "chat-model"}], "metrics": {"recall@all": 0.5}, "latency_ms": 1700.0, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
+{"schema_version": 5, "type": "question", "id": "mhr-0000", "slices": ["comparison_query", "hops-2"], "status": "scored", "evidence": ["https://example.com/alpha", "https://example.com/beta"], "retrieved": [{"chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222", "source_id": "https://example.com/alpha", "score": 0.0, "scores": {}}], "trace": [{"step": "agent_step", "technique": null, "duration_ms": 900, "model": "chat-model"}, {"step": "tool_call", "technique": null, "duration_ms": 40, "tool": "chunk_search"}, {"step": "agent_step", "technique": null, "duration_ms": 700, "model": "chat-model"}], "metrics": {"recall@all": 0.5}, "latency_ms": 1700.0, "answer": "The Alpha Mission launched in 2024 [1].", "citations": [{"marker": 1, "chunk_id": "11111111-1111-1111-1111-111111111111", "document_id": "22222222-2222-2222-2222-222222222222"}], "finish_reason": "stop", "usage": {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240}, "grades": {"correctness": {"score": 1.0, "rationale": "normalized match", "status": "ok"}}}
 ```
 
 A `grader_error` entry carries `"score": null`, the reason in `rationale` and
@@ -927,11 +939,11 @@ object on its record, whether it is scored, skipped or an error:
 ### `question` — skipped and error
 
 ```json
-{"schema_version": 4, "type": "question", "id": "mhr-0002", "slices": ["null_query", "hops-0"], "status": "skipped", "evidence": [], "retrieved": [], "trace": [], "metrics": null, "latency_ms": 0.0}
+{"schema_version": 5, "type": "question", "id": "mhr-0002", "slices": ["null_query", "hops-0"], "status": "skipped", "evidence": [], "retrieved": [], "trace": [], "metrics": null, "latency_ms": 0.0}
 ```
 
 ```json
-{"schema_version": 4, "type": "question", "id": "mhr-0003", "slices": ["temporal_query", "hops-1"], "status": "error", "evidence": ["https://example.com/delta"], "retrieved": [], "trace": [], "metrics": null, "latency_ms": 5.2, "error": "HTTP 500 (code 1000): internal server error"}
+{"schema_version": 5, "type": "question", "id": "mhr-0003", "slices": ["temporal_query", "hops-1"], "status": "error", "evidence": ["https://example.com/delta"], "retrieved": [], "trace": [], "metrics": null, "latency_ms": 5.2, "error": "HTTP 500 (code 1000): internal server error"}
 ```
 
 `metrics` is an object for a scored retrieval question, and may be `null` for
@@ -946,7 +958,7 @@ those five fields.
 ### `summary`
 
 ```json
-{"schema_version": 4, "type": "summary", "metrics": {"recall@5": 0.9975, "recall@10": 1.0, "mrr": 0.9932, "ndcg@10": 0.9411}, "counts": {"scored": 497, "skipped": 3, "error": 0}, "latency_ms": {"p50": 11.8, "p95": 34.2}, "grades": {"correctness": {"mean": 0.72, "ok": 8, "grader_error": 1, "not_applicable": 0}}, "finished_at": "2026-01-01T00:10:00+00:00"}
+{"schema_version": 5, "type": "summary", "metrics": {"recall@5": 0.9975, "recall@10": 1.0, "mrr": 0.9932, "ndcg@10": 0.9411}, "counts": {"scored": 497, "skipped": 3, "error": 0}, "latency_ms": {"p50": 11.8, "p95": 34.2}, "grades": {"correctness": {"mean": 0.72, "ok": 8, "grader_error": 1, "not_applicable": 0}}, "finished_at": "2026-01-01T00:10:00+00:00"}
 ```
 
 An agent run's summary `metrics` object carries only `recall@all`, for example
@@ -1072,7 +1084,7 @@ The same key replaces its old entry; other entries stay. The file is written
 in `(grader, major, fingerprint, labels sha256)` order, so two stores of the
 same inputs differ only in `recorded_at`.
 
-The fingerprint comes from a schema-4 run's `grader_fingerprints`. An older
+The fingerprint comes from a schema-4 or later run's `grader_fingerprints`. An older
 run has none, so the command attributes it to the current Judge Spec only when the
 run's `judge_model` equals the Judge Spec's model **and** its recorded Grader major
 equals the Judge Spec's major; that entry is marked `"inferred": true`. If either

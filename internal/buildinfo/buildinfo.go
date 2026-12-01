@@ -17,16 +17,23 @@ import (
 var Revision = "unknown"
 
 // Describe returns the version information the service answers GET /version
-// with: Revision, the registry's Prompt Versions and one entry per configured
-// model role. An unconfigured role is left out, and a role's base URL, key and
-// price never appear.
-func Describe(models config.Models, registry *prompts.Registry) types.VersionInfo {
+// with: Revision, the registry's Prompt Versions, one entry per configured
+// model role and the effective chunking configuration. An unconfigured role is
+// left out, and a role's base URL, key and price never appear.
+func Describe(models config.Models, registry *prompts.Registry, chunking config.Chunking) types.VersionInfo {
 	names := registry.Names()
 	info := types.VersionInfo{
 		Revision:  Revision,
 		PromptSet: registry.SetVersion(),
 		Prompts:   make(map[string]string, len(names)),
 		Models:    make(map[string]types.ModelInfo),
+		Chunking: types.ChunkingInfo{
+			Strategy:        chunking.Strategy,
+			ChunkSize:       chunking.ChunkSize,
+			ChunkOverlap:    chunking.ChunkOverlap,
+			ParentChild:     chunking.ParentChild,
+			ParentChunkSize: chunking.ParentChunkSize,
+		},
 	}
 	for _, name := range names {
 		info.Prompts[name] = registry.Version(name)

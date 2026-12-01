@@ -70,9 +70,13 @@ from .metrics import (
     reciprocal_rank,
 )
 
-SCHEMA_VERSION = 4
-SERVER_SCHEMAS = (3, 4)
+SCHEMA_VERSION = 5
+SERVER_SCHEMAS = (3, 4, 5)
 """The schemas whose header records the server identity."""
+GRADER_FINGERPRINTS_SINCE = 4
+"""The first schema whose answer header records grader_fingerprints."""
+REGRADED_ANSWER_SINCE = 4
+"""The first schema that may carry a regraded answer with a null server."""
 
 RESPONSE_MODEL_ROLES = {
     "generate": "chat",
@@ -477,6 +481,9 @@ class AblationRun:
     server_end: ServerVersion | None = None
     # Role to sorted distinct response model values seen in the run's traces.
     response_models: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # The chunking variant this run measured; None for an ordinary run and for
+    # a file written before schema 5.
+    variant: str | None = None
     # Why the run cannot be compared with another one; None when it can.
     invalid_reason: str | None = None
 
@@ -1286,6 +1293,7 @@ class _RunHeader:
     server: ServerVersion | None
     server_end: ServerVersion | None
     response_models: dict[str, tuple[str, ...]]
+    variant: str | None
     invalid_reason: str | None
     regraded_at: str | None = None
     regraded_from: str | None = None
@@ -1368,6 +1376,7 @@ def _run_record(run_file: AblationRunFile, version: int) -> dict[str, Any]:
         record["response_models"] = {
             role: list(models) for role, models in sorted(run.response_models.items())
         }
+        record["variant"] = run.variant
         if run.server_end is not None:
             record["server_end"] = run.server_end.raw
         if run.invalid_reason is not None:
@@ -1589,6 +1598,7 @@ def load_ablation_run(path: str | Path) -> AblationRunFile:
             server=header.server,
             server_end=header.server_end,
             response_models=header.response_models,
+            variant=header.variant,
             invalid_reason=header.invalid_reason,
         ),
         sha256=file_sha256(path),
@@ -1610,9 +1620,9 @@ def _decode_line(path: Path, number: int, raw_line: str) -> tuple[str, dict[str,
     if not isinstance(value, dict):
         raise ValueError(f"{where}: expected a JSON object")
     version = value.get("schema_version")
-    if version not in (1, 2, 3, SCHEMA_VERSION):
+    if version not in (1, 2, 3, 4, SCHEMA_VERSION):
         raise ValueError(
-            f"{where}: schema_version must be 1, 2, 3 or {SCHEMA_VERSION}, got {version!r}"
+            f"{where}: schema_version must be 1, 2, 3, 4 or {SCHEMA_VERSION}, got {version!r}"
         )
     return where, value
 
@@ -1649,6 +1659,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             "server",
             "server_end",
             "response_models",
+            "variant",
             "invalid_reason",
         },
         where,
@@ -1663,8 +1674,10 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         raise ValueError(f"{where}: a version-1 run must not carry 'model_mode'")
     if version == 1 and "grader_versions" in value:
         raise ValueError(f"{where}: a version-1 run must not carry 'grader_versions'")
-    if version < SCHEMA_VERSION and "grader_fingerprints" in value:
+    if version < GRADER_FINGERPRINTS_SINCE and "grader_fingerprints" in value:
         raise ValueError(f"{where}: a version-{version} run must not carry 'grader_fingerprints'")
+    if version < SCHEMA_VERSION and "variant" in value:
+        raise ValueError(f"{where}: a version-{version} run must not carry 'variant'")
     if version == 1 and (
         "regraded_at" in value or "regraded_from" in value or "regraded_from_sha256" in value
     ):
@@ -1675,7 +1688,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         missing_server_fields = sorted({"server", "response_models"} - set(value))
         if missing_server_fields:
             raise ValueError(
-                f"{where}: a version-{SCHEMA_VERSION} run needs field(s): "
+                f"{where}: a version-{version} run needs field(s): "
                 + ", ".join(repr(name) for name in missing_server_fields)
             )
         server_value = value.get("server")
@@ -1695,6 +1708,9 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
             if "server_end" in value
             else None
         )
+        variant = optional_string_field(value, "variant", where)
+        if variant is not None and not variant.strip():
+            raise ValueError(f"{where}: 'variant' must not be empty")
     else:
         carried = sorted(
             name
@@ -1709,6 +1725,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         server = None
         server_end = None
         response_models = {}
+        variant = None
         invalid_reason = None
     kind = _parse_run_kind(value, where)
     config = _parse_config(value.get("config"), f"{where}: config")
@@ -1733,10 +1750,10 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         if len(set(graders)) != len(graders):
             raise ValueError(f"{where}: 'graders' must not list a Grader twice")
         grader_versions = _parse_grader_versions(value, graders, where)
-        if version == SCHEMA_VERSION:
+        if version >= GRADER_FINGERPRINTS_SINCE:
             if "grader_fingerprints" not in value:
                 raise ValueError(
-                    f"{where}: a version-{SCHEMA_VERSION} answer run needs 'grader_fingerprints'"
+                    f"{where}: a version-{version} answer run needs 'grader_fingerprints'"
                 )
             grader_fingerprints = _parse_grader_fingerprints(value, graders, where)
         else:
@@ -1780,7 +1797,11 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
     if (
         version >= 3
         and server is None
-        and not (version == SCHEMA_VERSION and kind is RunKind.ANSWER and regraded_from is not None)
+        and not (
+            version >= REGRADED_ANSWER_SINCE
+            and kind is RunKind.ANSWER
+            and regraded_from is not None
+        )
     ):
         raise ValueError(
             f"{where}: a version-{version} run needs 'server' unless it is a regraded answer run"
@@ -1810,6 +1831,7 @@ def _parse_run_record(value: dict[str, Any], where: str) -> _RunHeader:
         server=server,
         server_end=server_end,
         response_models=response_models,
+        variant=variant,
         invalid_reason=invalid_reason,
         regraded_at=regraded_at,
         regraded_from=regraded_from,

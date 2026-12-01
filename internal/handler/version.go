@@ -17,11 +17,12 @@ func NewVersionHandler(info types.VersionInfo) *VersionHandler {
 }
 
 // Version answers GET /version with the build revision, the Prompt Set
-// Version, every Prompt Version and the model behind each configured role, in
-// the usual response envelope. It never carries a base URL, key or price.
+// Version, every Prompt Version, the model behind each configured role and
+// the effective chunking configuration, in the usual response envelope. It
+// never carries a base URL, key or price.
 //
 //	@Summary		Get the build version
-//	@Description	Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version and the model behind each configured role. It never carries a base URL, API key or price.
+//	@Description	Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version, the model behind each configured role and the effective chunking configuration. It never carries a base URL, API key or price.
 //	@Tags			system
 //	@Produce		json
 //	@Security		bearerAuth

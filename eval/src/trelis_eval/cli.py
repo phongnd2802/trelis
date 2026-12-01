@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -53,11 +53,13 @@ from .calibration import (
     sample_questions,
     store_calibration,
 )
+from .chunking import ChunkingVariant, load_variants
 from .client import TrelisClient, TrelisError
 from .gate import DEFAULT_MAX_DROP, DEFAULT_METRICS, evaluate_gate, format_gate
 from .golden import GoldenQuestion, GoldenSetError, load_golden_set, write_golden_set
 from .graders import build_graders, default_grader_names, graders_need_judge
 from .ingest import IngestRecord, IngestStatus, ingest, write_manifest
+from .instance import IsolatedInstance, ModelUsage
 from .judge import Judge, JudgeClient
 from .judge_specs import JudgeSpec, default_judge_specs
 from .labelling import label_questions
@@ -75,6 +77,7 @@ from .model_proxy import (
 )
 from .multihop import (
     DATA_REVISION,
+    BenchmarkDocument,
     MultiHopDataError,
     fetch,
     load_corpus,
@@ -323,6 +326,74 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     answer_regrade.set_defaults(handler=_run_answer_regrade)
+
+    chunking = commands.add_parser(
+        "chunking-ablation",
+        help="ingest the Corpus per chunking variant and score each variant",
+        epilog=(
+            "For each variant the command starts an isolated Trelis with its own "
+            "database and Temporal queues, ingests every Benchmark Corpus Document, "
+            "switches the model proxy to --model-mode, and writes one Retrieval "
+            "Ablation Run per --config under OUT/<variant>/. The chunking config in "
+            "each header comes from the server's GET /version, so a key the server "
+            "ignored cannot be misreported. A failed variant is reported and the "
+            "next one still runs; the exit code is 1 when any variant failed."
+        ),
+    )
+    chunking.add_argument(
+        "--variants",
+        type=Path,
+        required=True,
+        help="YAML list of {name, chunking} variants, validated before anything starts",
+    )
+    chunking.add_argument(
+        "--golden-set",
+        type=Path,
+        required=True,
+        help="Golden Set to score against the instance's ingested Corpus",
+    )
+    chunking.add_argument(
+        "--data-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help=f"Benchmark Corpus directory with corpus.json (default: {DEFAULT_DATA_DIR})",
+    )
+    _add_ablation_options(
+        chunking,
+        request_help=("seconds to wait for one POST /retrieve, including Trelis's own model call"),
+        model_modes=(ModelMode.RECORD, ModelMode.REPLAY),
+        config_help="Retrieval Techniques joined with '+' (repeatable; default: dense)",
+        model_mode_help="where query-time model calls come from (default: "
+        "$TRELIS_EVAL_MODEL_MODE); ingest embeddings are always paid",
+    )
+    chunking.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="directory for <variant>/manifest.jsonl and <variant>/<config>.jsonl",
+    )
+    chunking.add_argument(
+        "--ingest-timeout",
+        type=_positive_float,
+        default=1800.0,
+        help="seconds to wait for every Document to finish ingest (default: 1800)",
+    )
+    chunking.add_argument(
+        "--rerank",
+        action="store_true",
+        help="route the rerank role through the proxy too",
+    )
+    chunking.add_argument(
+        "--chat",
+        action="store_true",
+        help="route the chat role through the proxy too (query rewrite, decomposition and HyDE)",
+    )
+    chunking.add_argument(
+        "--keep",
+        action="store_true",
+        help="leave the instance up after its variant for debugging (one variant only)",
+    )
+    chunking.set_defaults(handler=_run_chunking_ablation)
 
     adversarial = commands.add_parser(
         "adversarial", help="set up an adversarial access set and its Leakage probes"
@@ -599,6 +670,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="fixture tree (default: eval/fixtures/models)",
     )
     proxy.add_argument(
+        "--usage-log",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="append one JSON line per answered call with its role, model and token usage",
+    )
+    proxy.add_argument(
         "--listen",
         default="127.0.0.1:4100",
         help="host:port to listen on (default: 127.0.0.1:4100)",
@@ -636,19 +714,44 @@ def _add_run_options(parser: argparse.ArgumentParser, *, request_help: str) -> N
     """Add the Golden Set, config, throughput and output options a run shares."""
     parser.add_argument("--golden", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
+    _add_ablation_options(parser, request_help=request_help)
+    parser.add_argument(
+        "--out-dir", type=Path, default=Path("eval/runs"), help="directory for results files"
+    )
+    parser.add_argument(
+        "--run-id", default=None, help="results directory name (default: UTC timestamp)"
+    )
+    parser.add_argument(
+        "--base-url", default=None, help="Trelis base URL (default: $TRELIS_BASE_URL)"
+    )
+
+
+def _add_ablation_options(
+    parser: argparse.ArgumentParser,
+    *,
+    request_help: str,
+    model_modes: Sequence[ModelMode] = RUN_MODEL_MODES,
+    config_help: str = (
+        "Retrieval Techniques joined with '+' (repeatable; default: dense); prefix "
+        "'agent:' for an Agent Answer (answer run only)"
+    ),
+    model_mode_help: str = (
+        "where model answers come from (default: $TRELIS_EVAL_MODEL_MODE); "
+        "latency is reported only for live and passthrough runs"
+    ),
+) -> None:
+    """Add the config, throughput and model-mode options every ablation shares."""
     parser.add_argument(
         "--config",
         action="append",
         dest="configs",
         metavar="TECHNIQUES",
-        help="Retrieval Techniques joined with '+' (repeatable; default: dense); prefix "
-        "'agent:' for an Agent Answer (answer run only)",
+        help=config_help,
     )
     parser.add_argument(
         "--model-mode",
-        choices=[mode.value for mode in RUN_MODEL_MODES],
-        help="where model answers come from (default: $TRELIS_EVAL_MODEL_MODE); "
-        "latency is reported only for live and passthrough runs",
+        choices=[mode.value for mode in model_modes],
+        help=model_mode_help,
     )
     parser.add_argument(
         "--top-k",
@@ -674,15 +777,6 @@ def _add_run_options(parser: argparse.ArgumentParser, *, request_help: str) -> N
         type=_positive_float,
         default=DEFAULT_REQUEST_TIMEOUT,
         help=request_help,
-    )
-    parser.add_argument(
-        "--out-dir", type=Path, default=Path("eval/runs"), help="directory for results files"
-    )
-    parser.add_argument(
-        "--run-id", default=None, help="results directory name (default: UTC timestamp)"
-    )
-    parser.add_argument(
-        "--base-url", default=None, help="Trelis base URL (default: $TRELIS_BASE_URL)"
     )
 
 
@@ -902,6 +996,319 @@ def _run_answer_regrade(args: argparse.Namespace, transport: httpx.BaseTransport
     for outcome in outcomes:
         print(f"{outcome.config}: regraded {outcome.scored} scored answer(s) -> {outcome.path}")
     return 0
+
+
+@dataclass(frozen=True)
+class _ChunkingPlan:
+    """The validated inputs and options every variant of one invocation shares."""
+
+    variants: tuple[ChunkingVariant, ...]
+    configs: tuple[RetrievalConfig, ...]
+    golden: tuple[GoldenQuestion, ...]
+    golden_set: Path
+    documents: tuple[BenchmarkDocument, ...]
+    out: Path
+    model_mode: ModelMode
+    top_k: int
+    concurrency: int
+    max_consecutive_errors: int
+    request_timeout: float
+    ingest_timeout: float
+    roles: tuple[str, ...]
+    keep: bool
+    prices: PriceTable | None
+
+
+@dataclass
+class _VariantOutcome:
+    """What one chunking variant's ingest and runs measured."""
+
+    name: str
+    ok: bool = False
+    documents: int = 0
+    embedding_tokens: int = 0
+    embedding_cost: float | None = None
+    currency: str | None = None
+    reason: str | None = None
+
+    def apply_embedding_usage(
+        self, usages: Sequence[ModelUsage], prices: PriceTable | None
+    ) -> None:
+        """Sum the ingest's embedding calls and price the same token count."""
+        entries = [entry for entry in usages if entry.role == "embedding"]
+        self.embedding_tokens = sum(_embedding_token_count(entry) for entry in entries)
+        if not entries:
+            self.embedding_cost = 0.0
+            self.currency = prices.currency if prices is not None else None
+            return
+        if prices is None:
+            self.embedding_cost = None
+            return
+        cost = 0.0
+        for entry in entries:
+            price = prices.models.get(entry.model) if entry.model is not None else None
+            if price is None:
+                self.embedding_cost = None
+                self.currency = prices.currency
+                return
+            cost += _embedding_token_count(entry) * price.input_per_million / 1_000_000
+        self.embedding_cost = cost
+        self.currency = prices.currency
+
+
+def _embedding_token_count(entry: ModelUsage) -> int:
+    """The input count used for both the reported tokens and the cost."""
+    return entry.prompt_tokens or entry.total_tokens
+
+
+def _run_chunking_ablation(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
+    """Ingest the Corpus per chunking variant, score each and tear it down."""
+    model_mode = _chunking_model_mode(args)
+    variants = load_variants(args.variants)
+    if args.keep and len(variants) > 1:
+        raise CliError(
+            "--keep needs one variant: every instance serves the same Trelis port, "
+            "so a kept one would block the next"
+        )
+    configs = tuple(_run_configs(args, allow_agent=False))
+    golden = tuple(load_golden_set(args.golden_set))
+    documents = tuple(load_corpus(args.data_dir / "corpus.json"))
+    _check_corpus_evidence(golden, documents)
+    _refuse_existing_chunking_results(args.out, variants, configs)
+    roles = (("rerank",) if args.rerank else ()) + (("chat",) if args.chat else ())
+    plan = _ChunkingPlan(
+        variants=variants,
+        configs=configs,
+        golden=golden,
+        golden_set=args.golden_set,
+        documents=documents,
+        out=args.out,
+        model_mode=model_mode,
+        top_k=args.top_k,
+        concurrency=args.concurrency,
+        max_consecutive_errors=args.max_consecutive_errors,
+        request_timeout=args.request_timeout,
+        ingest_timeout=args.ingest_timeout,
+        roles=roles,
+        keep=args.keep,
+        prices=_prices(None),
+    )
+
+    outcomes = []
+    for variant in plan.variants:
+        outcome = _run_chunking_variant(plan, variant, transport)
+        outcomes.append(outcome)
+        print(_format_variant_outcome(outcome))
+    return 1 if any(not outcome.ok for outcome in outcomes) else 0
+
+
+def _chunking_model_mode(args: argparse.Namespace) -> ModelMode:
+    """Resolve a chunking run's model mode: only record or replay qualify."""
+    mode = _model_mode(args)
+    if mode not in (ModelMode.RECORD, ModelMode.REPLAY):
+        raise CliError(
+            f"chunking-ablation --model-mode must be record or replay, got {mode.value!r}"
+        )
+    return mode
+
+
+def _check_corpus_evidence(
+    golden: Sequence[GoldenQuestion], documents: Sequence[BenchmarkDocument]
+) -> None:
+    """Fail before any instance starts when a Golden question cites no Corpus Document."""
+    source_ids = {document.source_id for document in documents}
+    missing = sorted(
+        {evidence.source_id for question in golden for evidence in question.evidence} - source_ids
+    )
+    if missing:
+        shown = ", ".join(missing[:3])
+        if len(missing) > 3:
+            shown += f" and {len(missing) - 3} more"
+        raise CliError(f"Golden Set cites {len(missing)} source(s) not in corpus.json: {shown}")
+
+
+def _refuse_existing_chunking_results(
+    out: Path, variants: Sequence[ChunkingVariant], configs: Sequence[RetrievalConfig]
+) -> None:
+    """Refuse to replace a results file, like retrieval run does."""
+    paths = [
+        out / variant.name / f"{config.file_stem}.jsonl"
+        for variant in variants
+        for config in configs
+    ]
+    existing = [str(path) for path in paths if path.exists()]
+    if existing:
+        raise CliError(
+            "results file(s) already exist; choose another --out: " + ", ".join(existing)
+        )
+
+
+def _run_chunking_variant(
+    plan: _ChunkingPlan,
+    variant: ChunkingVariant,
+    transport: httpx.BaseTransport | None,
+) -> _VariantOutcome:
+    """Run one variant in its isolated instance, reporting rather than raising."""
+    outcome = _VariantOutcome(name=variant.name)
+    try:
+        out_dir = plan.out / variant.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        instance = IsolatedInstance(
+            name=variant.instance_name,
+            extra_env=variant.env(),
+            keep=plan.keep,
+            roles=plan.roles,
+        )
+        with instance:
+            manifest_path = _ingest_variant(plan, variant, instance, transport, outcome)
+            if manifest_path is None:
+                return outcome
+            failures = _score_variant(plan, variant, instance, manifest_path, transport)
+            if failures:
+                outcome.reason = "; ".join(failures)
+                return outcome
+            outcome.ok = True
+            return outcome
+    except Exception as exc:
+        outcome.reason = _one_line(exc) or type(exc).__name__
+        return outcome
+
+
+def _instance_client(
+    instance: IsolatedInstance,
+    plan: _ChunkingPlan,
+    transport: httpx.BaseTransport | None,
+) -> TrelisClient:
+    """Build the client the ingest and the runs use, once the instance is up."""
+    if not instance.base_url or not instance.api_key:
+        raise CliError("the isolated instance exposed no base URL or API key")
+    return TrelisClient(
+        instance.base_url,
+        instance.api_key,
+        transport=transport,
+        timeout=plan.request_timeout,
+    )
+
+
+def _ingest_variant(
+    plan: _ChunkingPlan,
+    variant: ChunkingVariant,
+    instance: IsolatedInstance,
+    transport: httpx.BaseTransport | None,
+    outcome: _VariantOutcome,
+) -> Path | None:
+    """Ingest the Corpus, write the manifest and read the ingest's usage."""
+    mark = instance.mark()
+    usage_done = False
+    try:
+        with _instance_client(instance, plan, transport) as client:
+            records = ingest(
+                client,
+                plan.documents,
+                principals=("eval",),
+                timeout=plan.ingest_timeout,
+            )
+        manifest_path = plan.out / variant.name / "manifest.jsonl"
+        write_manifest(manifest_path, records)
+        outcome.documents = sum(1 for record in records if record.status is IngestStatus.COMPLETED)
+        outcome.apply_embedding_usage(instance.usage(mark), plan.prices)
+        usage_done = True
+        bad = [
+            record
+            for record in records
+            if record.status in (IngestStatus.FAILED, IngestStatus.ERROR, IngestStatus.TIMEOUT)
+        ]
+        if bad:
+            counts = Counter(record.status.value for record in bad)
+            summary = ", ".join(f"{status}={count}" for status, count in sorted(counts.items()))
+            outcome.reason = f"{len(bad)} Document(s) did not complete ({summary})"
+            return None
+        return manifest_path
+    finally:
+        if not usage_done:
+            try:
+                outcome.apply_embedding_usage(instance.usage(mark), plan.prices)
+            except (OSError, ValueError) as exc:
+                print(
+                    f"variant {variant.name}: cannot read embedding usage: {exc}",
+                    file=sys.stderr,
+                )
+
+
+def _score_variant(
+    plan: _ChunkingPlan,
+    variant: ChunkingVariant,
+    instance: IsolatedInstance,
+    manifest_path: Path,
+    transport: httpx.BaseTransport | None,
+) -> list[str]:
+    """Switch the proxy mode and score every config, returning the aborts."""
+    manifest = load_manifest(manifest_path)
+    golden_ref = GoldenSetRef(
+        path=str(plan.golden_set),
+        sha256=file_sha256(plan.golden_set),
+        questions=len(plan.golden),
+    )
+    manifest_ref = ManifestRef(path=str(manifest_path), sha256=file_sha256(manifest_path))
+    # The proxy restart drops the ingest client's keep-alive sockets, so the
+    # runs open a fresh client against the new proxy.
+    instance.switch_models(plan.model_mode.value)
+    failures = []
+    with _instance_client(instance, plan, transport) as client:
+        for config in plan.configs:
+            path = plan.out / variant.name / f"{config.file_stem}.jsonl"
+            try:
+                run = run_ablation(
+                    client,
+                    plan.golden,
+                    manifest,
+                    config,
+                    plan.top_k,
+                    clock=time.monotonic,
+                    concurrency=plan.concurrency,
+                    max_consecutive_errors=plan.max_consecutive_errors,
+                    model_mode=plan.model_mode,
+                )
+            except AblationAborted as exc:
+                print(f"variant {variant.name} config {config.name}: aborted: {exc}")
+                failures.append(f"{config.name} aborted: {exc}")
+                continue
+            run = replace(run, variant=variant.name)
+            write_ablation_run(
+                path,
+                AblationRunFile(
+                    run_id=variant.name,
+                    golden_set=golden_ref,
+                    manifest=manifest_ref,
+                    base_url=instance.base_url,
+                    harness_version=HARNESS_VERSION,
+                    run=run,
+                ),
+            )
+            _print_run_summary(run, path)
+    return failures
+
+
+def _format_variant_outcome(outcome: _VariantOutcome) -> str:
+    """Render one summary line: status, Documents, embedding tokens and cost."""
+    status = "ok" if outcome.ok else "failed"
+    if outcome.embedding_cost is None:
+        cost = "unpriced"
+    else:
+        amount = f"{outcome.embedding_cost:.4g}"
+        cost = f"{outcome.currency} {amount}" if outcome.currency else amount
+    line = (
+        f"{outcome.name}: {status} documents={outcome.documents} "
+        f"embedding_tokens={outcome.embedding_tokens} cost={cost}"
+    )
+    if not outcome.ok:
+        line += f" reason={_one_line(outcome.reason or 'unknown')}"
+    return line
+
+
+def _one_line(value: object) -> str:
+    """Collapse an error message onto one line."""
+    return " ".join(str(value).split())
 
 
 def _run_calibrate_label(args: argparse.Namespace, transport: httpx.BaseTransport | None) -> int:
@@ -1275,6 +1682,8 @@ def _run_proxy_fixtures(args: argparse.Namespace, transport: httpx.BaseTransport
         raise CliError(f"proxy fixtures does not serve, so --fake {args.fake[0]} does not apply")
     if args.fake_dimensions is not None:
         raise CliError("proxy fixtures does not serve, so --fake-dimensions does not apply")
+    if args.usage_log is not None:
+        raise CliError("proxy fixtures does not serve, so --usage-log does not apply")
     counts = FixtureStore(args.fixtures).model_counts()
     if args.json:
         print(
@@ -1313,6 +1722,7 @@ def _run_proxy(args: argparse.Namespace, transport: httpx.BaseTransport | None) 
         upstreams,
         fakes=fakes,
         fake_dimensions=dimensions,
+        usage_log=args.usage_log,
     )
     server = serve(config, host, port)
     bound_host, bound_port = server.server_address[:2]

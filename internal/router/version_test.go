@@ -17,6 +17,13 @@ func TestVersionReturnsTheInfoItWasBuiltWith(t *testing.T) {
 		Models: map[string]types.ModelInfo{
 			"chat": {Model: "gpt-4o-mini", Protocol: "openai-completions"},
 		},
+		Chunking: types.ChunkingInfo{
+			Strategy:        "recursive",
+			ChunkSize:       512,
+			ChunkOverlap:    80,
+			ParentChild:     true,
+			ParentChunkSize: 2048,
+		},
 	}
 	h := newRouterWithVersion(keyring{"trelis_alice": alice}, info, false)
 	rec := get(t, h, "/version", "Bearer trelis_alice")

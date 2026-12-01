@@ -188,6 +188,10 @@ _Avoid_: Score blending, rank merge
 One scoring of a Golden Set under one Retrieval Config, recording quality, latency and cost.
 _Avoid_: Eval job, experiment
 
+**Chunking Variant**:
+One named chunking configuration (strategy, Chunk size and overlap, parent-child settings) that a chunking ablation ingests the whole Benchmark Corpus under, in its own throwaway Trelis.
+_Avoid_: Chunk preset, chunking profile
+
 **Ablation Matrix**:
 The table of Ablation Runs across Retrieval Configs that shows what each Retrieval Technique adds.
 _Avoid_: Leaderboard, benchmark results

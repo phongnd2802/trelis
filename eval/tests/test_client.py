@@ -103,6 +103,59 @@ def test_version_reads_the_revision_prompt_versions_and_models():
     }
 
 
+def test_version_reads_the_effective_chunking_config():
+    data = {
+        **VERSION_DATA,
+        "chunking": {
+            "strategy": "recursive",
+            "chunk_size": 512,
+            "chunk_overlap": 80,
+            "parent_child": False,
+            "parent_chunk_size": 2048,
+        },
+    }
+
+    with make_client(
+        lambda request: httpx.Response(200, json={"success": True, "data": data})
+    ) as client:
+        version = client.version()
+
+    assert version.chunking == data["chunking"]
+    assert version.raw == data
+
+
+def test_version_without_chunking_reports_none():
+    with make_client(
+        lambda request: httpx.Response(200, json={"success": True, "data": VERSION_DATA})
+    ) as client:
+        version = client.version()
+
+    assert version.chunking is None
+
+
+@pytest.mark.parametrize(
+    "chunking",
+    [
+        [],
+        "recursive",
+        {"chunk_size": [512]},
+        {"chunk_size": {"value": 512}},
+        {"chunk_size": None},
+        {"": 512},
+    ],
+)
+def test_version_rejects_a_malformed_chunking_config(chunking):
+    data = {**VERSION_DATA, "chunking": chunking}
+
+    with (
+        make_client(
+            lambda request: httpx.Response(200, json={"success": True, "data": data})
+        ) as client,
+        pytest.raises(TrelisError, match="malformed version"),
+    ):
+        client.version()
+
+
 @pytest.mark.parametrize(
     "data",
     [

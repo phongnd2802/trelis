@@ -1141,7 +1141,7 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "# Header" not in raw
     lines = [json.loads(line) for line in raw.splitlines()]
     assert [line["type"] for line in lines] == ["run", "question", "summary"]
-    assert {line["schema_version"] for line in lines} == {4}
+    assert {line["schema_version"] for line in lines} == {5}
     assert lines[0]["server"] == VERSION
     assert lines[0]["response_models"] == {}
     assert "server_end" not in lines[0]
@@ -2196,7 +2196,7 @@ def test_jsonl_reader_rejects_a_bad_schema_or_record_order(tmp_path):
         return path
 
     cases = [
-        ([{**good_header, "schema_version": 5}, good_summary], "schema_version"),
+        ([{**good_header, "schema_version": 6}, good_summary], "schema_version"),
         ([{**good_header, "schema_version": 2}, good_summary], "kind"),
         ([{**good_header, "kind": "retrieval"}, good_summary], "kind"),
         ([{**good_header, "model_mode": "live"}, good_summary], "model_mode"),
@@ -2764,6 +2764,7 @@ def test_a_version_2_pipeline_file_without_mode_loads_as_pipeline(tmp_path):
         "invalid_reason",
         "server_end",
         "grader_fingerprints",
+        "variant",
     ):
         lines[0].pop(name, None)
     del lines[0]["mode"]
@@ -2873,6 +2874,71 @@ def build_answer_run_file(tmp_path, golden, server, judge, graders=None, *, cloc
     )
 
 
+def test_a_schema_five_header_round_trips_the_variant_and_server_chunking(tmp_path):
+    chunking = {
+        "strategy": "recursive",
+        "chunk_size": 512,
+        "chunk_overlap": 80,
+        "parent_child": True,
+        "parent_chunk_size": 2048,
+    }
+    version = {**VERSION, "chunking": chunking}
+    run_file = build_run_file(
+        tmp_path,
+        [question("q1", ["https://example.com/a"])],
+        RetrievalServer({}),
+        versions=(version,),
+    )
+    run_file = replace(run_file, run=replace(run_file.run, variant="tok512"))
+    path = tmp_path / "runs" / "tok512" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert load_ablation_run(path) == run_file
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert header["schema_version"] == 5
+    assert header["variant"] == "tok512"
+    assert header["server"]["chunking"] == chunking
+
+
+def test_a_schema_four_file_still_loads_with_a_null_variant(tmp_path):
+    run_file = build_run_file(
+        tmp_path,
+        [question("q1", ["https://example.com/a"])],
+        RetrievalServer({}),
+    )
+    path = tmp_path / "runs" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for line in lines:
+        line["schema_version"] = 4
+    del lines[0]["variant"]
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+
+    loaded = load_ablation_run(path)
+
+    assert loaded.run.variant is None
+    assert loaded.run.server == run_file.run.server
+
+
+def test_a_version_four_file_must_not_carry_a_variant(tmp_path):
+    run_file = build_run_file(
+        tmp_path,
+        [question("q1", ["https://example.com/a"])],
+        RetrievalServer({}),
+    )
+    path = tmp_path / "runs" / "dense.jsonl"
+    write_ablation_run(path, run_file)
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for line in lines:
+        line["schema_version"] = 4
+    lines[0]["variant"] = "tok512"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must not carry 'variant'"):
+        load_ablation_run(path)
+
+
 def test_an_answer_jsonl_round_trips_losslessly(tmp_path):
     golden = [answer_question("q1")]
     server = AnswerServer(
@@ -2893,7 +2959,7 @@ def test_an_answer_jsonl_round_trips_losslessly(tmp_path):
 
     assert load_ablation_run(path) == run_file
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert lines[0]["schema_version"] == 4
+    assert lines[0]["schema_version"] == 5
     assert lines[0]["kind"] == "answer"
     assert lines[0]["judge_model"] == "judge-model"
     assert lines[0]["graders"] == ["correctness"]
