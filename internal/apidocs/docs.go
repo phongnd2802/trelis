@@ -2069,6 +2069,55 @@ const docTemplate = `{
                     }
                 }
             }
+        },
+        "/version": {
+            "get": {
+                "security": [
+                    {
+                        "bearerAuth": []
+                    }
+                ],
+                "description": "Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version and the model behind each configured role. It never carries a base URL, API key or price.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "system"
+                ],
+                "summary": "Get the build version",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/handler.DataResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/types.VersionInfo"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "401": {
+                        "description": "Missing or invalid API key",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "The API key could not be checked",
+                        "schema": {
+                            "$ref": "#/definitions/router.ErrorResponse"
+                        }
+                    }
+                }
+            }
         }
     },
     "definitions": {
@@ -2788,6 +2837,17 @@ const docTemplate = `{
                 }
             }
         },
+        "types.ModelInfo": {
+            "type": "object",
+            "properties": {
+                "model": {
+                    "type": "string"
+                },
+                "protocol": {
+                    "type": "string"
+                }
+            }
+        },
         "types.ParentExpansion": {
             "type": "object",
             "properties": {
@@ -3137,6 +3197,29 @@ const docTemplate = `{
                             "$ref": "#/definitions/types.TokenUsage"
                         }
                     ]
+                }
+            }
+        },
+        "types.VersionInfo": {
+            "type": "object",
+            "properties": {
+                "models": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/types.ModelInfo"
+                    }
+                },
+                "prompt_set": {
+                    "type": "string"
+                },
+                "prompts": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "revision": {
+                    "type": "string"
                 }
             }
         }

@@ -333,7 +333,8 @@ case "$cmd" in
       fi
     done
 
-    go build -o "$state/trelis" ./cmd/server
+    go build -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" \
+      -o "$state/trelis" ./cmd/server
 
     proxy_args=(proxy --mode "$mode" --fixtures "$fixtures" --listen "$proxy_addr")
     if [ "$mode" = record ]; then

@@ -4,6 +4,11 @@ BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
 PKG     := ./cmd/server
 
+# The revision every binary links in; scripts/revision.sh appends -dirty for a
+# modified tracked file and prints unknown outside a git checkout.
+REVISION ?= $(shell scripts/revision.sh)
+LDFLAGS  := -X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(REVISION)
+
 help:
 	@echo "Targets:"
 	@echo "  tools        install pinned dev tools (golangci-lint) into GOPATH/bin"
@@ -38,10 +43,10 @@ anydoc-lib:
 	./scripts/build-anydoc-lib.sh
 
 build:
-	CGO_ENABLED=1 go build -tags anydoc -o $(BINARY) $(PKG)
+	CGO_ENABLED=1 go build -tags anydoc -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
 
 build-lite:
-	go build -o $(BINARY) $(PKG)
+	go build -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
 
 # Runs the service from the repo root, so the default -config path
 # (config/trelis.yaml) resolves. Builds the anydoc archive first if missing.
@@ -55,7 +60,7 @@ dev:
 	@test -f $(ANYDOC_ARCHIVE) || $(MAKE) anydoc-lib
 	@if [ -f .local/models.env ]; then set -a; . ./.local/models.env; set +a; fi; \
 	if [ -f .local/tracing.env ]; then set -a; . ./.local/tracing.env; set +a; fi; \
-	CGO_ENABLED=1 go run -tags anydoc ./cmd/server $(ARGS)
+	CGO_ENABLED=1 go run -tags anydoc -ldflags "$(LDFLAGS)" ./cmd/server $(ARGS)
 
 # The Postgres-backed tests skip themselves when TRELIS_TEST_POSTGRES_DSN is
 # unset. The script prints an explicit DSN, else the dev Postgres

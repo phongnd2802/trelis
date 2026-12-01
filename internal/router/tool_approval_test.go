@@ -70,7 +70,7 @@ func newToolApprovalRouter(approvals interfaces.ToolApprovalService) http.Handle
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	bob := types.Principal{ID: uuid.MustParse("0190d2a8-0000-7000-8000-000000000002"), Name: "bob"}
 	return New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me,
-		nil, nil, nil, nil, nil, handler.NewToolApprovalHandler(approvals), nil, false)
+		nil, nil, nil, nil, nil, nil, handler.NewToolApprovalHandler(approvals), nil, false)
 }
 
 // toolApproval is one pending approval owned by alice.

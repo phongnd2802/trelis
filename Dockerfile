@@ -18,9 +18,15 @@ COPY third_party/anydoc-go/go.mod third_party/anydoc-go/
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 COPY --from=anydoc /src/third_party/anydoc-go/lib third_party/anydoc-go/lib
+# .git is dockerignored, so the revision cannot be read here: compose and CI
+# pass it in, and `make stack-up` fills it from scripts/revision.sh. The ARG
+# sits after the cached layers, so a new revision only rebuilds this RUN.
+ARG REVISION=unknown
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go build -tags anydoc -trimpath -o /out/trelis ./cmd/server
+    CGO_ENABLED=1 go build -tags anydoc -trimpath \
+        -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=${REVISION}" \
+        -o /out/trelis ./cmd/server
 # /var/log/trelis must exist in the image, owned by nonroot, so a fresh
 # trelis-logs volume inherits that ownership (ADR-0008).
 RUN install -d -o 65532 -g 65532 /out/logs

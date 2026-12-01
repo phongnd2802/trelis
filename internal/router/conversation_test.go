@@ -48,7 +48,7 @@ var _ interfaces.ConversationService = (*stubConversations)(nil)
 // other routes unmounted because these tests never call them.
 func newConversationRouter(conversations interfaces.ConversationService) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil, nil, nil,
+	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil, nil, nil, nil,
 		handler.NewConversationHandler(conversations), nil, nil, nil, false)
 }
 

@@ -182,7 +182,7 @@ func newServerWith(t *testing.T, docOpts []handler.DocumentHandlerOption, princi
 		repository.NewFigureRepository(store),
 		c.files, c.ingest, c.ingest)
 	c.docs = handler.NewDocumentHandler(docs, testMaxFileSize, docOpts...)
-	c.h = New(Readiness{}, authn, handler.NewPrincipalHandler(principalSvc),
+	c.h = New(Readiness{}, authn, handler.NewPrincipalHandler(principalSvc), nil,
 		c.docs, nil, nil, nil,
 		nil, nil, nil, false)
 	return c

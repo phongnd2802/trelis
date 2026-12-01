@@ -24,10 +24,11 @@ import (
 // from an MCP authorization server without an API key: its single-use state is
 // the capability (ADR-0013). Everything else, unknown paths and methods
 // included, needs an API key that authn accepts, so a caller without one
-// cannot map the routes. principals serves /me and Group membership, docs
-// /documents, retrieval /retrieve, answers /answer and /answers, conversations
-// /conversations, chunks /chunks, toolApprovals /tool-approvals and mcpServers
-// /mcp-servers; any may be nil only where its routes are never called.
+// cannot map the routes. principals serves /me and Group membership, version
+// /version, docs /documents, retrieval /retrieve, answers /answer and
+// /answers, conversations /conversations, chunks /chunks, toolApprovals
+// /tool-approvals and mcpServers /mcp-servers; any may be nil only where its
+// routes are never called.
 //
 //	@title						Trelis API
 //	@version					0.1.0
@@ -39,7 +40,8 @@ import (
 //	@name						Authorization
 //	@description				Paste "Bearer <key>", with a key from `trelis admin key create <principal>` (`go run ./cmd/server admin key create <principal>` in dev).
 func New(ready Readiness, authn interfaces.AuthService,
-	principals *handler.PrincipalHandler, docs *handler.DocumentHandler,
+	principals *handler.PrincipalHandler, version *handler.VersionHandler,
+	docs *handler.DocumentHandler,
 	retrieval *handler.RetrievalHandler, answers *handler.AnswerHandler,
 	conversations *handler.ConversationHandler, chunks *handler.ChunkHandler,
 	toolApprovals *handler.ToolApprovalHandler, mcpServers *handler.MCPServerHandler,
@@ -74,6 +76,7 @@ func New(ready Readiness, authn interfaces.AuthService,
 	r.Group(func(r chi.Router) {
 		r.Use(authed)
 		r.Get("/me", principals.Me)
+		r.Get("/version", version.Version)
 		r.Post("/documents", docs.CreateDocumentFromFile)
 		r.Get("/documents", docs.ListDocuments)
 		r.Get("/documents/{id}", docs.GetDocument)

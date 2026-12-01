@@ -12,6 +12,12 @@ timeout=${WAIT_TIMEOUT:-300}
 build_flag=--build
 [ "${BUILD:-1}" = 0 ] && build_flag=--no-build
 
+# A build links the checkout's revision into the image; compose passes this
+# arg through to the Dockerfile. An already built image keeps its own.
+if [ "$build_flag" = --build ]; then
+  export TRELIS_REVISION="${TRELIS_REVISION:-$("$(dirname "$0")/revision.sh")}"
+fi
+
 if docker compose up -d "$build_flag" --wait --wait-timeout "$timeout" "$@"; then
   docker compose ps -a
   exit 0

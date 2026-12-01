@@ -102,7 +102,7 @@ func (f *fixedEmbedder) GetModelName() string { return f.model }
 // routes unmounted because these tests never call them.
 func newRetrieveRouter(retrieval interfaces.RetrievalService) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil,
+	return New(Readiness{}, keyring{"trelis_alice": alice}, me, nil, nil,
 		handler.NewRetrievalHandler(retrieval), nil, nil,
 		nil, nil, nil, false)
 }
@@ -629,7 +629,7 @@ func TestAnotherPrincipalNeverReceivesAChunkAtTheRouterSeam(t *testing.T) {
 		&fixedEmbedder{model: "test-embedding"}, nil, nil)
 
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil,
+	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil, nil,
 		handler.NewRetrievalHandler(svc), nil, nil,
 		nil, nil, nil, false)
 
@@ -685,7 +685,7 @@ func TestAnotherPrincipalNeverReceivesAChunkFromQueryDecomposition(t *testing.T)
 		nil, nil, providerChat(t, p))
 
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil,
+	h := New(Readiness{}, keyring{"trelis_alice": alice, "trelis_bob": bob}, me, nil, nil,
 		handler.NewRetrievalHandler(svc), nil, nil,
 		nil, nil, nil, false)
 

@@ -52,6 +52,9 @@ const (
 	// chatModel is the chat role's model name, served by the same fake
 	// provider.
 	chatModel = "test-chat"
+	// integrationRevision is the revision buildBinary links into Trelis, so
+	// GET /version proves -X works end to end.
+	integrationRevision = "integration-test"
 	// bootTimeout bounds how long a Trelis process may take to migrate and
 	// start listening.
 	bootTimeout = 30 * time.Second
@@ -178,7 +181,9 @@ func buildBinary(dir string) (string, error) {
 	out := filepath.Join(dir, "trelis")
 	// Repo layout: this test sits at internal/integration/, so the module
 	// root is two levels up.
-	cmd := exec.Command("go", "build", "-tags", buildTags, "-o", out, "./cmd/server")
+	cmd := exec.Command("go", "build", "-tags", buildTags,
+		"-ldflags", "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision="+integrationRevision,
+		"-o", out, "./cmd/server")
 	cmd.Dir = filepath.Join("..", "..")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr

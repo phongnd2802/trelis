@@ -51,8 +51,15 @@ func newRouter(authn interfaces.AuthService) http.Handler {
 
 // newRouterWith is the router on authn, with Swagger mounted when swagger is true.
 func newRouterWith(authn interfaces.AuthService, swagger bool) http.Handler {
+	return newRouterWithVersion(authn, types.VersionInfo{}, swagger)
+}
+
+// newRouterWithVersion is newRouterWith with the information GET /version
+// answers with.
+func newRouterWithVersion(authn interfaces.AuthService, version types.VersionInfo, swagger bool) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	return New(Readiness{}, authn, me, nil, nil, nil, nil, nil, nil, nil, swagger)
+	return New(Readiness{}, authn, me, handler.NewVersionHandler(version),
+		nil, nil, nil, nil, nil, nil, nil, swagger)
 }
 
 func get(t *testing.T, h http.Handler, path, authorization string) *httptest.ResponseRecorder {

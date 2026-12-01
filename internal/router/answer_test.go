@@ -84,7 +84,7 @@ func newAnswerRouter(answer interfaces.AnswerService) http.Handler {
 // handler options.
 func newAnswerRouterWith(keys keyring, answer interfaces.AnswerService, opts ...handler.AnswerHandlerOption) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
-	return New(Readiness{}, keys, me, nil, nil,
+	return New(Readiness{}, keys, me, nil, nil, nil,
 		handler.NewAnswerHandler(answer, opts...), nil,
 		nil, nil, nil, false)
 }

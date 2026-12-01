@@ -239,7 +239,7 @@ var _ interfaces.MCPServerManager = (*stubMCPManager)(nil)
 func newMCPServerRouter(svc interfaces.MCPServerService) http.Handler {
 	me := handler.NewPrincipalHandler(service.NewPrincipalService(nil, nil, nil))
 	return New(Readiness{}, keyring{"trelis_root": mcpRoot, "trelis_alice": alice}, me,
-		nil, nil, nil, nil, nil, nil, handler.NewMCPServerHandler(svc), false)
+		nil, nil, nil, nil, nil, nil, nil, handler.NewMCPServerHandler(svc), false)
 }
 
 // mcpService builds the real service over the stubs and the YAML entries.

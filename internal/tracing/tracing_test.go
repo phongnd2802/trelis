@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/phongnd2802/trelis/internal/buildinfo"
 	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/models/api"
 	"github.com/phongnd2802/trelis/internal/tracing/spantest"
@@ -123,13 +124,20 @@ func TestSetupSendsLangfuseHeadersToTheTracesPath(t *testing.T) {
 		t.Fatal("OTLP request carries no resource spans")
 	}
 	foundService := false
+	foundVersion := false
 	for _, attr := range request.ResourceSpans[0].Resource.Attributes {
-		if attr.Key == "service.name" && attr.Value.GetStringValue() == "trelis-test" {
+		switch {
+		case attr.Key == "service.name" && attr.Value.GetStringValue() == "trelis-test":
 			foundService = true
+		case attr.Key == "service.version" && attr.Value.GetStringValue() == buildinfo.Revision:
+			foundVersion = true
 		}
 	}
 	if !foundService {
 		t.Error("OTLP resource carries no service.name=trelis-test")
+	}
+	if !foundVersion {
+		t.Errorf("OTLP resource carries no service.version=%s", buildinfo.Revision)
 	}
 }
 
