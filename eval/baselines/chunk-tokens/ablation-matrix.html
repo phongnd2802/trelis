@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ablation Matrix</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --ink: #1d1d1f;
+  --muted: #5f6368;
+  --line: #d8d8dd;
+  --head: #f4f4f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #17171b;
+    --ink: #ececf1;
+    --muted: #a0a0aa;
+    --line: #3a3a42;
+    --head: #232329;
+  }
+}
+body {
+  margin: 0;
+  padding: 2rem 1rem;
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 72rem; margin: 0 auto; }
+h1 { margin: 0 0 0.5rem; font-size: 1.75rem; }
+h2 { margin-top: 2rem; font-size: 1.25rem; }
+h3 { margin-top: 1.5rem; font-size: 1.05rem; }
+p { color: var(--muted); }
+code { font-size: 0.9em; }
+dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.15rem 1rem;
+  margin: 1.5rem 0;
+}
+dt { color: var(--muted); }
+dd { margin: 0; }
+.table-wrap { overflow-x: auto; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1rem 0 1.5rem;
+  font-size: 0.95rem;
+}
+caption { text-align: left; color: var(--muted); padding-bottom: 0.4rem; }
+th, td {
+  border-bottom: 1px solid var(--line);
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+thead th { background: var(--head); font-weight: 600; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.note { font-size: 0.9rem; }
+.banner {
+  border-left: 4px solid #b26a00;
+  background: var(--head);
+  color: var(--ink);
+  padding: 0.6rem 0.8rem;
+  margin: 0 0 1rem;
+}
+
+</style>
+</head>
+<body>
+<main>
+<h1>Ablation Matrix</h1>
+<p>Built from 5 Ablation Run results files and the price table alone: the same files, seed and price table give this report byte for byte.</p>
+<dl>
+<dt>Golden Set</dt><dd><code>eval/data/multihop-rag/strat500-golden.jsonl</code></dd>
+<dt>Golden Set sha256</dt><dd><code>01496451025b5d434d5a3a8027505e8986d5d3441012bdc232f80e3f60ead07e</code></dd>
+<dt>Golden Set questions</dt><dd>500</dd>
+<dt>top_k</dt><dd>10</dd>
+<dt>Bootstrap</dt><dd>95% confidence, 10000 resamples, seed 1</dd>
+</dl>
+<p>Confidence intervals are percentile bootstrap intervals over the observations each estimate uses; a Grader&#x27;s interval covers its ok grades and excludes grader_error and not_applicable.</p>
+<div class="table-wrap">
+<table>
+<caption>Point estimate [95% confidence interval]. Latency is in milliseconds.</caption>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th>Revision</th>
+<th>Prompt Set Version</th>
+<th>Chat model</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Latency p50 (ms)</th>
+<th class="num">Latency p95 (ms)</th>
+<th class="num">Tokens</th>
+<th class="num">Cost per Correct Answer (USD)</th>
+<th class="num">Scored</th>
+<th class="num">Skipped</th>
+<th class="num">Error</th>
+<th class="num">Concurrency</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td>985c47b</td><td>c0582c37</td><td>deepseek-v4-flash-0731</td><td class="num">0.654 [0.625, 0.682]</td><td class="num">0.783 [0.759, 0.806]</td><td class="num">0.825 [0.796, 0.853]</td><td class="num">0.701 [0.678, 0.724]</td><td class="num">replayed</td><td class="num">replayed</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td>985c47b</td><td>c0582c37</td><td>deepseek-v4-flash-0731</td><td class="num">0.729 [0.702, 0.754]</td><td class="num">0.838 [0.817, 0.858]</td><td class="num">0.898 [0.876, 0.919]</td><td class="num">0.771 [0.751, 0.790]</td><td class="num">replayed</td><td class="num">replayed</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td>985c47b</td><td>c0582c37</td><td>deepseek-v4-flash-0731</td><td class="num">0.664 [0.636, 0.691]</td><td class="num">0.800 [0.777, 0.823]</td><td class="num">0.840 [0.813, 0.866]</td><td class="num">0.712 [0.691, 0.733]</td><td class="num">replayed</td><td class="num">replayed</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td>985c47b</td><td>c0582c37</td><td>deepseek-v4-flash-0731</td><td class="num">0.747 [0.721, 0.772]</td><td class="num">0.856 [0.836, 0.875]</td><td class="num">0.892 [0.869, 0.913]</td><td class="num">0.779 [0.760, 0.797]</td><td class="num">replayed</td><td class="num">replayed</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">1</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td>985c47b</td><td>c0582c37</td><td>deepseek-v4-flash-0731</td><td class="num">0.667 [0.640, 0.693]</td><td class="num">0.789 [0.765, 0.812]</td><td class="num">0.834 [0.806, 0.861]</td><td class="num">0.706 [0.684, 0.729]</td><td class="num">replayed</td><td class="num">replayed</td><td class="num">—</td><td class="num">—</td><td class="num">441</td><td class="num">59</td><td class="num">0</td><td class="num">1</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">Latency is reported only for live and passthrough runs: a record run mixes recorded upstream calls with replayed ones, so its latency measures neither the provider nor the replay; a replay run replays every call, and a run from before model modes is unknown, so those cells show replayed or unknown.</p>
+<h2>Runs</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Retrieval Config</th><th>Run ID</th><th>Harness version</th></tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td><code>tokens_128</code></td><td>0.1.0</td></tr>
+<tr><td>bm25+dense+rerank</td><td><code>tokens_128</code></td><td>0.1.0</td></tr>
+<tr><td>bm25+dense</td><td><code>tokens_256</code></td><td>0.1.0</td></tr>
+<tr><td>bm25+dense+rerank</td><td><code>tokens_256</code></td><td>0.1.0</td></tr>
+<tr><td>bm25+dense</td><td><code>tokens_512</code></td><td>0.1.0</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Slices</h2>
+<h3>comparison_query</h3>
+<p class="note">167 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.692 [0.643, 0.738]</td><td class="num">0.826 [0.788, 0.864]</td><td class="num">0.802 [0.755, 0.848]</td><td class="num">0.715 [0.677, 0.752]</td><td class="num">167</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.796 [0.755, 0.835]</td><td class="num">0.883 [0.851, 0.914]</td><td class="num">0.905 [0.870, 0.937]</td><td class="num">0.806 [0.773, 0.837]</td><td class="num">167</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.712 [0.666, 0.758]</td><td class="num">0.842 [0.805, 0.878]</td><td class="num">0.837 [0.792, 0.879]</td><td class="num">0.734 [0.697, 0.769]</td><td class="num">167</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.812 [0.772, 0.851]</td><td class="num">0.896 [0.864, 0.924]</td><td class="num">0.913 [0.878, 0.946]</td><td class="num">0.811 [0.782, 0.839]</td><td class="num">167</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.719 [0.673, 0.763]</td><td class="num">0.829 [0.787, 0.867]</td><td class="num">0.839 [0.793, 0.883]</td><td class="num">0.736 [0.699, 0.773]</td><td class="num">167</td></tr>
+</tbody>
+</table>
+</div>
+<h3>inference_query</h3>
+<p class="note">160 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.584 [0.543, 0.624]</td><td class="num">0.725 [0.688, 0.761]</td><td class="num">0.847 [0.803, 0.889]</td><td class="num">0.669 [0.635, 0.703]</td><td class="num">160</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.619 [0.576, 0.661]</td><td class="num">0.781 [0.744, 0.817]</td><td class="num">0.884 [0.845, 0.920]</td><td class="num">0.716 [0.683, 0.749]</td><td class="num">160</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.591 [0.552, 0.630]</td><td class="num">0.740 [0.704, 0.774]</td><td class="num">0.851 [0.807, 0.892]</td><td class="num">0.676 [0.644, 0.708]</td><td class="num">160</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.648 [0.606, 0.690]</td><td class="num">0.803 [0.769, 0.834]</td><td class="num">0.858 [0.817, 0.896]</td><td class="num">0.726 [0.693, 0.757]</td><td class="num">160</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.586 [0.551, 0.623]</td><td class="num">0.727 [0.689, 0.764]</td><td class="num">0.828 [0.783, 0.871]</td><td class="num">0.655 [0.621, 0.688]</td><td class="num">160</td></tr>
+</tbody>
+</table>
+</div>
+<h3>null_query</h3>
+<p class="note">59 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+</tbody>
+</table>
+</div>
+<h3>temporal_query</h3>
+<p class="note">114 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.696 [0.633, 0.756]</td><td class="num">0.800 [0.754, 0.844]</td><td class="num">0.826 [0.766, 0.883]</td><td class="num">0.725 [0.676, 0.773]</td><td class="num">114</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.784 [0.737, 0.829]</td><td class="num">0.851 [0.811, 0.889]</td><td class="num">0.910 [0.867, 0.948]</td><td class="num">0.797 [0.759, 0.832]</td><td class="num">114</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.696 [0.642, 0.750]</td><td class="num">0.823 [0.779, 0.864]</td><td class="num">0.829 [0.775, 0.881]</td><td class="num">0.730 [0.686, 0.774]</td><td class="num">114</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.789 [0.747, 0.832]</td><td class="num">0.871 [0.835, 0.905]</td><td class="num">0.907 [0.866, 0.945]</td><td class="num">0.806 [0.771, 0.841]</td><td class="num">114</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.705 [0.645, 0.762]</td><td class="num">0.817 [0.775, 0.860]</td><td class="num">0.835 [0.776, 0.888]</td><td class="num">0.733 [0.688, 0.778]</td><td class="num">114</td></tr>
+</tbody>
+</table>
+</div>
+<h3>hops-0</h3>
+<p class="note">59 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">0</td></tr>
+</tbody>
+</table>
+</div>
+<h3>hops-2</h3>
+<p class="note">231 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.777 [0.738, 0.814]</td><td class="num">0.868 [0.838, 0.898]</td><td class="num">0.878 [0.843, 0.911]</td><td class="num">0.783 [0.754, 0.811]</td><td class="num">231</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.859 [0.829, 0.890]</td><td class="num">0.926 [0.903, 0.948]</td><td class="num">0.922 [0.894, 0.948]</td><td class="num">0.850 [0.825, 0.875]</td><td class="num">231</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.777 [0.740, 0.814]</td><td class="num">0.898 [0.872, 0.924]</td><td class="num">0.882 [0.848, 0.913]</td><td class="num">0.792 [0.765, 0.817]</td><td class="num">231</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.874 [0.846, 0.903]</td><td class="num">0.944 [0.922, 0.963]</td><td class="num">0.934 [0.909, 0.957]</td><td class="num">0.857 [0.836, 0.877]</td><td class="num">231</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.792 [0.758, 0.827]</td><td class="num">0.883 [0.855, 0.911]</td><td class="num">0.878 [0.843, 0.911]</td><td class="num">0.790 [0.761, 0.818]</td><td class="num">231</td></tr>
+</tbody>
+</table>
+</div>
+<h3>hops-3</h3>
+<p class="note">149 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.550 [0.506, 0.597]</td><td class="num">0.723 [0.685, 0.761]</td><td class="num">0.761 [0.704, 0.815]</td><td class="num">0.629 [0.589, 0.669]</td><td class="num">149</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.633 [0.595, 0.671]</td><td class="num">0.763 [0.727, 0.799]</td><td class="num">0.887 [0.846, 0.923]</td><td class="num">0.707 [0.676, 0.738]</td><td class="num">149</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.575 [0.535, 0.613]</td><td class="num">0.707 [0.669, 0.745]</td><td class="num">0.791 [0.740, 0.840]</td><td class="num">0.636 [0.599, 0.674]</td><td class="num">149</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.640 [0.600, 0.680]</td><td class="num">0.776 [0.743, 0.810]</td><td class="num">0.866 [0.824, 0.907]</td><td class="num">0.715 [0.681, 0.748]</td><td class="num">149</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.541 [0.501, 0.582]</td><td class="num">0.698 [0.655, 0.740]</td><td class="num">0.775 [0.721, 0.825]</td><td class="num">0.619 [0.581, 0.656]</td><td class="num">149</td></tr>
+</tbody>
+</table>
+</div>
+<h3>hops-4</h3>
+<p class="note">61 questions</p>
+<div class="table-wrap">
+<table>
+<thead><tr>
+<th>Retrieval Config</th>
+<th>Variant</th>
+<th class="num">Recall@5</th>
+<th class="num">Recall@10</th>
+<th class="num">MRR</th>
+<th class="num">nDCG@10</th>
+<th class="num">Scored</th>
+</tr></thead>
+<tbody>
+<tr><td>bm25+dense</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.439 [0.393, 0.484]</td><td class="num">0.607 [0.557, 0.656]</td><td class="num">0.780 [0.702, 0.854]</td><td class="num">0.565 [0.516, 0.613]</td><td class="num">61</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_128 (strategy=auto, chunk_size=128, chunk_overlap=20, merge_peers=true, min_chunk_size=32, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.467 [0.410, 0.529]</td><td class="num">0.684 [0.627, 0.742]</td><td class="num">0.837 [0.766, 0.903]</td><td class="num">0.627 [0.576, 0.678]</td><td class="num">61</td></tr>
+<tr><td>bm25+dense</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.451 [0.402, 0.496]</td><td class="num">0.656 [0.607, 0.705]</td><td class="num">0.803 [0.725, 0.878]</td><td class="num">0.596 [0.551, 0.642]</td><td class="num">61</td></tr>
+<tr><td>bm25+dense+rerank</td><td>tokens_256 (strategy=auto, chunk_size=256, chunk_overlap=40, merge_peers=true, min_chunk_size=64, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.525 [0.471, 0.582]</td><td class="num">0.717 [0.668, 0.762]</td><td class="num">0.794 [0.721, 0.866]</td><td class="num">0.639 [0.588, 0.688]</td><td class="num">61</td></tr>
+<tr><td>bm25+dense</td><td>tokens_512 (strategy=auto, chunk_size=512, chunk_overlap=80, merge_peers=true, min_chunk_size=128, parent_child=false, parent_chunk_size=2048)</td><td class="num">0.500 [0.455, 0.545]</td><td class="num">0.656 [0.602, 0.709]</td><td class="num">0.814 [0.742, 0.881]</td><td class="num">0.601 [0.553, 0.649]</td><td class="num">61</td></tr>
+</tbody>
+</table>
+</div>
+<h2>Failure Attribution</h2>
+<p>No answer Ablation Run in this report, so there is nothing to attribute.</p>
+</main>
+</body>
+</html>

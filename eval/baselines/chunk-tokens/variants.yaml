@@ -1,0 +1,16 @@
+# Chunk sizes in Qwen3 embedding-model tokens (#274), merge_peers and every
+# other chunking setting at the config defaults (overlap 80, min 128).
+# min_chunk_size must stay below chunk_size, so the 128 variant lowers it.
+- name: tokens_128
+  chunking:
+    chunk_size: 128
+    chunk_overlap: 20
+    min_chunk_size: 32
+- name: tokens_256
+  chunking:
+    chunk_size: 256
+    chunk_overlap: 40
+    min_chunk_size: 64
+- name: tokens_512
+  chunking:
+    chunk_size: 512
