@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev docling-manual stack-up dev-up dev-down langfuse-up langfuse-down clean
+.PHONY: help tools sqlc swagger anydoc-lib tokenizer build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev docling-manual stack-up dev-up dev-down langfuse-up langfuse-down clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -9,17 +9,27 @@ PKG     := ./cmd/server
 REVISION ?= $(shell scripts/revision.sh)
 LDFLAGS  := -X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(REVISION)
 
+# The cgo build links the anydoc engine and the embedding model's tokenizer.
+# The tokenizer library lives under third_party/tokenizers/lib/<platform>/;
+# scripts/fetch-tokenizer.sh downloads it and prints that directory. Both
+# variables expand lazily, so `make test` and `make help` never need the
+# tokenizer files or a supported platform.
+LINKED_TAGS   := anydoc,hftokenizers
+TOKENIZER_LIB = $(shell scripts/fetch-tokenizer.sh --print-lib-dir)
+CGO_LDFLAGS   = -L$(TOKENIZER_LIB)
+
 help:
 	@echo "Targets:"
 	@echo "  tools        install pinned dev tools (golangci-lint) into GOPATH/bin"
 	@echo "  sqlc         regenerate internal/db/sqlc from migrations/ and internal/db/queries/"
 	@echo "  swagger      regenerate internal/apidocs from the handlers' swag annotations"
 	@echo "  anydoc-lib   build the anydoc Rust static archive (needs cargo)"
-	@echo "  build        build trelis with the anydoc engine linked (needs anydoc-lib)"
-	@echo "  build-lite   build trelis without anydoc (no Rust needed; engine unavailable)"
-	@echo "  dev          go run ./cmd/server with anydoc linked (ARGS=... passes flags)"
+	@echo "  tokenizer    download the pinned tokenizer.json and libtokenizers.a"
+	@echo "  build        build trelis with anydoc and the real tokenizer linked"
+	@echo "  build-lite   build trelis without anydoc or cgo (estimate tokenizer)"
+	@echo "  dev          go run ./cmd/server with anydoc and the tokenizer linked (ARGS=... passes flags)"
 	@echo "  test         unit tests; the Postgres tests too when the dev database is up"
-	@echo "  test-linked  full tests against the linked anydoc archive"
+	@echo "  test-linked  full tests against the linked anydoc archive and tokenizer"
 	@echo "  eval-lint    ruff lint and format check of the eval harness (needs uv)"
 	@echo "  eval-test    eval harness tests (cd eval && uv run pytest; needs uv)"
 	@echo "  eval-smoke   replay the 50-question CI smoke eval (needs make dev-up)"
@@ -27,9 +37,9 @@ help:
 	@echo "  web-test     vitest run in web/ (needs pnpm)"
 	@echo "  web-dev      Vite dev server on http://localhost:5173 (needs \`make dev\`)"
 	@echo "  test-integration  HTTP API tests against Postgres, Neo4j, silo (S3) and Temporal in testcontainers (needs Docker)"
-	@echo "  test-integration-linked  the same with the anydoc engine linked (needs anydoc-lib)"
+	@echo "  test-integration-linked  the same with anydoc and the tokenizer linked"
 	@echo "  vet          go vet both build variants (vet-lite / vet-linked for one)"
-	@echo "  lint         golangci-lint incl. gofmt, no archive (lint-linked: -tags anydoc); NOTICE and feature-map checks"
+	@echo "  lint         golangci-lint incl. gofmt, no archive (lint-linked: linked tags); NOTICE and feature-map checks"
 	@echo "  dev-up       start only the dependencies (compose.dev.yaml) for \`make dev\`, and wait"
 	@echo "  dev-down     stop the local stack (dev or full), keeping its volumes"
 	@echo "  stack-up     full stack (compose.yaml, builds trelis) and wait; on failure print the broken services' logs"
@@ -42,25 +52,28 @@ help:
 anydoc-lib:
 	./scripts/build-anydoc-lib.sh
 
-build:
-	CGO_ENABLED=1 go build -tags anydoc -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
+tokenizer:
+	./scripts/fetch-tokenizer.sh
+
+build: tokenizer
+	CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" go build -tags $(LINKED_TAGS) -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
 
 build-lite:
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
 
 # Runs the service from the repo root, so the default -config path
-# (config/trelis.yaml) resolves. Builds the anydoc archive first if missing.
-# Exports .local/models.env (gitignored) when it exists, so model roles and
-# their keys (TRELIS_MODELS_*) stay out of the tracked config file, and
-# .local/tracing.env (written by `make langfuse-up`) when it exists, so traces
-# go to the self-hosted Langfuse.
+# (config/trelis.yaml) resolves. Builds the anydoc archive first if missing
+# and fetches the tokenizer files. Exports .local/models.env (gitignored) when
+# it exists, so model roles and their keys (TRELIS_MODELS_*) stay out of the
+# tracked config file, and .local/tracing.env (written by `make langfuse-up`)
+# when it exists, so traces go to the self-hosted Langfuse.
 ANYDOC_ARCHIVE := third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a
 
-dev:
+dev: tokenizer
 	@test -f $(ANYDOC_ARCHIVE) || $(MAKE) anydoc-lib
 	@if [ -f .local/models.env ]; then set -a; . ./.local/models.env; set +a; fi; \
 	if [ -f .local/tracing.env ]; then set -a; . ./.local/tracing.env; set +a; fi; \
-	CGO_ENABLED=1 go run -tags anydoc -ldflags "$(LDFLAGS)" ./cmd/server $(ARGS)
+	CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" go run -tags $(LINKED_TAGS) -ldflags "$(LDFLAGS)" ./cmd/server $(ARGS)
 
 # The Postgres-backed tests skip themselves when TRELIS_TEST_POSTGRES_DSN is
 # unset. The script prints an explicit DSN, else the dev Postgres
@@ -70,8 +83,8 @@ TEST_DB_ENV = export TRELIS_TEST_POSTGRES_DSN="$$(scripts/test-db-env.sh)";
 test:
 	@$(TEST_DB_ENV) go test ./...
 
-test-linked:
-	@$(TEST_DB_ENV) CGO_ENABLED=1 go test -tags anydoc ./...
+test-linked: tokenizer
+	@$(TEST_DB_ENV) CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" go test -tags $(LINKED_TAGS) ./...
 
 # The external Python eval harness (eval/, ADR-0001); no Go build needed.
 # Kept out of lint/test so the Go jobs need no uv; CI runs both in its eval job.
@@ -107,8 +120,8 @@ test-integration:
 	go test -tags integration -count=1 ./internal/integration/...
 
 # The same tests with the anydoc engine linked, so the docx happy path runs.
-test-integration-linked:
-	CGO_ENABLED=1 go test -tags integration,anydoc -count=1 ./internal/integration/...
+test-integration-linked: tokenizer
+	CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" go test -tags integration,$(LINKED_TAGS) -count=1 ./internal/integration/...
 
 vet: vet-lite vet-linked
 
@@ -117,8 +130,8 @@ vet: vet-lite vet-linked
 vet-lite:
 	go vet -tags integration ./...
 
-vet-linked:
-	CGO_ENABLED=1 go vet -tags anydoc,integration ./...
+vet-linked: tokenizer
+	CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" go vet -tags $(LINKED_TAGS),integration ./...
 
 # Config in .golangci.yml. Resolved from GOPATH/bin so it works without
 # GOPATH/bin on PATH; `make tools` installs the pinned version there.
@@ -146,8 +159,8 @@ lint:
 	scripts/check-notice.sh
 	scripts/check-feature-map.sh
 
-lint-linked:
-	CGO_ENABLED=1 $(GOLANGCI_LINT) run --build-tags anydoc,integration ./...
+lint-linked: tokenizer
+	CGO_ENABLED=1 CGO_LDFLAGS="$(CGO_LDFLAGS)" $(GOLANGCI_LINT) run --build-tags $(LINKED_TAGS),integration ./...
 
 stack-up:
 	./scripts/stack-up.sh

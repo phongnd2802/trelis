@@ -40,6 +40,7 @@ from trelis_eval.ablation_run import (
 from trelis_eval.client import (
     ParentExpansion,
     QueryEvidence,
+    ServerTokenizer,
     ServerVersion,
     TraceStep,
     TrelisClient,
@@ -1164,6 +1165,56 @@ def test_jsonl_round_trip_keeps_the_trace_hashes_and_never_the_api_key(tmp_path)
     assert "context_header" not in lines[1]["retrieved"][0]
     assert "leakage" not in lines[1]
     assert "leakage" not in lines[-1]
+
+
+def test_jsonl_header_carries_the_typed_tokenizer(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    tokenizer = {
+        "name": "Qwen/Qwen3-Embedding-8B@1d8ad4c",
+        "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+    }
+    version = {**VERSION, "tokenizer": tokenizer}
+    server = RetrievalServer({"Question q1?": [chunk("doc-a", "chunk-1")]})
+    run_file = build_run_file(tmp_path, golden, server, versions=(version,))
+    path = tmp_path / "runs" / "20260101T000000Z" / "dense.jsonl"
+
+    write_ablation_run(path, run_file)
+
+    assert run_file.run.server is not None
+    assert run_file.run.server.tokenizer == ServerTokenizer(**tokenizer)
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert header["server"]["tokenizer"] == tokenizer
+
+
+def test_a_run_refuses_an_estimating_server(tmp_path):
+    golden = [question("q1", ["https://example.com/a"])]
+    estimating = {**VERSION, "tokenizer": {"name": "estimate"}}
+    server = RetrievalServer({"Question q1?": [chunk("doc-a", "chunk-1")]})
+    manifest_path = write_manifest_lines(
+        tmp_path / "manifest.jsonl",
+        [
+            {
+                "source_id": "https://example.com/a",
+                "document_id": "doc-a",
+                "file_name": "a.md",
+                "status": "completed",
+                "duplicate": False,
+                "error": "",
+            }
+        ],
+    )
+
+    with (
+        make_client(server, (estimating,)) as client,
+        pytest.raises(AblationAborted, match="without the real tokenizer"),
+    ):
+        run_ablation(
+            client,
+            golden,
+            load_manifest(manifest_path),
+            RetrievalConfig(name="dense", techniques=("dense",)),
+            clock=scripted_clock([0.0]),
+        )
 
 
 def test_a_retrieval_run_records_the_server_and_each_response_model_role(tmp_path):

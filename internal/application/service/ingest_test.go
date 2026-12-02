@@ -287,6 +287,23 @@ func assertAtMostOneArticlePerChunk(t *testing.T, chunks []*types.Chunk) {
 	}
 }
 
+func TestChunkTextTrimsExactlyAsTheChunkerCounts(t *testing.T) {
+	for _, c := range []types.Chunk{
+		{Content: "body"},
+		{Content: "\n\n  body  \n"},
+		{Content: "\n body \n", ContextHeader: "# Heading"},
+		{Content: "\t\n", ContextHeader: "# Only a header"},
+	} {
+		want := chunker.Chunk{
+			Content:       c.Content,
+			ContextHeader: c.ContextHeader,
+		}.EmbeddingContent()
+		if got := chunkText(&c); got != want {
+			t.Errorf("chunkText(%q, %q) = %q, want the chunker's %q", c.ContextHeader, c.Content, got, want)
+		}
+	}
+}
+
 func TestParseAndChunkSplitsWithTheConfiguredStrategy(t *testing.T) {
 	sample := readLegalSample(t)
 	auto := chunker.SplitterConfig{

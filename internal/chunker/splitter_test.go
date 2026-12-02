@@ -8,7 +8,12 @@ import (
 )
 
 func recursiveCfg(size, overlap int) SplitterConfig {
-	return SplitterConfig{ChunkSize: size, ChunkOverlap: overlap, Strategy: StrategyRecursive}
+	return SplitterConfig{
+		ChunkSize:    size,
+		ChunkOverlap: overlap,
+		Strategy:     StrategyRecursive,
+		Tokenizer:    runeTokenizer{},
+	}
 }
 
 // assertPositions checks the position invariant: every Chunk's Content is
@@ -304,21 +309,18 @@ func TestAProtectedSpanOverTheChunkSizeStaysWhole(t *testing.T) {
 	})
 }
 
-func TestTokenLimitCapsEveryChunkIncludingProtectedSpans(t *testing.T) {
+func TestTokenizerCapsEveryChunkIncludingProtectedSpans(t *testing.T) {
 	var rows strings.Builder
 	rows.WriteString("| Bậc | Thuế suất |\n|---|---|\n")
 	for i := range 80 {
 		fmt.Fprintf(&rows, "| %d | %d%% |\n", i, i)
 	}
 	text := prose(4, 4) + "\n\n" + rows.String() + "\n" + prose(2, 3)
-	cfg := SplitterConfig{TokenLimit: 100, Languages: []string{LangVietnamese}, Strategy: StrategyRecursive}
-	budget := CharsForTokenLimit(100, LangVietnamese)
+	cfg := SplitterConfig{ChunkSize: 100, Strategy: StrategyRecursive, Tokenizer: wordTokenizer{}}
 
 	chunks := Split(text, cfg)
 	assertPositions(t, text, chunks)
-	if got := maxRunes(chunks); got > budget {
-		t.Fatalf("largest chunk has %d runes, the token limit allows %d", got, budget)
-	}
+	assertTokenBudget(t, text, chunks, cfg)
 }
 
 func TestOverlapStartsAtASemanticBoundary(t *testing.T) {
@@ -348,8 +350,10 @@ func TestOverlapStartsAtASemanticBoundary(t *testing.T) {
 	if overlapped == 0 {
 		t.Fatal("no chunk overlaps the one before it")
 	}
-	if maxRunes(chunks) > 200 {
-		t.Fatalf("largest chunk has %d runes, size is 200", maxRunes(chunks))
+	for i, c := range chunks {
+		if n := (runeTokenizer{}).Count(c.EmbeddingContent()); n > 200 {
+			t.Fatalf("chunk %d embeds %d tokens, size is 200", i, n)
+		}
 	}
 	if got := restore(t, text, chunks); got != text {
 		t.Fatal("chunks do not restore the text")

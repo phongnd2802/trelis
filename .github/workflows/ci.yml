@@ -64,8 +64,15 @@ jobs:
           workspaces: third_party/anydoc-go
       - name: Install golangci-lint (version pinned in Makefile)
         run: make tools
+      - name: Cache tokenizer files
+        uses: actions/cache@v4
+        with:
+          path: third_party/tokenizers
+          key: tokenizer-${{ hashFiles('scripts/fetch-tokenizer.sh') }}
       - name: Build anydoc archive
         run: make anydoc-lib
+      - name: Fetch tokenizer files
+        run: make tokenizer
       - name: Lint
         run: make lint-linked
       - name: Vet
@@ -127,6 +134,13 @@ jobs:
         with:
           path: eval/data/multihop-rag
           key: multihop-rag-71ac0d0bd1f951d2d6b70311f7d2ae404e1ffa82
+      - name: Cache tokenizer files
+        uses: actions/cache@v4
+        with:
+          path: third_party/tokenizers
+          key: tokenizer-${{ hashFiles('scripts/fetch-tokenizer.sh') }}
+      - name: Fetch tokenizer files
+        run: make tokenizer
       - name: Replay smoke eval
         run: scripts/eval-smoke.sh replay --out smoke-results
       # The current push run is still in progress, so --status success never

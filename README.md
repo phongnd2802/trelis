@@ -8,7 +8,7 @@ which retrieval techniques actually help. The domain language is in
 
 ```sh
 make dev-up   # Postgres, Neo4j and Temporal in Docker (compose.dev.yaml)
-make dev      # Trelis on the host, with the anydoc engine linked
+make dev      # Trelis on the host, with the anydoc engine and the pinned tokenizer linked
 ```
 
 `make stack-up` runs the whole stack, Trelis included, in Docker instead.

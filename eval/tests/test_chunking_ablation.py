@@ -79,12 +79,18 @@ class FakeTrelis:
         self.upload_raises = False
         self.document_id = "doc-1"
         self.retrieve_queries = []
+        self.uploads = 0
+        self.tokenizer = None
 
     def __call__(self, request):
         path = request.url.path
         if path == "/version":
-            return version_response({**VERSION, "chunking": self.chunking})
+            data = {**VERSION, "chunking": self.chunking}
+            if self.tokenizer is not None:
+                data["tokenizer"] = self.tokenizer
+            return version_response(data)
         if path == "/documents" and request.method == "POST":
+            self.uploads += 1
             if self.upload_raises:
                 raise RuntimeError("upload exploded")
             if self.fail_uploads:
@@ -241,6 +247,20 @@ def test_a_failed_variant_does_not_stop_the_next(tmp_path, fakes, capsys):
     assert "b: ok documents=1 embedding_tokens=100 cost=unpriced" in output.out
     assert "reason=" in output.out
     assert "instance-key-never-printed" not in output.out + output.err
+
+
+def test_an_estimating_server_starts_no_ingest(tmp_path, fakes, capsys):
+    data_dir, golden_path, variants = write_inputs(tmp_path)
+    fakes.tokenizer = {"name": "estimate"}
+
+    code = run(tmp_path, data_dir, golden_path, variants)
+
+    assert code == 1
+    assert fakes.uploads == 0
+    output = capsys.readouterr()
+    assert "without the real tokenizer" in output.out
+    assert "-tags hftokenizers" in output.out
+    assert "reason=" in output.out
 
 
 def test_a_failed_ingest_still_reports_usage_logged_before_it(tmp_path, fakes, capsys):

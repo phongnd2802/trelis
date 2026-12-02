@@ -188,9 +188,9 @@ func TestIngestStoresParentChunksWithoutEmbeddingThem(t *testing.T) {
 	// Parent Chunk is wider than its Chunks, so it is not in this set.
 	chunkTexts := make(map[string]bool, len(chunks))
 	for _, c := range chunks {
-		text := c.content
+		text := strings.TrimSpace(c.content)
 		if c.header != "" {
-			text = c.header + "\n\n" + c.content
+			text = c.header + "\n\n" + text
 		}
 		chunkTexts[text] = true
 	}

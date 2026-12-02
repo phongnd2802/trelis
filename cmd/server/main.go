@@ -58,6 +58,7 @@ import (
 	"github.com/phongnd2802/trelis/internal/prompts"
 	"github.com/phongnd2802/trelis/internal/router"
 	"github.com/phongnd2802/trelis/internal/secrets"
+	"github.com/phongnd2802/trelis/internal/tokenizer"
 	"github.com/phongnd2802/trelis/internal/tracing"
 	"github.com/phongnd2802/trelis/internal/types/interfaces"
 )
@@ -404,9 +405,21 @@ func run(configPath string, args []string) (err error) {
 	} else {
 		logger.Ctx(ctx).Warn("no Docling base URL configured; scanned Source Files will fail ingest")
 	}
+	// Chunk sizes are counted in the embedding model's own tokens, whether or
+	// not ingest can embed a Document. A lite build has only the estimate, so
+	// say once at startup which unit this process uses.
+	chunkTokenizer, tokenizerInfo, err := tokenizer.Load(cfg.Models.Embedding.Tokenizer)
+	if err != nil {
+		return err
+	}
+	if tokenizerInfo.Name == tokenizer.EstimateName {
+		logger.Ctx(ctx).Warn("chunk sizes are estimated; build with -tags hftokenizers after `make tokenizer` to count the embedding model's tokens")
+	}
+	splitterConfig := cfg.Chunking.SplitterConfig()
+	splitterConfig.Tokenizer = chunkTokenizer
 	ingestActivities := ingest.NewActivities(service.NewIngestService(dbStore, docRepo,
 		chunkRepo, eventRepo, files, parser.NewFormatRouter(cfg.Figures.Enabled, cfg.Parsing.Docling.MinCharsPerPage), embedder,
-		cfg.Chunking.SplitterConfig(), ingestOptions...), documentService)
+		splitterConfig, ingestOptions...), documentService)
 	// A conversion heartbeats on every poll, so a missed poll is a signal
 	// only if it lasts several intervals; one minute remains the floor.
 	doclingHeartbeatTimeout := max(time.Minute, 5*cfg.Parsing.Docling.PollInterval)
@@ -476,7 +489,7 @@ func run(configPath string, args []string) (err error) {
 	chunks := handler.NewChunkHandler(service.NewChunkService(chunkReader))
 	toolApprovals := handler.NewToolApprovalHandler(toolApprovalService)
 	mcpServers := handler.NewMCPServerHandler(mcpServerService)
-	version := handler.NewVersionHandler(buildinfo.Describe(cfg.Models, registry, cfg.Chunking))
+	version := handler.NewVersionHandler(buildinfo.Describe(cfg.Models, registry, cfg.Chunking, tokenizerInfo))
 
 	ready := router.Readiness{Timeout: readyTimeout, Checks: []router.Check{
 		{Name: "postgres", Probe: pool.Ping},

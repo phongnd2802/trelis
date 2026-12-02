@@ -103,7 +103,7 @@ func TestTierFallThrough(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ensureDefaults(SplitterConfig{ChunkSize: tt.size, ChunkOverlap: 0}, tt.text)
+			cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: tt.size, ChunkOverlap: 0})
 			chunks, diag := runChain(tt.text, cfg, tt.chain)
 
 			if diag.SelectedTier != tt.selected {
@@ -129,9 +129,9 @@ func TestTierFallThrough(t *testing.T) {
 }
 
 func TestTheLastTierIsReturnedEvenWhenRejected(t *testing.T) {
-	// A 20-rune size makes every Chunk tiny, which the validator rejects.
+	// A 10-token size makes every Chunk tiny, which the validator rejects.
 	text := prose(4, 4)
-	chunks, diag := SplitWithDiagnostics(text, recursiveCfg(20, 0))
+	chunks, diag := SplitWithDiagnostics(text, recursiveCfg(10, 0))
 	if len(chunks) == 0 {
 		t.Fatal("got no chunks")
 	}
@@ -155,8 +155,8 @@ func TestALargeTableDoesNotFailValidation(t *testing.T) {
 		name string
 		cfg  SplitterConfig
 	}{
-		{"split at its rows", SplitterConfig{Strategy: StrategyRecursive}},
-		{"budgeted by the token limit", SplitterConfig{TokenLimit: 300, Languages: []string{LangEnglish}, Strategy: StrategyRecursive}},
+		{"split at its rows", SplitterConfig{Tokenizer: runeTokenizer{}, Strategy: StrategyRecursive}},
+		{"budgeted by the tokenizer", SplitterConfig{ChunkSize: 300, Strategy: StrategyRecursive, Tokenizer: wordTokenizer{}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -172,7 +172,7 @@ func TestALargeTableDoesNotFailValidation(t *testing.T) {
 func TestSplitAndDiagnosticsAgree(t *testing.T) {
 	text := prose(10, 4) + "\n\n" + table
 	for _, strategy := range []string{"", StrategyAuto, StrategyRecursive, "no-such-strategy"} {
-		cfg := SplitterConfig{Strategy: strategy}
+		cfg := SplitterConfig{Tokenizer: runeTokenizer{}, Strategy: strategy}
 		withDiag, diag := SplitWithDiagnostics(text, cfg)
 		if got := Split(text, cfg); !slices.Equal(got, withDiag) {
 			t.Fatalf("strategy %q: Split and SplitWithDiagnostics disagree", strategy)
@@ -213,14 +213,14 @@ func TestAutoTierChains(t *testing.T) {
 		{
 			name:     "the heading tier is picked and accepted",
 			text:     dense.String(),
-			cfg:      SplitterConfig{ChunkSize: 200, Strategy: StrategyAuto},
+			cfg:      SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, Strategy: StrategyAuto},
 			chain:    []StrategyTier{TierHeading, TierRecursive},
 			selected: TierHeading,
 		},
 		{
 			name:     "the heading tier fragments and falls back",
 			text:     fragmented,
-			cfg:      SplitterConfig{ChunkSize: 100, Strategy: StrategyAuto},
+			cfg:      SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 50, Strategy: StrategyAuto},
 			chain:    []StrategyTier{TierHeading, TierRecursive},
 			selected: TierRecursive,
 			rejected: []TierRejection{{Tier: TierHeading, Reason: "fragmented"}},
@@ -228,21 +228,21 @@ func TestAutoTierChains(t *testing.T) {
 		{
 			name:     "sparse headings go straight to recursive",
 			text:     sparse,
-			cfg:      SplitterConfig{Strategy: StrategyAuto},
+			cfg:      SplitterConfig{Tokenizer: runeTokenizer{}, Strategy: StrategyAuto},
 			chain:    []StrategyTier{TierRecursive},
 			selected: TierRecursive,
 		},
 		{
 			name:     "the heuristic tier is picked for a legal document",
 			text:     legal,
-			cfg:      SplitterConfig{ChunkSize: DefaultChunkSize, Strategy: StrategyAuto},
+			cfg:      SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: DefaultChunkSize, Strategy: StrategyAuto},
 			chain:    []StrategyTier{TierHeuristic, TierRecursive},
 			selected: TierHeuristic,
 		},
 		{
 			name:     "the heuristic tier is picked for uppercase titles",
 			text:     uppercaseTitledDocument(),
-			cfg:      SplitterConfig{ChunkSize: 200, Strategy: StrategyAuto},
+			cfg:      SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, Strategy: StrategyAuto},
 			chain:    []StrategyTier{TierHeuristic, TierRecursive},
 			selected: TierHeuristic,
 		},
@@ -276,7 +276,7 @@ func TestAutoTierChains(t *testing.T) {
 func TestRecursiveNeverProfiles(t *testing.T) {
 	text := strings.Repeat("# Phần\n\nNội dung.\n\n", 6)
 
-	_, diag := SplitWithDiagnostics(text, SplitterConfig{Strategy: StrategyRecursive})
+	_, diag := SplitWithDiagnostics(text, SplitterConfig{Tokenizer: runeTokenizer{}, Strategy: StrategyRecursive})
 	if diag.Profile != nil {
 		t.Fatalf("profile = %+v, want nil for an explicit strategy", diag.Profile)
 	}
@@ -320,7 +320,7 @@ func TestValidateChunks(t *testing.T) {
 		{"all chunks far below the size", strings.Repeat("a", 600), evenly(strings.Repeat("a", 600), 60), 400, "quarter of the target size"},
 		{"one chunk with offsets past the text", long, []Chunk{{Content: long, Start: 0, End: 5000}}, 100, "one chunk for a document"},
 		{"content not at its offsets", "xin chào", []Chunk{{Content: "chào", Start: 0, End: 4}}, 100, "is not the source text"},
-		{"a cut table", "a\n" + table, byLines("a\n"+table, SplitterConfig{}), 1000, "cuts a protected span"},
+		{"a cut table", "a\n" + table, byLines("a\n"+table, SplitterConfig{Tokenizer: runeTokenizer{}}), 1000, "cuts a protected span"},
 		{"a cut at a row start of a big table", bigTable, []Chunk{chunkAt(bigTable, 0, 0, 30), chunkAt(bigTable, 1, 30, 220)}, 60, ""},
 		{"a cut mid-row of a big table with short rows", bigTable, []Chunk{chunkAt(bigTable, 0, 0, 25), chunkAt(bigTable, 1, 25, 220)}, 60, "cuts a protected span"},
 		{"a cut inside a row longer than the target", oneLongRow, []Chunk{chunkAt(oneLongRow, 0, 0, 70), chunkAt(oneLongRow, 1, 70, 122)}, 60, ""},
@@ -329,7 +329,7 @@ func TestValidateChunks(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := ValidateChunks(tt.text, tt.chunks, ensureDefaults(SplitterConfig{ChunkSize: tt.size, ChunkOverlap: 0}, tt.text))
+			v := ValidateChunks(tt.text, tt.chunks, NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: tt.size, ChunkOverlap: 0}))
 			if tt.reason == "" {
 				if !v.OK {
 					t.Fatalf("rejected: %s", v.Reason)
@@ -352,7 +352,8 @@ func FuzzSplitKeepsPositionsAndText(f *testing.F) {
 		if size < 1 || size > 500 || overlap < 0 || !utf8.ValidString(text) {
 			t.Skip()
 		}
-		chunks := Split(text, recursiveCfg(size, overlap))
+		cfg := recursiveCfg(size, overlap)
+		chunks := Split(text, cfg)
 		if strings.TrimSpace(text) != "" && len(chunks) == 0 {
 			t.Fatal("no chunks for non-blank text")
 		}
@@ -367,8 +368,8 @@ func FuzzSplitKeepsPositionsAndText(f *testing.F) {
 		}
 		protected := toRuneSpans(text, protectedSpans(text))
 		for i, c := range chunks {
-			if utf8.RuneCountInString(c.Content) > size && !isProtectedRun(protected, c) {
-				t.Fatalf("chunk %d has %d runes, size is %d, and is not a protected span", i, utf8.RuneCountInString(c.Content), size)
+			if n := cfg.tokenizer().Count(c.EmbeddingContent()); n > size && !isProtectedRun(protected, c) {
+				t.Fatalf("chunk %d has %d tokens, size is %d, and is not a protected span", i, n, size)
 			}
 		}
 	})

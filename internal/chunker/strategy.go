@@ -58,7 +58,7 @@ func SplitWithDiagnostics(text string, cfg SplitterConfig) ([]Chunk, *Diagnostic
 	if strings.TrimSpace(text) == "" {
 		return nil, &Diagnostics{SelectedTier: TierRecursive}
 	}
-	cfg = ensureDefaults(cfg, text)
+	cfg = NormalizeSplitterConfig(cfg)
 	chain, profile := resolveChain(text, cfg)
 	chunks, diag := runChain(text, cfg, chain)
 	diag.Profile = profile

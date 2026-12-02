@@ -840,8 +840,13 @@ is in its Judge Spec.
 as returned: the code revision, the Prompt Set Version, every Prompt Version,
 each configured model role's model and protocol, and the effective chunking
 configuration (`strategy`, `chunk_size`, `chunk_overlap`, `parent_child`,
-`parent_chunk_size`). It never carries a base
-URL or key. `response_models` maps a role to the sorted, distinct models the
+`parent_chunk_size`) and the tokenizer Chunk sizes are counted with
+(`tokenizer.name`, plus `tokenizer.sha256` for the real tokenizer; the
+estimate omits the digest). It never carries a base
+URL or key. A `retrieval run`, `answer run` or `chunking-ablation` refuses to
+start when `server.tokenizer.name` is `estimate`, before any paid call; a
+server from before the field has no `tokenizer` and is not refused.
+`response_models` maps a role to the sorted, distinct models the
 provider named in that run's chat-call trace steps: `generate`, `agent_step`,
 `rewrite_query`, `decompose_query`, `generate_hypothetical` and
 `compact_history` are `chat`, and any other step that names a response model is

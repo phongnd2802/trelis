@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestEnsureDefaults(t *testing.T) {
+func TestNormalizeSplitterConfig(t *testing.T) {
 	tests := []struct {
 		name        string
 		in          SplitterConfig
@@ -17,14 +17,11 @@ func TestEnsureDefaults(t *testing.T) {
 		{"unset size with zero overlap gets the default overlap", SplitterConfig{ChunkOverlap: 0}, DefaultChunkSize, DefaultChunkOverlap},
 		{"negative overlap becomes the default", SplitterConfig{ChunkSize: 300, ChunkOverlap: -1}, 300, DefaultChunkOverlap},
 		{"overlap is capped at half the size", SplitterConfig{ChunkSize: 100, ChunkOverlap: 90}, 100, 50},
-		{"no token limit keeps the size", SplitterConfig{ChunkSize: 800, ChunkOverlap: 10}, 800, 10},
-		// 100 tokens * 4 chars/token * 0.9 safety = 360 chars.
-		{"token limit clamps the size", SplitterConfig{ChunkSize: 10000, ChunkOverlap: 10, TokenLimit: 100, Languages: []string{LangEnglish}}, 360, 10},
-		{"token limit above the size keeps the size", SplitterConfig{ChunkSize: 200, ChunkOverlap: 10, TokenLimit: 1000, Languages: []string{LangEnglish}}, 200, 10},
+		{"an explicit size keeps it", SplitterConfig{ChunkSize: 800, ChunkOverlap: 10}, 800, 10},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := ensureDefaults(tt.in, "")
+			got := NormalizeSplitterConfig(tt.in)
 			if got.ChunkSize != tt.wantSize || got.ChunkOverlap != tt.wantOverlap {
 				t.Fatalf("size, overlap = %d, %d; want %d, %d", got.ChunkSize, got.ChunkOverlap, tt.wantSize, tt.wantOverlap)
 			}
@@ -35,24 +32,7 @@ func TestEnsureDefaults(t *testing.T) {
 	}
 }
 
-func TestTokenLimitIsTighterForVietnameseThanEnglish(t *testing.T) {
-	en := ensureDefaults(SplitterConfig{TokenLimit: 200, Languages: []string{LangEnglish}}, "")
-	vi := ensureDefaults(SplitterConfig{TokenLimit: 200, Languages: []string{LangVietnamese}}, "")
-	if vi.ChunkSize >= en.ChunkSize {
-		t.Fatalf("Vietnamese char budget %d should be below English %d", vi.ChunkSize, en.ChunkSize)
-	}
-}
-
-func TestTokenLimitDetectsTheLanguageWhenNoneIsGiven(t *testing.T) {
-	text := "Thuế thu nhập cá nhân là loại thuế trực thu, đánh vào thu nhập của cá nhân."
-	got := ensureDefaults(SplitterConfig{TokenLimit: 200}, text)
-	want := ensureDefaults(SplitterConfig{TokenLimit: 200, Languages: []string{LangVietnamese}}, "")
-	if got.ChunkSize != want.ChunkSize {
-		t.Fatalf("ChunkSize = %d, want the Vietnamese budget %d", got.ChunkSize, want.ChunkSize)
-	}
-}
-
-func TestNormalizeSplitterConfigMatchesEnsureDefaults(t *testing.T) {
+func TestNormalizeSplitterConfigDefaultsAndExplicitFields(t *testing.T) {
 	cfg := NormalizeSplitterConfig(SplitterConfig{})
 	if cfg.ChunkSize != DefaultChunkSize || cfg.ChunkOverlap != DefaultChunkOverlap {
 		t.Fatalf("size, overlap = %d, %d", cfg.ChunkSize, cfg.ChunkOverlap)
@@ -71,7 +51,7 @@ func TestNormalizeSplitterConfigMatchesEnsureDefaults(t *testing.T) {
 func TestMergePeersDefaultsAndCap(t *testing.T) {
 	defaults := DefaultConfig()
 	if !defaults.MergePeers || defaults.MinChunkSize != DefaultMinChunkSize {
-		t.Fatalf("DefaultConfig() = %+v, want merge_peers on with the %d-rune minimum", defaults, DefaultMinChunkSize)
+		t.Fatalf("DefaultConfig() = %+v, want merge_peers on with the %d-token minimum", defaults, DefaultMinChunkSize)
 	}
 	if literal := (SplitterConfig{ChunkSize: 300}); literal.MergePeers || literal.MinChunkSize != 0 {
 		t.Fatalf("a literal config = %+v, want merge_peers off and no minimum", literal)
@@ -88,16 +68,6 @@ func TestMergePeersDefaultsAndCap(t *testing.T) {
 	off := NormalizeSplitterConfig(SplitterConfig{ChunkSize: 100, MinChunkSize: 500})
 	if off.MinChunkSize != 500 {
 		t.Fatalf("MinChunkSize = %d with merge_peers off, want it left alone", off.MinChunkSize)
-	}
-}
-
-func TestTokenLimitCapsMinChunkSize(t *testing.T) {
-	cfg := ensureDefaults(SplitterConfig{MergePeers: true, TokenLimit: 10, Languages: []string{LangEnglish}}, "")
-	if cfg.ChunkSize != 36 {
-		t.Fatalf("ChunkSize = %d, want the token budget 36", cfg.ChunkSize)
-	}
-	if cfg.MinChunkSize != 35 {
-		t.Fatalf("MinChunkSize = %d, want it capped below the token budget at 35", cfg.MinChunkSize)
 	}
 }
 
@@ -141,14 +111,5 @@ func TestDetectLanguage(t *testing.T) {
 		if got := DetectLanguage(tt.text); got != tt.want {
 			t.Errorf("DetectLanguage(%q) = %q, want %q", tt.text, got, tt.want)
 		}
-	}
-}
-
-func TestCharsForTokenLimit(t *testing.T) {
-	if got := CharsForTokenLimit(100, LangEnglish); got != 360 {
-		t.Errorf("English: got %d, want 360 (4 chars/token with a 0.9 margin)", got)
-	}
-	if got := CharsForTokenLimit(0, LangEnglish); got != 0 {
-		t.Errorf("zero tokens: got %d, want 0", got)
 	}
 }

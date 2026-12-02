@@ -1,5 +1,9 @@
 // Package chunker splits a Document's text into Chunks.
 //
+// Every size in SplitterConfig is in tokens of its Tokenizer (the embedding
+// model's own tokenizer in the server), with the ContextHeader included;
+// Chunk.Start and Chunk.End are rune offsets into the parsed text.
+//
 // Split resolves a chain of tiers from SplitterConfig.Strategy, runs each
 // tier in turn, and returns the first output that ValidateChunks accepts.
 // StrategyAuto picks the heading tier when a Document's Markdown headings are
@@ -46,6 +50,13 @@ type Chunk struct {
 
 // EmbeddingContent is the text to embed: ContextHeader (when set), a blank
 // line, then Content without its surrounding whitespace.
+//
+// A Chunk's EmbeddingContent is at most the configured ChunkSize tokens,
+// except for three documented cases: a whole protected span (or a forced-cut
+// piece of one), a Chunk whose ContextHeader alone costs over half the size
+// where sectionBudget's floor lets it reach ChunkSize/2 plus the header cost,
+// and a table up to the Document's ChunkSize kept whole inside a section
+// whose breadcrumb leaves it less room.
 func (c Chunk) EmbeddingContent() string {
 	body := strings.TrimSpace(c.Content)
 	if c.ContextHeader == "" {

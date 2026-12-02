@@ -89,11 +89,14 @@ storage:
 # Chunking. A Chunk is the unit retrieval embeds and searches; with
 # parent-child mode on, ingest also stores a wider Parent Chunk around
 # consecutive Chunks as context, but only the Chunks are embedded.
+# Sizes are tokens of the embedding model's tokenizer, ContextHeader
+# included (models.embedding.tokenizer), so what the chunker counts is what
+# the embedding request sends.
 # Strategy auto tries the headings, then the heuristic sections, then the
 # recursive split; recursive always uses the recursive split alone.
 chunking:
   strategy: auto
-  # Runes per embedded Chunk, and the most runes repeated from the previous
+  # Tokens per embedded Chunk, and the most tokens repeated from the previous
   # Chunk. The overlap must be smaller than the size.
   chunk_size: 512
   chunk_overlap: 80
@@ -103,7 +106,7 @@ chunking:
   # or a table split at rows. Changing this does not re-chunk Documents
   # already ingested, as for parent_child: their Chunks stay as stored.
   merge_peers: true
-  # Runes below which a Chunk counts as undersized for merge_peers. It must
+  # Tokens below which a Chunk counts as undersized for merge_peers. It must
   # be at least 1 and less than chunk_size while merge_peers is on.
   min_chunk_size: 128
   # Store Parent Chunks around consecutive Chunks. With it off, only the
@@ -111,7 +114,7 @@ chunking:
   # their Chunks keep a NULL parent_id, so a reader of Parent Chunks falls
   # back to the Chunk.
   parent_child: false
-  # Runes per Parent Chunk, used only when parent_child is true. It must be
+  # Tokens per Parent Chunk, used only when parent_child is true. It must be
   # at least twice chunk_size.
   parent_chunk_size: 2048
 
@@ -257,6 +260,14 @@ tracing:
 #     base_url: https://api.openai.com/v1
 #     model: text-embedding-3-small
 #     batch_size: 64               # texts per request and per embed activity, at least 1
+#     # The tokenizer chunk_size, chunk_overlap, min_chunk_size and
+#     # parent_chunk_size count. It applies whether or not base_url is set,
+#     # because ingest chunks a Document even when it cannot embed it. A lite
+#     # build (no hftokenizers tag) estimates sizes and says so at startup.
+#     tokenizer:
+#       name: Qwen/Qwen3-Embedding-8B@1d8ad4ca9b3dd8059ad90a75d4983776a23d44af
+#       path: third_party/tokenizers/qwen3-embedding-8b/tokenizer.json
+#       sha256: 83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d
 #   rerank:                        # POST {base_url}/rerank
 #     base_url: https://api.jina.ai/v1
 #     model: jina-reranker-v2-base-multilingual

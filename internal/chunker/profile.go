@@ -53,6 +53,11 @@ const (
 	// same signal when ChunkSize is small and the validator's tiny-Chunk
 	// rule bites first.
 	minAverageSectionFraction = 4
+	// tinyChunkRunes is the smallest average section, in runes, that can
+	// clear the validator's tiny-Chunk rule. The profiler measures sections
+	// in runes, so a token target is converted with the mixed-script ratio
+	// before the comparison.
+	tinyChunkRunes = 50
 )
 
 // SelectTiers returns the tier chain for a profiled Document: the heading
@@ -61,9 +66,11 @@ const (
 // are structured well enough, and recursive alone when neither is. Long
 // sections are no reason to skip a structured tier: both split them inside
 // their breadcrumb. cfg must have had its defaults applied; Split passes the
-// config ensureDefaults returned.
+// config NormalizeSplitterConfig returned.
 func SelectTiers(p DocProfile, cfg SplitterConfig) []StrategyTier {
-	lower := max(tinyChunkRunes, cfg.ChunkSize/minAverageSectionFraction)
+	// ChunkSize is in tokens; the profile's section averages are in runes.
+	lower := max(tinyChunkRunes,
+		int(float64(cfg.ChunkSize/minAverageSectionFraction)*ratioFor(LangMixed)))
 	if p.HeadedSections >= minStructuredSections && p.AverageHeadedSectionRunes >= lower {
 		return []StrategyTier{TierHeading, TierRecursive}
 	}

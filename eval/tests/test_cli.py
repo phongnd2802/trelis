@@ -929,6 +929,27 @@ def test_retrieval_run_aborts_a_config_after_repeated_question_errors(
     assert len(requests) == 2
 
 
+def test_retrieval_run_refuses_an_estimating_server(tmp_path, monkeypatch, capsys):
+    def should_not_be_called(request):
+        raise AssertionError(f"request after the tokenizer refusal: {request.url}")
+
+    estimating = {**VERSION, "tokenizer": {"name": "estimate"}}
+    code, out_dir = run_retrieval(
+        tmp_path,
+        monkeypatch,
+        httpx.MockTransport(serving_version(should_not_be_called, (estimating,))),
+        "--config",
+        "dense",
+    )
+
+    assert code == 1
+    assert not (out_dir / "20260101T000000Z" / "dense.jsonl").exists()
+    output = capsys.readouterr().out
+    assert output.count("aborted:") == 1
+    assert "the server was built without the real tokenizer" in output
+    assert "-tags hftokenizers" in output
+
+
 def test_retrieval_run_zero_max_consecutive_errors_keeps_the_question_errors(
     tmp_path, monkeypatch, capsys
 ):

@@ -30,6 +30,7 @@ from .ablation_run import (
     QuestionStatus,
     RetrievalConfig,
     RunKind,
+    TokenizerRefusal,
     default_run_id,
     file_sha256,
     load_ablation_run,
@@ -54,7 +55,7 @@ from .calibration import (
     store_calibration,
 )
 from .chunking import ChunkingVariant, load_variants
-from .client import TrelisClient, TrelisError
+from .client import TrelisClient, TrelisError, estimate_tokenizer_refusal
 from .gate import DEFAULT_MAX_DROP, DEFAULT_METRICS, evaluate_gate, format_gate
 from .golden import GoldenQuestion, GoldenSetError, load_golden_set, write_golden_set
 from .graders import build_graders, default_grader_names, graders_need_judge
@@ -1202,6 +1203,9 @@ def _ingest_variant(
     usage_done = False
     try:
         with _instance_client(instance, plan, transport) as client:
+            refusal = estimate_tokenizer_refusal(client.version())
+            if refusal is not None:
+                raise CliError(refusal)
             records = ingest(
                 client,
                 plan.documents,
@@ -1415,6 +1419,9 @@ def _execute_run(
         for config, path in zip(configs, paths, strict=True):
             try:
                 run = run_one(client, principal_clients, config, golden, manifest)
+            except TokenizerRefusal as exc:
+                print(f"aborted: {exc}")
+                return 1
             except AblationAborted as exc:
                 print(f"config {config.name}: aborted: {exc}")
                 exit_code = 1

@@ -1,6 +1,7 @@
 package chunker
 
 import (
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -40,13 +41,113 @@ func ApproxTokenCount(s, lang string) int {
 	return max(1, int(float64(n)/ratioFor(lang)+0.5))
 }
 
-// CharsForTokenLimit is the rune budget that stays within tokens for lang,
-// with a 10% margin because the ratios are estimates.
-func CharsForTokenLimit(tokens int, lang string) int {
-	if tokens <= 0 {
+// Tokenizer counts tokens the way the embedding model does. Chunk sizes,
+// overlap, the merge minimum and the parent size are all measured through it,
+// so the ContextHeader a Chunk embeds is part of its budget.
+type Tokenizer interface {
+	// Count returns the number of tokens text occupies.
+	Count(text string) int
+}
+
+// EstimateTokenizer is the Tokenizer for a build without the embedding
+// model's own tokenizer: it estimates from the script mix of each text.
+type EstimateTokenizer struct{}
+
+// Count estimates text's tokens from its script mix.
+func (EstimateTokenizer) Count(text string) int {
+	return ApproxTokenCount(text, DetectLanguage(text))
+}
+
+// tokenizer returns cfg's tokenizer, or the estimate when none is set, so a
+// literal config and an unconfigured library caller still split.
+func (cfg SplitterConfig) tokenizer() Tokenizer {
+	if cfg.Tokenizer != nil {
+		return cfg.Tokenizer
+	}
+	return EstimateTokenizer{}
+}
+
+// trimmedTokens returns the tokens of text once its surrounding whitespace
+// is trimmed, matching the Content EmbeddingContent embeds.
+func trimmedTokens(tok Tokenizer, text string) int {
+	return tok.Count(strings.TrimSpace(text))
+}
+
+// chunkTokens returns the tokens a Chunk with header and content embeds.
+func chunkTokens(tok Tokenizer, header, content string) int {
+	return tok.Count(Chunk{Content: content, ContextHeader: header}.EmbeddingContent())
+}
+
+// maxTokenBytes is a generous ceiling on how many UTF-8 bytes one token
+// covers. It bounds the first window tokenPrefix measures, so cutting a huge
+// unseparated text costs work proportional to the piece, not to the whole
+// remaining text.
+const maxTokenBytes = 16
+
+// runeStart moves n back to the start of its rune.
+func runeStart(text string, n int) int {
+	if n <= 0 {
 		return 0
 	}
-	return int(float64(tokens) * ratioFor(lang) * 0.9)
+	if n >= len(text) {
+		return len(text)
+	}
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	return n
+}
+
+// prefixWithin returns the byte length of the longest prefix of text whose
+// count is at most limit, cut at a rune boundary. count sees the candidate
+// prefix, so a caller can include a header in the budget. Non-empty text
+// with limit at least 1 always yields at least one rune.
+func prefixWithin(text string, limit int, count func(string) int) int {
+	if text == "" || limit <= 0 {
+		return 0
+	}
+	hi := runeStart(text, min(len(text), limit*maxTokenBytes))
+	lo := 0
+	if hi > 0 && count(text[:hi]) <= limit {
+		lo = hi
+		if hi == len(text) {
+			return hi
+		}
+		for {
+			next := runeStart(text, min(len(text), hi*2))
+			if next <= hi {
+				break
+			}
+			hi = next
+			if count(text[:hi]) > limit {
+				break
+			}
+			lo = hi
+			if hi == len(text) {
+				return hi
+			}
+		}
+	}
+	best := lo
+	for hi-lo > 1 {
+		mid := runeStart(text, (lo+hi)/2)
+		if mid <= lo {
+			mid = runeStart(text, lo+1)
+			if mid <= lo {
+				break
+			}
+		}
+		if count(text[:mid]) <= limit {
+			best, lo = mid, mid
+			continue
+		}
+		hi = mid
+	}
+	if best == 0 {
+		_, size := utf8.DecodeRuneInString(text)
+		return size
+	}
+	return best
 }
 
 // DetectLanguage labels text by script, cheaply, for token estimates only:

@@ -1,37 +1,28 @@
 package chunker
 
 import (
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
 
-// maxProtectedSize is the most runes a protected span other than a table
+// maxProtectedSize is the most tokens a protected span other than a table
 // may hold before it is cut anyway: one Chunk of a giant code block or math
 // block would be truncated by any embedding model. Tables are split at row
 // boundaries when they pass the Chunk size, so they are never cut inside a
-// row unless that row is itself over budget. With a TokenLimit the cap is
-// that limit's rune budget instead, when lower.
-const maxProtectedSize = 7500
-
-// protectedLimit is the most runes a protected span of text may hold and
-// still be kept whole under cfg. It does not apply to tables, which the
-// recursive tier splits at rows once they pass the Chunk size.
-func protectedLimit(cfg SplitterConfig, text string) int {
-	if cfg.TokenLimit > 0 {
-		return min(maxProtectedSize, CharsForTokenLimit(cfg.TokenLimit, tokenLanguage(cfg, text)))
-	}
-	return maxProtectedSize
-}
+// row unless that row is itself over budget.
+const maxProtectedSize = 2048
 
 // forceSplitLookback is how far back from a forced cut the splitter looks
-// for a line break or space to cut after instead.
+// for a line break or space to cut after instead. It is a rune distance, not
+// a size.
 const forceSplitLookback = 200
 
 // unit is a piece of the text the merge step never cuts: a protected span,
 // a table piece, or a separator-split piece of the text between them.
-// Offsets are bytes; runes is its length in runes.
+// Offsets are bytes.
 type unit struct {
-	start, end, runes int
+	start, end int
 	// header is the ContextHeader a Chunk starting at this unit carries:
 	// the header row of a table whose body the unit starts in. It is empty
 	// for a unit at the table's first row, which holds the header in its
@@ -44,10 +35,10 @@ type unit struct {
 // whole text; a table may stay whole for the Document's Chunk size even when
 // a section's own budget is lower.
 type splitCaps struct {
-	// protected is the most runes a non-table protected span may hold and
+	// protected is the most tokens a non-table protected span may hold and
 	// still be kept whole.
 	protected int
-	// table is the size above which a table is split at its rows.
+	// table is the token size above which a table is split at its rows.
 	table int
 }
 
@@ -56,28 +47,31 @@ type splitCaps struct {
 // level only for pieces still over ChunkSize; cuts what is left over by
 // force; splits a table over ChunkSize at its rows; keeps other protected
 // spans as whole units; packs consecutive units into Chunks of at most
-// ChunkSize runes, each starting with the overlap from the one before; and
+// ChunkSize tokens, each starting with the overlap from the one before; and
 // finally fuses undersized adjacent Chunks (see mergePeers), the whole text
 // counting as one section. cfg must have its defaults applied.
 func splitRecursive(text string, cfg SplitterConfig) []Chunk {
 	chunks := splitRecursiveLimited(text, cfg, splitCaps{
-		protected: protectedLimit(cfg, text),
+		protected: maxProtectedSize,
 		table:     cfg.ChunkSize,
-	})
+	}, nil)
 	return mergePeers(text, chunks, cfg, emptyHeader)
 }
 
 // splitRecursiveLimited is splitRecursive with the Document-level caps
-// decided by the caller. The heading tier splits one section at a time but
-// must keep the whole Document's token-limit and table budgets, which its
-// language detection and size set, so it passes the caps computed from the
-// full text.
-func splitRecursiveLimited(text string, cfg SplitterConfig, caps splitCaps) []Chunk {
+// decided by the caller and the base ContextHeader a Chunk at a given
+// relative byte offset will carry. The heading tier splits one section at a
+// time but must keep the whole Document's protected and table budgets, so it
+// passes the caps computed from the full text; its base header is the
+// section's breadcrumb, so merge counts the header the joined Chunk will
+// actually embed.
+func splitRecursiveLimited(text string, cfg SplitterConfig, caps splitCaps, headerFor func(int) string) []Chunk {
 	s := splitter{
 		text:      text,
 		cfg:       cfg,
 		protected: protectedSpans(text),
 		caps:      caps,
+		headerFor: headerFor,
 	}
 	return s.merge(s.units())
 }
@@ -87,11 +81,40 @@ type splitter struct {
 	cfg       SplitterConfig
 	protected []span
 	caps      splitCaps
+	// headerFor is the base ContextHeader a Chunk starting at a relative
+	// byte offset carries, before a table header. Nil means none.
+	headerFor func(int) string
 	out       []unit
+}
+
+// baseHeader returns the header the tier gives a Chunk starting at start.
+func (s *splitter) baseHeader(start int) string {
+	if s.headerFor == nil {
+		return ""
+	}
+	return s.headerFor(start)
 }
 
 func (s *splitter) runes(start, end int) int {
 	return utf8.RuneCountInString(s.text[start:end])
+}
+
+// tokens returns the tokens of text[start:end] once its surrounding
+// whitespace is trimmed, matching the Content EmbeddingContent embeds.
+func (s *splitter) tokens(start, end int) int {
+	return trimmedTokens(s.cfg.tokenizer(), s.text[start:end])
+}
+
+// chunkTokens returns the tokens a Chunk starting at start and ending at end
+// would embed with the tier's base header and the table header above it.
+func (s *splitter) chunkTokens(start, end int, tableHeader string) int {
+	return chunkTokens(s.cfg.tokenizer(), joinContext(s.baseHeader(start), tableHeader), s.text[start:end])
+}
+
+// limitAt returns the most tokens a Chunk starting at start may embed,
+// including the header it carries and sectionBudget's half-size floor.
+func (s *splitter) limitAt(start int, tableHeader string) int {
+	return chunkLimit(s.cfg, joinContext(s.baseHeader(start), tableHeader))
 }
 
 // units splits the whole text into units, in order and without gaps.
@@ -99,18 +122,18 @@ func (s *splitter) units() []unit {
 	from := 0
 	for _, p := range s.protected {
 		s.splitFree(from, p.start, s.cfg.Separators)
-		n := s.runes(p.start, p.end)
+		n := s.tokens(p.start, p.end)
 		switch {
 		case isTableSpan(s.text, p):
 			if n > s.caps.table {
 				s.tableUnits(p)
 			} else {
-				s.out = append(s.out, unit{start: p.start, end: p.end, runes: n})
+				s.out = append(s.out, unit{start: p.start, end: p.end})
 			}
 		case n > s.caps.protected:
 			s.forceSplit(p.start, p.end, s.caps.protected)
 		default:
-			s.out = append(s.out, unit{start: p.start, end: p.end, runes: n})
+			s.out = append(s.out, unit{start: p.start, end: p.end})
 		}
 		from = p.end
 	}
@@ -120,15 +143,14 @@ func (s *splitter) units() []unit {
 
 // splitFree splits unprotected text[start:end] at the first of seps it
 // holds. Each separator becomes a unit of its own, so the merge step can
-// end a Chunk right after it; a piece still over ChunkSize is split at the
-// remaining, lower-priority separators, and then by force.
+// end a Chunk right after it; a piece still over its chunkLimit is split
+// at the remaining, lower-priority separators, and then by force.
 func (s *splitter) splitFree(start, end int, seps []string) {
 	if start >= end {
 		return
 	}
-	n := s.runes(start, end)
-	if n <= s.cfg.ChunkSize {
-		s.out = append(s.out, unit{start: start, end: end, runes: n})
+	if s.chunkTokens(start, end, "") <= s.limitAt(start, "") {
+		s.out = append(s.out, unit{start: start, end: end})
 		return
 	}
 	for i, sep := range seps {
@@ -147,7 +169,7 @@ func (s *splitter) splitFree(start, end int, seps []string) {
 		}
 		return
 	}
-	s.forceSplit(start, end, s.cfg.ChunkSize)
+	s.forceSplit(start, end, s.limitAt(start, ""))
 }
 
 // tableUnits appends the units of a table span too large for one Chunk. Rows
@@ -156,7 +178,7 @@ func (s *splitter) splitFree(start, end int, seps []string) {
 // row boundary. The first unit holds the header in its Content; later units
 // carry it as ContextHeader, and their budget leaves room for it. A row that
 // alone passes its budget is cut inside the row, and every piece after the
-// first carries the header too.
+// first carries the header too. Sizes are token counts.
 func (s *splitter) tableUnits(p span) {
 	rows := tableRows(s.text, p)
 	if len(rows) == 0 {
@@ -166,17 +188,25 @@ func (s *splitter) tableUnits(p span) {
 	header := tableHeader(s.text, rows)
 	first := true
 	for i := 0; i < len(rows); {
-		budget, carry := s.cfg.ChunkSize, ""
+		carry := ""
 		if !first {
-			budget = sectionBudget(s.cfg, header)
 			carry = header
 		}
 		start := rows[i].start
-		if s.runes(start, rows[i].end) > budget {
-			for k, seg := range s.forceCut(start, rows[i].end, budget) {
+		limit := s.limitAt(start, carry)
+		if first && header != "" {
+			// The pieces after the row's first one carry the table header.
+			limit = min(limit, s.limitAt(start, header))
+		}
+		if s.chunkTokens(start, rows[i].end, carry) > limit {
+			for k, seg := range s.forceCut(start, rows[i].end, limit, carry) {
 				segHeader := carry
-				if first && k == 0 {
-					segHeader = ""
+				if first {
+					if k == 0 {
+						segHeader = ""
+					} else {
+						segHeader = header
+					}
 				}
 				s.out = append(s.out, s.tableUnit(seg.start, seg.end, segHeader))
 			}
@@ -194,10 +224,7 @@ func (s *splitter) tableUnits(p span) {
 			if k < len(rows) {
 				boundary = rows[k].start
 			}
-			// The first boundary is a single row plus the line break after
-			// it; EmbeddingContent trims that break, so it may pass the
-			// budget even when a larger piece would not.
-			if k > i+1 && s.runes(start, boundary) > budget {
+			if s.chunkTokens(start, boundary, carry) > limit {
 				break
 			}
 			end, next = boundary, k
@@ -211,27 +238,30 @@ func (s *splitter) tableUnits(p span) {
 // tableUnit is one unit of a table piece and the header a Chunk starting
 // there carries.
 func (s *splitter) tableUnit(start, end int, header string) unit {
-	return unit{start: start, end: end, runes: s.runes(start, end), header: header}
+	return unit{start: start, end: end, header: header}
 }
 
-// forceSplit cuts text[start:end] into units of at most limit runes.
+// forceSplit cuts text[start:end] into units of at most limit tokens,
+// counting the tier's base header.
 func (s *splitter) forceSplit(start, end, limit int) {
-	for _, p := range s.forceCut(start, end, limit) {
-		s.out = append(s.out, unit{start: p.start, end: p.end, runes: s.runes(p.start, p.end)})
+	for _, p := range s.forceCut(start, end, limit, "") {
+		s.out = append(s.out, unit{start: p.start, end: p.end})
 	}
 }
 
-// forceCut returns the spans forceSplit would make, in order: pieces of at
-// most limit runes, each cut moved back to just after a line break or space
-// when one is close.
-func (s *splitter) forceCut(start, end, limit int) []span {
+// forceCut returns the spans forceSplit would make, in order: pieces whose
+// EmbeddingContent, base and table headers included, holds at most limit
+// tokens; each cut is moved back to just after a line break or space when
+// one is close.
+func (s *splitter) forceCut(start, end, limit int, tableHeader string) []span {
 	var out []span
 	for start < end {
-		cut, n := start, 0
-		for cut < end && n < limit {
-			_, size := utf8.DecodeRuneInString(s.text[cut:end])
-			cut += size
-			n++
+		cut := start + prefixWithin(s.text[start:end], limit, func(prefix string) int {
+			return s.chunkTokens(start, start+len(prefix), tableHeader)
+		})
+		if cut <= start {
+			_, size := utf8.DecodeRuneInString(s.text[start:end])
+			cut = start + size
 		}
 		if cut < end {
 			window := s.text[start:cut]
@@ -252,10 +282,11 @@ type piece struct {
 	header     string
 }
 
-// merge packs units into Chunks of at most ChunkSize runes. A unit over
-// ChunkSize (a protected span) becomes a Chunk of its own. A Chunk that
-// starts at a table body unit spends its header's runes before the rows, so
-// it packs fewer of them.
+// merge packs units into Chunks of at most their chunkLimit tokens. A unit
+// over its limit (a protected span) becomes a Chunk of its own. A Chunk that
+// starts at a table body unit spends its header's tokens before the rows, so
+// it packs fewer of them. Each candidate span is counted whole, because BPE
+// counts are not additive across a boundary.
 func (s *splitter) merge(units []unit) []Chunk {
 	var pieces []piece
 	cur := unit{}
@@ -265,10 +296,17 @@ func (s *splitter) merge(units []unit) []Chunk {
 			cur, empty = u, false
 			continue
 		}
-		gap := s.runes(cur.end, u.start)
-		if cur.runes+contextCost(cur.header)+gap+u.runes > s.cfg.ChunkSize {
-			pieces = append(pieces, piece{start: cur.start, end: cur.end, header: cur.header})
-			next, none := s.overlap(cur, u.runes)
+		// A unit ending inside a protected span is a piece the splitter cut
+		// at a budget; fusing text before it would make the cut look invalid
+		// under the Chunk's larger Content budget. Keep the piece separate.
+		if insideSpan(s.protected, u.end) {
+			pieces = append(pieces, piece(cur))
+			cur, empty = u, false
+			continue
+		}
+		if s.chunkTokens(cur.start, u.end, cur.header) > s.limitAt(cur.start, cur.header) {
+			pieces = append(pieces, piece(cur))
+			next, none := s.overlap(cur, s.tokens(u.start, u.end))
 			if none {
 				cur, empty = u, false
 				continue
@@ -276,13 +314,19 @@ func (s *splitter) merge(units []unit) []Chunk {
 			// The overlap starts in text before any table the Chunk holds,
 			// so the header of the Chunk it came from does not apply.
 			next.header = ""
+			// BPE counts are not additive, so even a tail that fits the
+			// reserved room may not fit next to u: drop it rather than
+			// overshoot the budget.
+			if s.chunkTokens(next.start, u.end, "") > s.limitAt(next.start, "") {
+				cur, empty = u, false
+				continue
+			}
 			cur = next
 		}
 		cur.end = u.end
-		cur.runes += gap + u.runes
 	}
 	if !empty {
-		pieces = append(pieces, piece{start: cur.start, end: cur.end, header: cur.header})
+		pieces = append(pieces, piece(cur))
 	}
 	return s.chunks(pieces)
 }
@@ -308,49 +352,58 @@ func (s *splitter) chunks(pieces []piece) []Chunk {
 	return out
 }
 
-// overlapLookbehind is how many runes before the overlap window are also
-// searched, so a separator the window cuts in half (at most "\r\n\r\n")
-// is still found. Only its last rune may lie before the window.
-const overlapLookbehind = 4
+// runeOffsets returns the byte offset of every rune boundary in text,
+// including its end.
+func runeOffsets(text string) []int {
+	offsets := make([]int, 0, utf8.RuneCountInString(text)+1)
+	for at := range text {
+		offsets = append(offsets, at)
+	}
+	return append(offsets, len(text))
+}
 
 // overlap returns the tail of cur that the next Chunk repeats, and whether
-// there is none. The tail starts right after a semantic boundary within
-// the last ChunkOverlap runes, never more than leaves room for the next
-// unit: a paragraph break if there is one, else a line break, else a
-// sentence end, the earliest of its kind so the overlap is as long as
-// allowed. A boundary inside a protected span, or with only whitespace
-// after it, does not count. With no boundary there is no overlap.
-func (s *splitter) overlap(cur unit, nextRunes int) (unit, bool) {
-	limit := min(s.cfg.ChunkOverlap, s.cfg.ChunkSize-nextRunes)
+// there is none. The tail holds at most min(ChunkOverlap, ChunkSize minus
+// the next unit's tokens) tokens and starts right after a semantic boundary:
+// a paragraph break if there is one, else a line break, else a sentence end,
+// the earliest of its kind so the overlap is as long as allowed. A boundary
+// inside a protected span, or with only whitespace after it, does not count.
+// With no boundary there is no overlap.
+func (s *splitter) overlap(cur unit, nextTokens int) (unit, bool) {
+	limit := min(s.cfg.ChunkOverlap, s.cfg.ChunkSize-nextTokens)
 	if limit <= 0 {
 		return unit{}, true
 	}
-	// Byte offsets of the last limit+lookbehind runes of cur, and of its end.
-	var pos []int
-	for at, n := cur.end, 0; at > cur.start && n < limit+overlapLookbehind; n++ {
-		_, size := utf8.DecodeLastRuneInString(s.text[cur.start:at])
-		at -= size
-		pos = append(pos, at)
+	text := s.text[cur.start:cur.end]
+	offsets := runeOffsets(text)
+	tok := s.cfg.tokenizer()
+	// The earliest rune start whose suffix fits limit tokens is the farthest
+	// the overlap may reach back.
+	earliest := sort.Search(len(offsets), func(i int) bool {
+		return tok.Count(text[offsets[i]:]) <= limit
+	})
+	if earliest >= len(offsets)-1 {
+		return unit{}, true
 	}
-	for i, j := 0, len(pos)-1; i < j; i, j = i+1, j-1 {
-		pos[i], pos[j] = pos[j], pos[i]
-	}
-	pos = append(pos, cur.end)
-	window := len(pos) - 1           // runes in the window
-	earliest := max(0, window-limit) // earliest rune index the overlap may start at
-
+	window := len(offsets) - 1
 	best, bestPriority := -1, 0
 	consider := func(endRune, priority int) {
 		if endRune < earliest || endRune >= window ||
-			insideSpan(s.protected, pos[endRune]) ||
-			strings.TrimSpace(s.text[pos[endRune]:cur.end]) == "" {
+			insideSpan(s.protected, cur.start+offsets[endRune]) ||
+			strings.TrimSpace(text[offsets[endRune]:]) == "" {
+			return
+		}
+		tail := text[offsets[endRune]:]
+		if tok.Count(tail) > limit {
+			// The earliest fitting start is a rune boundary, so this only
+			// guards a count that is not monotone in the starting rune.
 			return
 		}
 		if best < 0 || priority < bestPriority {
 			best, bestPriority = endRune, priority
 		}
 	}
-	at := func(i int) string { return s.text[pos[i]:pos[i+1]] }
+	at := func(i int) string { return text[offsets[i]:offsets[i+1]] }
 	for i := 0; i < window; i++ {
 		switch {
 		case i+1 < window && at(i) == "\n" && at(i+1) == "\n":
@@ -368,5 +421,5 @@ func (s *splitter) overlap(cur unit, nextRunes int) (unit, bool) {
 	if best < 0 {
 		return unit{}, true
 	}
-	return unit{start: pos[best], end: cur.end, runes: window - best}, false
+	return unit{start: cur.start + offsets[best], end: cur.end}, false
 }

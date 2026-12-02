@@ -1,7 +1,6 @@
-//go:build integration && !anydoc
+//go:build integration && !anydoc && !hftokenizers
 
 package integration
 
-// buildTags are the tags Trelis is built with: the same as this test binary,
-// so `-tags integration,anydoc` tests the linked engine.
+// buildTags are the tags Trelis is built with: the same as this test binary.
 const buildTags = ""

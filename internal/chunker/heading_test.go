@@ -16,7 +16,7 @@ type wantChunk struct {
 
 // splitHeadingText runs the heading tier with size and no overlap.
 func splitHeadingText(text string, size int) []Chunk {
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: size, ChunkOverlap: 0}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: size, ChunkOverlap: 0})
 	return splitHeading(text, cfg)
 }
 
@@ -129,7 +129,7 @@ func TestHeadingTierBodylessHeadingFeedsBreadcrumbsOnly(t *testing.T) {
 func TestHeadingTierSplitsALongSectionWithinItsBreadcrumb(t *testing.T) {
 	body := prose(4, 5)
 	text := "# Chương I\n\n" + body + "\n\n## Điều 1\n\nNgắn gọn."
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 180, ChunkOverlap: 40}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 180, ChunkOverlap: 40})
 	chunks := splitHeading(text, cfg)
 
 	assertPositions(t, text, chunks)
@@ -243,7 +243,7 @@ func TestHeadingTierContextHeaderUsesTheRealAncestors(t *testing.T) {
 func TestHeadingTierCountsTheBreadcrumbInTheBudget(t *testing.T) {
 	text := "# Chương I. Thuế thu nhập\n\n## Điều 1. Phạm vi điều chỉnh\n\n" +
 		strings.Repeat("Người nộp thuế là cá nhân cư trú và cá nhân không cư trú. ", 20)
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 150, ChunkOverlap: 0}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 150, ChunkOverlap: 0})
 	chunks := splitHeading(text, cfg)
 	assertPositions(t, text, chunks)
 	if len(chunks) < 2 {
@@ -292,7 +292,7 @@ func TestSectionBudget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := sectionBudget(SplitterConfig{ChunkSize: tt.size}, tt.header); got != tt.want {
+			if got := sectionBudget(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: tt.size}, tt.header); got != tt.want {
 				t.Fatalf("sectionBudget(size %d, header %d runes) = %d, want %d", tt.size, utf8.RuneCountInString(tt.header), got, tt.want)
 			}
 		})
@@ -306,16 +306,11 @@ func TestHeadingTierKeepsTheDocumentTokenBudget(t *testing.T) {
 		fmt.Fprintf(&rows, "| row %d | value %d |\n", i, i)
 	}
 	text := prose(2, 3) + "\n\n# Data\n\n" + rows.String()
-	cfg := ensureDefaults(SplitterConfig{TokenLimit: 100, Strategy: StrategyAuto}, text)
-	if lang := tokenLanguage(cfg, text); lang != LangVietnamese {
-		t.Fatalf("test setup: the document detects as %q, want Vietnamese", lang)
-	}
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, Strategy: StrategyAuto})
 
 	chunks := splitHeading(text, cfg)
 	assertPositions(t, text, chunks)
-	if budget := CharsForTokenLimit(100, LangVietnamese); maxRunes(chunks) > budget {
-		t.Fatalf("largest chunk has %d runes, the token limit allows %d", maxRunes(chunks), budget)
-	}
+	assertTokenBudget(t, text, chunks, cfg)
 }
 
 func TestParseATXHeading(t *testing.T) {

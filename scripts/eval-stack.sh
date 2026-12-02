@@ -411,7 +411,14 @@ case "$cmd" in
     fixtures_json=$(eval/.venv/bin/trelis-eval proxy fixtures --json --fixtures "$fixtures") || exit 1
     print_fixture_summary
 
-    go build -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" \
+    # The harness refuses a server whose Chunk sizes are estimated, so the
+    # stack's Trelis links the pinned tokenizer. Both files come from the
+    # same fetch script the Makefile calls.
+    scripts/fetch-tokenizer.sh >/dev/null
+    tokenizer_lib=$(scripts/fetch-tokenizer.sh --print-lib-dir)
+    CGO_ENABLED=1 CGO_LDFLAGS="-L$tokenizer_lib" \
+      go build -tags hftokenizers \
+      -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" \
       -o "$state/trelis" ./cmd/server
 
     start_proxy

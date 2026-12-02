@@ -116,9 +116,10 @@ LIMIT sqlc.arg(top_k);
 --
 -- The text expression below must stay identical to the index's expression in
 -- migrations/00008_bm25_chunks.sql: pg_search only uses the index when it
--- matches exactly. It must also stay identical to the text ingest embeds,
--- ContextHeader + "\n\n" + Content (chunkText in
--- internal/application/service/ingest.go).
+-- matches exactly. Both index and query the stored, untrimmed text
+-- ContextHeader || E'\n\n' || Content. Ingest's chunkText embeds the same
+-- fields with Content trimmed; that differs only in surrounding whitespace,
+-- which the word tokenizer ignores, so the indexed words are the same.
 --
 -- Ties are ordered by the Chunk text with COLLATE "C", not by its random
 -- UUID, so two fresh ingests of the same Documents return the same order: the

@@ -13,10 +13,11 @@ const (
 	StrategyRecursive = "recursive"
 )
 
-// Default sizes, in runes. 512 runes is a good general-purpose baseline;
-// 80 runes of overlap (about 15%) lets an answer that straddles a boundary
-// still be found, at little storage cost. Use 0 overlap for atomic content
-// such as FAQ entries.
+// Default sizes, in tokens of the configured Tokenizer (the embedding
+// model's own tokenizer in a linked build). 512 tokens is a good
+// general-purpose baseline; 80 tokens of overlap (about 15%) lets an answer
+// that straddles a boundary still be found, at little storage cost. Use 0
+// overlap for atomic content such as FAQ entries.
 const (
 	DefaultChunkSize    = 512
 	DefaultChunkOverlap = 80
@@ -30,9 +31,12 @@ const (
 
 // SplitterConfig configures how text is split into Chunks.
 type SplitterConfig struct {
-	// ChunkSize is the target Chunk size in runes.
+	// ChunkSize is the target Chunk size in tokens, ContextHeader included.
+	// A Chunk may exceed it only for a whole protected span, a header over
+	// half the size (sectionBudget's floor), or a table up to the Document's
+	// ChunkSize kept whole in a tighter section (see Chunk.EmbeddingContent).
 	ChunkSize int
-	// ChunkOverlap is the most runes a Chunk repeats from the end of the
+	// ChunkOverlap is the most tokens a Chunk repeats from the end of the
 	// one before it. Overlap always starts at a paragraph, line or sentence
 	// boundary; with no such boundary in range there is none. 0 with
 	// ChunkSize set means no overlap; with both unset the default applies.
@@ -43,29 +47,25 @@ type SplitterConfig struct {
 	// Strategy picks the tier chain: StrategyRecursive (also the empty
 	// value) or StrategyAuto.
 	Strategy string
-	// TokenLimit caps Chunks in approximate tokens, usually the embedding
-	// model's input limit. When set, ChunkSize is lowered to the rune
-	// budget that fits it, and no Chunk, protected spans included, is
-	// larger than that budget.
-	TokenLimit int
-	// Languages hints the language for token estimates. Empty means
-	// detect it from the text.
-	Languages []string
+	// Tokenizer counts the tokens every size is measured in. Nil means the
+	// estimate tokenizer, so a literal config and an old library caller keep
+	// working; cmd/server sets the embedding model's own tokenizer.
+	Tokenizer Tokenizer
 	// MergePeers fuses adjacent undersized Chunks of the same section after
 	// the tier splits it, so short paragraphs under one heading do not
 	// become fragment Chunks. The fused Chunk is the exact rune slice from
 	// the first Chunk's Start to the second's End. A literal config leaves
 	// it off; DefaultConfig turns it on.
 	MergePeers bool
-	// MinChunkSize is the Content size in runes below which a Chunk is
-	// undersized for MergePeers. It applies only while MergePeers is on and
-	// is kept below ChunkSize.
+	// MinChunkSize is the size in tokens below which a Chunk is undersized
+	// for MergePeers. It applies only while MergePeers is on and is kept
+	// below ChunkSize.
 	MinChunkSize int
-	// ParentChunkSize turns on parent-child splitting when over 0: Parent Chunks
-	// pack consecutive Chunks into groups of at most this many runes.
-	// NormalizeSplitterConfig raises a set value below twice ChunkSize,
-	// because a Parent Chunk barely larger than a Chunk makes the mode
-	// pointless. A negative value means off, like 0.
+	// ParentChunkSize turns on parent-child splitting when over 0: Parent
+	// Chunks pack consecutive Chunks into groups of at most this many
+	// tokens. NormalizeSplitterConfig raises a set value below twice
+	// ChunkSize, because a Parent Chunk barely larger than a Chunk makes the
+	// mode pointless. A negative value means off, like 0.
 	ParentChunkSize int
 }
 
@@ -90,8 +90,7 @@ func defaultSeparators() []string {
 // fields with the defaults, caps the overlap, keeps MinChunkSize below
 // ChunkSize, and raises a set ParentChunkSize to at least twice ChunkSize,
 // the same way Split does, so callers that store or show a config see what
-// will run. Split further lowers ChunkSize to fit TokenLimit, which can
-// depend on the text, and caps MinChunkSize again.
+// will run.
 func NormalizeSplitterConfig(cfg SplitterConfig) SplitterConfig {
 	if cfg.ChunkSize <= 0 {
 		// A config that sets neither size nor overlap wants both defaults;
@@ -118,8 +117,7 @@ func NormalizeSplitterConfig(cfg SplitterConfig) SplitterConfig {
 }
 
 // capMergePeers keeps MinChunkSize below ChunkSize, so an undersized Chunk
-// always has room to grow. Split calls it again after a TokenLimit lowers
-// ChunkSize.
+// always has room to grow.
 func capMergePeers(cfg SplitterConfig) SplitterConfig {
 	if cfg.MergePeers {
 		cfg.MinChunkSize = min(cfg.MinChunkSize, cfg.ChunkSize-1)
@@ -132,27 +130,6 @@ func capMergePeers(cfg SplitterConfig) SplitterConfig {
 func capOverlap(cfg SplitterConfig) SplitterConfig {
 	cfg.ChunkOverlap = min(cfg.ChunkOverlap, cfg.ChunkSize/2)
 	return cfg
-}
-
-// ensureDefaults is NormalizeSplitterConfig plus the token limit, which
-// needs the text when no language is given.
-func ensureDefaults(cfg SplitterConfig, text string) SplitterConfig {
-	cfg = NormalizeSplitterConfig(cfg)
-	if cfg.TokenLimit > 0 {
-		if budget := CharsForTokenLimit(cfg.TokenLimit, tokenLanguage(cfg, text)); budget > 0 && budget < cfg.ChunkSize {
-			cfg.ChunkSize = budget
-		}
-	}
-	return capMergePeers(capOverlap(cfg))
-}
-
-// tokenLanguage is the language token estimates use: the first hint in
-// cfg.Languages, or else the one detected in text.
-func tokenLanguage(cfg SplitterConfig, text string) string {
-	if len(cfg.Languages) > 0 {
-		return cfg.Languages[0]
-	}
-	return DetectLanguage(text)
 }
 
 // NormalizeLineEndings turns CRLF and CR into LF, so the same Document

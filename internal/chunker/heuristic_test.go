@@ -406,7 +406,7 @@ func TestHeuristicTierSplitsALegalDocumentAtArticles(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ensureDefaults(SplitterConfig{ChunkSize: tt.size, ChunkOverlap: 0}, text)
+			cfg := NormalizeSplitterConfig(SplitterConfig{ChunkSize: tt.size, ChunkOverlap: 0})
 			chunks := splitHeuristic(text, cfg)
 			assertPositions(t, text, chunks)
 			if v := ValidateChunks(text, chunks, cfg); !v.OK {

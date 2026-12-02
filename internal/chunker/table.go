@@ -69,21 +69,34 @@ func isTableSpan(text string, s span) bool {
 }
 
 // tableLayout is a table in rune offsets for ValidateChunks: the budget its
-// header takes, where its body starts, and its rows.
+// header takes in tokens, where its body starts, and its rows with their
+// token sizes.
 type tableLayout struct {
 	headerCost int
 	bodyStart  int
-	rows       []span
+	rows       []tableRow
+}
+
+// tableRow is one row's rune span and its token size.
+type tableRow struct {
+	span
+	tokens int
 }
 
 // tableLayoutIn returns the layout of a table span from its byte offsets
 // (byteSpan) and rune offsets (runeSpan).
-func tableLayoutIn(text string, byteSpan, runeSpan span) tableLayout {
-	rows := tableRows(text, byteSpan)
+func tableLayoutIn(text string, byteSpan, runeSpan span, tok Tokenizer) tableLayout {
+	byteRows := tableRows(text, byteSpan)
 	layout := tableLayout{
-		headerCost: contextCost(tableHeader(text, rows)),
+		headerCost: contextCost(tok, tableHeader(text, byteRows)),
 		bodyStart:  runeSpan.end,
-		rows:       toRuneSpans(text, rows),
+	}
+	runeRows := toRuneSpans(text, byteRows)
+	for i, row := range runeRows {
+		layout.rows = append(layout.rows, tableRow{
+			span:   row,
+			tokens: trimmedTokens(tok, text[byteRows[i].start:byteRows[i].end]),
+		})
 	}
 	if len(layout.rows) > 2 {
 		layout.bodyStart = layout.rows[2].start
@@ -94,7 +107,7 @@ func tableLayoutIn(text string, byteSpan, runeSpan span) tableLayout {
 // tableCutBreaksSpan reports whether a Chunk starting or ending at rune pos
 // inside table span s breaks the table: a cut is allowed at a row start, at
 // the end of a row that had to be cut, or inside a row longer than the piece
-// budget. budget is the room the Chunk has for Content after its
+// budget. budget is the room the Chunk has for Content in tokens after its
 // ContextHeader; when the Chunk starts before the table body, its Content
 // holds the header rows, which the continuation pieces do not repeat, so
 // their cost comes off the row budget too.
@@ -110,7 +123,7 @@ func tableCutBreaksSpan(s span, layout tableLayout, pos, chunkStart, budget int)
 			return false
 		}
 		if row.start < pos && pos <= row.end {
-			return row.end-row.start <= budget
+			return row.tokens <= budget
 		}
 	}
 	return true

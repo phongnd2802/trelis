@@ -24,6 +24,10 @@ go.work.sum
 /third_party/anydoc-go/patched-anydoc/
 /third_party/anydoc-go/.anydoc-*
 
+# Downloaded tokenizer files (see scripts/fetch-tokenizer.sh)
+/third_party/tokenizers/*
+!/third_party/tokenizers/README.md
+
 # Editors / OS
 .idea/
 .vscode/

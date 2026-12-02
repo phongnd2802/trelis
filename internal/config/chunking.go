@@ -10,27 +10,28 @@ import (
 // and optionally packs those Chunks into Parent Chunks. A Chunk is what
 // retrieval embeds and searches; a Parent Chunk is wider context stored
 // around consecutive Chunks and never embedded or searched itself
-// (GLOSSARY.md).
+// (GLOSSARY.md). Every size below is in tokens of the embedding model's
+// tokenizer, ContextHeader included.
 type Chunking struct {
 	// Strategy picks the tier chain: auto tries the structured tiers before
 	// the recursive one, recursive runs the recursive tier alone.
 	Strategy string `mapstructure:"strategy"`
-	// ChunkSize is the target size of an embedded Chunk in runes.
+	// ChunkSize is the target size of an embedded Chunk in tokens.
 	ChunkSize int `mapstructure:"chunk_size"`
-	// ChunkOverlap is the most runes a Chunk repeats from the one before it.
+	// ChunkOverlap is the most tokens a Chunk repeats from the one before it.
 	ChunkOverlap int `mapstructure:"chunk_overlap"`
 	// MergePeers fuses adjacent undersized Chunks of one section after it is
 	// split, so short paragraphs under one heading do not become fragment
 	// Chunks. It never fuses across a section boundary, a protected span or
 	// a table split at rows.
 	MergePeers bool `mapstructure:"merge_peers"`
-	// MinChunkSize is the Content size in runes below which a Chunk is
-	// undersized for MergePeers.
+	// MinChunkSize is the size in tokens below which a Chunk is undersized
+	// for MergePeers.
 	MinChunkSize int `mapstructure:"min_chunk_size"`
 	// ParentChild stores Parent Chunks around consecutive Chunks. Only the
 	// Chunks are embedded and searched.
 	ParentChild bool `mapstructure:"parent_child"`
-	// ParentChunkSize is the target size of a Parent Chunk in runes, used
+	// ParentChunkSize is the target size of a Parent Chunk in tokens, used
 	// only when ParentChild is on.
 	ParentChunkSize int `mapstructure:"parent_chunk_size"`
 }
