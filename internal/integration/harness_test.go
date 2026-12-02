@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/testsuite"
 
+	"github.com/phongnd2802/trelis/internal/config"
 	"github.com/phongnd2802/trelis/internal/models/modeltest"
 )
 
@@ -432,6 +433,10 @@ func trelisEnv(dbname, bucket, modelURL string) []string {
 			env = append(env, kv)
 		}
 	}
+	// The linked server loads the pinned tokenizer from the repository root,
+	// while the harness process runs from internal/integration. A lite build
+	// ignores the variable.
+	tokenizerPath, _ := filepath.Abs(filepath.Join("..", "..", config.DefaultTokenizerPath))
 	return append(env,
 		"TRELIS_SERVER_ADDR=127.0.0.1:0",
 		"TRELIS_SERVER_SHUTDOWN_TIMEOUT=5s",
@@ -458,6 +463,7 @@ func trelisEnv(dbname, bucket, modelURL string) []string {
 		"TRELIS_MODELS_CHAT_MODEL="+chatModel,
 		"TRELIS_MODELS_EMBEDDING_BASE_URL="+modelURL,
 		"TRELIS_MODELS_EMBEDDING_MODEL="+embeddingModel,
+		"TRELIS_MODELS_EMBEDDING_TOKENIZER_PATH="+tokenizerPath,
 		"TRELIS_MODELS_RERANK_BASE_URL="+modelURL,
 		"TRELIS_MODELS_RERANK_MODEL="+rerankModel,
 		"TRELIS_STORAGE_S3_ENDPOINT="+deps.s3,

@@ -778,10 +778,13 @@ The variants file is a YAML list; every `chunking` key becomes
 
 The whole file is validated before the first instance starts: a name must
 match `^[a-z0-9_]+$` (it becomes the instance name `chunk_<name>`), names must
-be unique, and `chunking` must be a non-empty mapping of scalar values. Any
-other key is passed through; a key the server does not know is ignored by the
-server, and the run header records what the server actually loaded from
-`GET /version`, never what the variants file asked for.
+be unique, and `chunking` must be a non-empty mapping of scalar values. Every
+size is in tokens of the embedding model's tokenizer (ADR-0021), which the
+server reports in `GET /version`; a server built without the real tokenizer
+reports `estimate`, and the command refuses before ingesting rather than
+compare estimated sizes. Any other key is passed through; a key the server does not
+know is ignored by the server, and the run header records what the server
+actually loaded from `GET /version`, never what the variants file asked for.
 
 The output has one directory per variant:
 

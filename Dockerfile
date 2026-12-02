@@ -16,6 +16,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party/anydoc-go/go.mod third_party/anydoc-go/
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
+# The tokenizer file and static library are downloaded here, before COPY, so
+# a source change does not refetch them. .dockerignore keeps local copies out
+# of the context; the layer cache keeps this RUN from repeating.
+COPY scripts/fetch-tokenizer.sh scripts/
+RUN scripts/fetch-tokenizer.sh
 COPY . .
 COPY --from=anydoc /src/third_party/anydoc-go/lib third_party/anydoc-go/lib
 # .git is dockerignored, so the revision cannot be read here: compose and CI
@@ -24,7 +29,8 @@ COPY --from=anydoc /src/third_party/anydoc-go/lib third_party/anydoc-go/lib
 ARG REVISION=unknown
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go build -tags anydoc -trimpath \
+    CGO_ENABLED=1 CGO_LDFLAGS="-L$(scripts/fetch-tokenizer.sh --print-lib-dir)" \
+    go build -tags anydoc,hftokenizers -trimpath \
         -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=${REVISION}" \
         -o /out/trelis ./cmd/server
 # /var/log/trelis must exist in the image, owned by nonroot, so a fresh
@@ -35,5 +41,9 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /out/trelis /trelis
 COPY --from=build --chown=65532:65532 /out/logs /var/log/trelis
 COPY config/trelis.yaml /etc/trelis/trelis.yaml
+# The pinned tokenizer.json, at the path the config's default digests. The
+# binary counts Chunk sizes with it, so the file must travel with the image.
+COPY --from=build --chown=65532:65532 /src/third_party/tokenizers/qwen3-embedding-8b/tokenizer.json /etc/trelis/tokenizer.json
+ENV TRELIS_MODELS_EMBEDDING_TOKENIZER_PATH=/etc/trelis/tokenizer.json
 EXPOSE 8080
 ENTRYPOINT ["/trelis", "-config", "/etc/trelis/trelis.yaml"]

@@ -46,7 +46,7 @@ func TestDescribeNamesTheRevisionEveryPromptAndEachConfiguredModel(t *testing.T)
 		MinChunkSize:    128,
 		ParentChild:     true,
 		ParentChunkSize: 2048,
-	})
+	}, types.TokenizerInfo{Name: "example/tokenizer@rev", SHA256: "abc123"})
 
 	if info.Revision != Revision {
 		t.Errorf("revision = %q, want %q", info.Revision, Revision)
@@ -95,6 +95,10 @@ func TestDescribeNamesTheRevisionEveryPromptAndEachConfiguredModel(t *testing.T)
 	}
 	if info.Chunking != wantChunking {
 		t.Errorf("chunking = %+v, want the loaded configuration %+v", info.Chunking, wantChunking)
+	}
+	wantTokenizer := types.TokenizerInfo{Name: "example/tokenizer@rev", SHA256: "abc123"}
+	if info.Tokenizer != wantTokenizer {
+		t.Errorf("tokenizer = %+v, want %+v", info.Tokenizer, wantTokenizer)
 	}
 
 	raw, err := json.Marshal(info)

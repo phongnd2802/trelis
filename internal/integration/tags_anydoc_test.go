@@ -1,4 +1,4 @@
-//go:build integration && anydoc
+//go:build integration && anydoc && !hftokenizers
 
 package integration
 

@@ -253,7 +253,13 @@ export TRELIS_MODELS_CHAT_API_KEY="$chat_key"
 export TRELIS_MODELS_CHAT_PROTOCOL=openai-completions
 
 # Its own session, so teardown can kill the whole `go run` process tree.
-nohup setsid go run -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" ./cmd/server -config config/trelis.yaml >"$state/trelis.log" 2>&1 &
+# The replay runs a retrieval Ablation Run, which refuses estimated Chunk
+# sizes, so the server links the pinned tokenizer.
+scripts/fetch-tokenizer.sh >/dev/null
+tokenizer_lib=$(scripts/fetch-tokenizer.sh --print-lib-dir)
+nohup setsid env CGO_ENABLED=1 CGO_LDFLAGS="-L$tokenizer_lib" \
+  go run -tags hftokenizers -ldflags "-X github.com/phongnd2802/trelis/internal/buildinfo.Revision=$(scripts/revision.sh)" \
+  ./cmd/server -config config/trelis.yaml >"$state/trelis.log" 2>&1 &
 echo $! > "$state/trelis.pid"
 wait_for 180 "Trelis at $base_url/readyz" curl -fsS -m 2 "$base_url/readyz"
 

@@ -38,8 +38,9 @@ How it was produced (2026-11-27, Trelis `6beccaa`, harness 0.1.0):
 
 - **Corpus:** all 609 MultiHop-RAG documents. That is the 320 cited by the
   sample plus the 289 others as distractors, so the search runs over the
-  whole Benchmark Corpus. Ingested as Markdown with the default chunker (512
-  tokens, 80 overlap): 16,920 Chunks.
+  whole Benchmark Corpus. Ingested as Markdown with the default chunker
+  (512 runes, 80 overlap; #274 later changed these sizes to embedding-model
+  tokens): 16,920 Chunks.
 - **Embedding:** `qwen/qwen3-embedding-8b` through OpenRouter (4,096 dims).
   The search is an exact cosine scan.
 - **Golden Set:** 500 questions, stratified by question type with seed 1

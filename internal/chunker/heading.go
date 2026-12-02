@@ -230,24 +230,23 @@ func splitHeading(text string, cfg SplitterConfig) []Chunk {
 func splitSections(text string, cfg SplitterConfig, sections []headingSection) []Chunk {
 	var out []Chunk
 	idx := runeIndex{text: text}
-	caps := splitCaps{protected: protectedLimit(cfg, text), table: cfg.ChunkSize}
+	tok := cfg.tokenizer()
+	caps := splitCaps{protected: maxProtectedSize, table: cfg.ChunkSize}
 	for _, sec := range sections {
 		base := idx.runeOffset(sec.start)
 		content := text[sec.start:sec.end]
-		n := utf8.RuneCountInString(content)
-		if n <= sectionBudget(cfg, sec.ancestors) {
+		if chunkTokens(tok, sec.ancestors, content) <= cfg.ChunkSize {
 			out = append(out, Chunk{
 				Content:       content,
 				ContextHeader: sec.ancestors,
 				Start:         base,
-				End:           base + n,
+				End:           base + utf8.RuneCountInString(content),
 			})
 			continue
 		}
 		sectionCfg := cfg
-		sectionCfg.ChunkSize = sectionBudget(cfg, sec.breadcrumb)
-		sectionCfg.ChunkOverlap = min(cfg.ChunkOverlap, sectionCfg.ChunkSize/2)
-		pieces := splitRecursiveLimited(content, sectionCfg, caps)
+		sectionCfg.ChunkOverlap = min(cfg.ChunkOverlap, cfg.ChunkSize/2)
+		pieces := splitRecursiveLimited(content, sectionCfg, caps, sec.headerFor)
 		// Fuse undersized pieces before the breadcrumb is joined, so a
 		// fused Chunk starting at the section's start keeps the
 		// ancestors-only header.
@@ -282,27 +281,35 @@ func joinContext(path, header string) string {
 	}
 }
 
-// contextCost is how many runes of a Chunk's budget its ContextHeader takes:
-// the header's runes plus the blank line EmbeddingContent joins it with, or 0
-// when there is no header.
-func contextCost(header string) int {
+// contextCost is how many tokens of a Chunk's budget its ContextHeader
+// takes: the header joined to the blank line EmbeddingContent puts between
+// it and Content, or 0 when there is no header.
+func contextCost(tok Tokenizer, header string) int {
 	if header == "" {
 		return 0
 	}
-	return utf8.RuneCountInString(header) + utf8.RuneCountInString(contextSeparator)
+	return tok.Count(header + contextSeparator)
 }
 
-// sectionBudget is the most Content runes a section's Chunk may hold so that
-// EmbeddingContent, which prepends ContextHeader and a blank line, fits
+// sectionBudget is the most Content tokens a section's Chunk may hold so
+// that EmbeddingContent, which prepends ContextHeader and a blank line, fits
 // ChunkSize. A header may not shrink Chunks below half the target: a path or
 // table header that long is over budget on its own, and pieces that small
 // would fragment. The 1 keeps a tiny ChunkSize from producing zero-length
 // pieces. A Chunk that is one protected span keeps the Document's protected
 // limit instead, because ValidateChunks requires such spans whole.
 func sectionBudget(cfg SplitterConfig, header string) int {
-	cost := contextCost(header)
+	cost := contextCost(cfg.tokenizer(), header)
 	if cost == 0 {
 		return cfg.ChunkSize
 	}
 	return max(1, cfg.ChunkSize/2, cfg.ChunkSize-cost)
+}
+
+// chunkLimit is the most tokens a Chunk with header may embed. It is the
+// ChunkSize, raised to sectionBudget's half-size floor plus the header cost
+// when the header alone is over half the target, so a very expensive header
+// does not fragment the text around it.
+func chunkLimit(cfg SplitterConfig, header string) int {
+	return sectionBudget(cfg, header) + contextCost(cfg.tokenizer(), header)
 }

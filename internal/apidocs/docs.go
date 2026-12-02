@@ -2133,7 +2133,7 @@ const docTemplate = `{
                         "bearerAuth": []
                     }
                 ],
-                "description": "Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version, the model behind each configured role and the effective chunking configuration. It never carries a base URL, API key or price.",
+                "description": "Returns the git revision this binary was built from, the Prompt Set Version, every Prompt Version, the model behind each configured role, the tokenizer Chunk sizes are counted with and the effective chunking configuration. It never carries a base URL, API key or price.",
                 "produces": [
                     "application/json"
                 ],
@@ -3169,6 +3169,17 @@ const docTemplate = `{
                 }
             }
         },
+        "types.TokenizerInfo": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string"
+                },
+                "sha256": {
+                    "type": "string"
+                }
+            }
+        },
         "types.ToolApproval": {
             "type": "object",
             "properties": {
@@ -3354,6 +3365,9 @@ const docTemplate = `{
                 },
                 "revision": {
                     "type": "string"
+                },
+                "tokenizer": {
+                    "$ref": "#/definitions/types.TokenizerInfo"
                 }
             }
         }

@@ -1,7 +1,5 @@
 package chunker
 
-import "unicode/utf8"
-
 // mergePeers fuses adjacent undersized Chunks of one section, the
 // merge_peers post-pass every tier runs after splitting it.
 //
@@ -12,14 +10,14 @@ import "unicode/utf8"
 // tier passes emptyHeader: a Chunk carrying a table header is never fused,
 // and the whole Document has no breadcrumb, so no header cost is counted.
 //
-// A pair is fused when either Chunk has fewer than MinChunkSize runes in
-// Content, neither carries a table header (so neither continues a table
+// A pair is fused when either Chunk has fewer than MinChunkSize tokens
+// embedded, neither carries a table header (so neither continues a table
 // split at rows), the boundary between them and the fused end are outside
-// protected spans, and the exact rune slice [first.Start, second.End) fits
-// the section budget. The fused Chunk keeps the first Chunk's Start and
-// ContextHeader and takes the second's End, so Content stays the source
-// text at its offsets; an overlap the splitter repeated appears once. Seq is
-// renumbered.
+// protected spans, and the exact slice [first.Start, second.End), with the
+// header it will carry, embeds within ChunkSize. The fused Chunk keeps the
+// first Chunk's Start and ContextHeader and takes the second's End, so
+// Content stays the source text at its offsets; an overlap the splitter
+// repeated appears once. Seq is renumbered.
 func mergePeers(text string, chunks []Chunk, cfg SplitterConfig, header func(Chunk) string) []Chunk {
 	if !cfg.MergePeers || len(chunks) < 2 {
 		return chunks
@@ -28,6 +26,7 @@ func mergePeers(text string, chunks []Chunk, cfg SplitterConfig, header func(Chu
 		runes:     []rune(text),
 		protected: toRuneSpans(text, protectedSpans(text)),
 		cfg:       cfg,
+		tok:       cfg.tokenizer(),
 		header:    header,
 	}
 	out := make([]Chunk, 0, len(chunks))
@@ -56,13 +55,18 @@ type peerMerge struct {
 	// inside one.
 	protected []span
 	cfg       SplitterConfig
+	tok       Tokenizer
 	header    func(Chunk) string
+}
+
+// tokens returns the tokens c embeds with its base header and table header.
+func (m peerMerge) tokens(c Chunk) int {
+	return chunkTokens(m.tok, joinContext(m.header(c), c.ContextHeader), c.Content)
 }
 
 // canFuse reports whether next may join cur under the pass's rule.
 func (m peerMerge) canFuse(cur, next Chunk) bool {
-	small := utf8.RuneCountInString(cur.Content) < m.cfg.MinChunkSize ||
-		utf8.RuneCountInString(next.Content) < m.cfg.MinChunkSize
+	small := m.tokens(cur) < m.cfg.MinChunkSize || m.tokens(next) < m.cfg.MinChunkSize
 	if !small || cur.ContextHeader != "" || next.ContextHeader != "" {
 		return false
 	}
@@ -73,7 +77,8 @@ func (m peerMerge) canFuse(cur, next Chunk) bool {
 	if insideSpan(m.protected, next.Start) || insideSpan(m.protected, next.End) {
 		return false
 	}
-	return next.End-cur.Start <= sectionBudget(m.cfg, m.header(cur))
+	fused := string(m.runes[cur.Start:next.End])
+	return chunkTokens(m.tok, joinContext(m.header(cur), cur.ContextHeader), fused) <= m.cfg.ChunkSize
 }
 
 // emptyHeader is the ContextHeader a recursive-tier Chunk carries beyond a

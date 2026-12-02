@@ -773,6 +773,13 @@ definitions:
       total_tokens:
         type: integer
     type: object
+  types.TokenizerInfo:
+    properties:
+      name:
+        type: string
+      sha256:
+        type: string
+    type: object
   types.ToolApproval:
     properties:
       answer_id:
@@ -950,6 +957,8 @@ definitions:
         type: object
       revision:
         type: string
+      tokenizer:
+        $ref: '#/definitions/types.TokenizerInfo'
     type: object
 info:
   contact: {}
@@ -2718,9 +2727,9 @@ paths:
   /version:
     get:
       description: Returns the git revision this binary was built from, the Prompt
-        Set Version, every Prompt Version, the model behind each configured role and
-        the effective chunking configuration. It never carries a base URL, API key
-        or price.
+        Set Version, every Prompt Version, the model behind each configured role,
+        the tokenizer Chunk sizes are counted with and the effective chunking configuration.
+        It never carries a base URL, API key or price.
       produces:
       - application/json
       responses:

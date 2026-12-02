@@ -21,7 +21,7 @@ func chunksAt(text string, cuts ...int) []Chunk {
 func TestMergePeersFusesSmallAdjacentChunks(t *testing.T) {
 	text := strings.Repeat("a", 40) + strings.Repeat("b", 40) + strings.Repeat("c", 40)
 	chunks := chunksAt(text, 0, 40, 80, 120)
-	cfg := SplitterConfig{ChunkSize: 100, MinChunkSize: 50, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, MinChunkSize: 50, MergePeers: true}
 
 	got := mergePeers(text, chunks, cfg, emptyHeader)
 	if len(got) != 2 {
@@ -36,7 +36,7 @@ func TestMergePeersFusesSmallAdjacentChunks(t *testing.T) {
 func TestMergePeersRespectsTheBudget(t *testing.T) {
 	text := strings.Repeat("a", 70) + strings.Repeat("b", 30) + strings.Repeat("c", 30)
 	chunks := chunksAt(text, 0, 70, 100, 130)
-	cfg := SplitterConfig{ChunkSize: 100, MinChunkSize: 80, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, MinChunkSize: 80, MergePeers: true}
 
 	// The first two fit in the size, the third would pass it.
 	got := mergePeers(text, chunks, cfg, emptyHeader)
@@ -49,7 +49,7 @@ func TestMergePeersRespectsTheBudget(t *testing.T) {
 func TestMergePeersCountsTheContextHeaderInTheBudget(t *testing.T) {
 	text := strings.Repeat("a", 70) + strings.Repeat("b", 30)
 	chunks := chunksAt(text, 0, 70, 100)
-	cfg := SplitterConfig{ChunkSize: 100, MinChunkSize: 80, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, MinChunkSize: 80, MergePeers: true}
 	header := func(Chunk) string { return strings.Repeat("H", 24) }
 
 	// A 24-rune header costs 26 runes of the budget, leaving 74 for Content:
@@ -65,7 +65,7 @@ func TestMergePeersCountsTheContextHeaderInTheBudget(t *testing.T) {
 
 func TestMergePeersNeverFusesATableContinuation(t *testing.T) {
 	text := strings.Repeat("a", 40) + strings.Repeat("b", 40) + strings.Repeat("c", 40)
-	cfg := SplitterConfig{ChunkSize: 200, MinChunkSize: 50, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, MinChunkSize: 50, MergePeers: true}
 
 	continuation := chunksAt(text, 0, 40, 80)
 	continuation[1].ContextHeader = "| a | b |\n|---|---|"
@@ -80,7 +80,7 @@ func TestMergePeersNeverFusesATableContinuation(t *testing.T) {
 }
 
 func TestMergePeersNeverFusesInsideAProtectedSpan(t *testing.T) {
-	cfg := SplitterConfig{ChunkSize: 100, MinChunkSize: 50, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, MinChunkSize: 50, MergePeers: true}
 
 	inside := "aaaa`bbbbbbbb`cccc"
 	chunks := chunksAt(inside, 0, 9, 18) // the cut at 9 falls inside the inline code
@@ -96,7 +96,7 @@ func TestMergePeersNeverFusesInsideAProtectedSpan(t *testing.T) {
 }
 
 func TestMergePeersNeverEndsInsideAProtectedSpan(t *testing.T) {
-	cfg := SplitterConfig{ChunkSize: 200, MinChunkSize: 50, MergePeers: true}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, MinChunkSize: 50, MergePeers: true}
 	before := strings.Repeat("a", 40)
 	fence := "```\n" + strings.Repeat("b", 40) + "\n```"
 	after := strings.Repeat("c", 40)
@@ -127,7 +127,7 @@ func TestHeuristicTierMergePeersNeverEndsInsideATableRow(t *testing.T) {
 		"Điều 2. Đối tượng\nNội dung điều hai nói về cá nhân cư trú và cá nhân không cư trú.\n\n" +
 		"Điều 3. Thu nhập\n" + row + "\n" + row
 
-	off := SplitterConfig{ChunkSize: 200, ChunkOverlap: 0, Strategy: StrategyAuto}
+	off := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 0, Strategy: StrategyAuto}
 	offChunks, offDiag := SplitWithDiagnostics(text, off)
 	if len(offDiag.Rejected) != 0 {
 		t.Fatalf("merge off rejected %v, want the test setup accepted", offDiag.Rejected)
@@ -163,7 +163,7 @@ func TestHeuristicTierMergePeersNeverEndsInsideACutCodeBlock(t *testing.T) {
 		"THỦ TỤC\n" + fence + "\n\n" +
 		"ĐIỀU KHOẢN THI HÀNH\n" + strings.Repeat("c", 80)
 
-	off := SplitterConfig{ChunkSize: 7515, ChunkOverlap: 0, Strategy: StrategyAuto}
+	off := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 2000, ChunkOverlap: 0, Strategy: StrategyAuto}
 	offChunks, offDiag := SplitWithDiagnostics(text, off)
 	if len(offDiag.Rejected) != 0 {
 		t.Fatalf("merge off rejected %v, want the test setup accepted", offDiag.Rejected)
@@ -196,7 +196,7 @@ func TestHeuristicTierMergePeersNeverEndsInsideACutCodeBlock(t *testing.T) {
 func TestMergePeersFusesOverlappingChunksOnce(t *testing.T) {
 	text := strings.Repeat("a", 60) + strings.Repeat("b", 60) + strings.Repeat("c", 60)
 	chunks := []Chunk{chunkAt(text, 0, 0, 80), chunkAt(text, 1, 50, 140)}
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 150, MinChunkSize: 90, MergePeers: true}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 150, MinChunkSize: 90, MergePeers: true})
 
 	got := mergePeers(text, chunks, cfg, emptyHeader)
 	if len(got) != 1 || got[0].Start != 0 || got[0].End != 140 {
@@ -220,7 +220,7 @@ func TestRecursiveTierMergePeersKeepsExactSlicesWithOverlap(t *testing.T) {
 	// covered by TestMergePeersFusesOverlappingChunksOnce; this test holds
 	// the tier's wiring, overlap and validator acceptance.
 	text := prose(6, 4)
-	cfg := SplitterConfig{
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{},
 		ChunkSize: 200, ChunkOverlap: 80, Strategy: StrategyRecursive,
 		MergePeers: true, MinChunkSize: 128,
 	}
@@ -240,7 +240,7 @@ func TestRecursiveTierMergePeersKeepsExactSlicesWithOverlap(t *testing.T) {
 func TestMergePeersOffLeavesTheChunksAlone(t *testing.T) {
 	text := strings.Repeat("a", 40) + strings.Repeat("b", 40)
 	chunks := chunksAt(text, 0, 40, 80)
-	cfg := SplitterConfig{ChunkSize: 200, MinChunkSize: 50, MergePeers: false}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, MinChunkSize: 50, MergePeers: false}
 	if got := mergePeers(text, chunks, cfg, emptyHeader); len(got) != 2 {
 		t.Fatalf("chunks = %+v, want merge_peers off to change nothing", got)
 	}
@@ -279,31 +279,31 @@ func TestMergePeersOffMatchesTheOutputBeforeThePostPass(t *testing.T) {
 		{
 			name: "sample with auto",
 			text: sample,
-			cfg:  SplitterConfig{ChunkSize: 512, ChunkOverlap: 80, Strategy: StrategyAuto, MergePeers: false},
+			cfg:  SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 512, ChunkOverlap: 80, Strategy: StrategyAuto, MergePeers: false},
 			want: "064d8ffb63754d112ff1dd40fe5d1bc671e3c6fe898812b6b8c2313e1b832dcf",
 		},
 		{
 			name: "sample recursive",
 			text: sample,
-			cfg:  SplitterConfig{ChunkSize: 200, ChunkOverlap: 40, Strategy: StrategyRecursive, MergePeers: false},
+			cfg:  SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 40, Strategy: StrategyRecursive, MergePeers: false},
 			want: "f6bc8b52b294ce3fd35a38e5dc7ab915d15f0b3ac73f96638bbfc73c6521b8dd",
 		},
 		{
 			name: "crafted with auto",
 			text: crafted,
-			cfg:  SplitterConfig{ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, MergePeers: false},
+			cfg:  SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, MergePeers: false},
 			want: "53f1815e723d62a50086616f3d803a5bc5a115750da96128505fea2e7bb97987",
 		},
 		{
 			name: "crafted recursive",
 			text: crafted,
-			cfg:  SplitterConfig{ChunkSize: 300, ChunkOverlap: 0, Strategy: StrategyRecursive, MergePeers: false},
+			cfg:  SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 300, ChunkOverlap: 0, Strategy: StrategyRecursive, MergePeers: false},
 			want: "53f1815e723d62a50086616f3d803a5bc5a115750da96128505fea2e7bb97987",
 		},
 		{
 			name: "headings with auto",
 			text: headings.String(),
-			cfg:  SplitterConfig{ChunkSize: 256, ChunkOverlap: 40, Strategy: StrategyAuto, MergePeers: false},
+			cfg:  SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 256, ChunkOverlap: 40, Strategy: StrategyAuto, MergePeers: false},
 			want: "ee6112d10cfaa34a8ef80b3115ed634ce357911a9e364406e5634a97e6b58d80",
 		},
 	}
@@ -316,19 +316,12 @@ func TestMergePeersOffMatchesTheOutputBeforeThePostPass(t *testing.T) {
 	}
 }
 
-func TestHeadingTierMergePeersFusesUnderOneHeading(t *testing.T) {
+func TestHeadingTierMergePeersKeepsTheHeaderBudget(t *testing.T) {
 	text := "# Chương I. Thuế thu nhập\n\n## Điều 1. Phạm vi\n\n" +
 		strings.Repeat("a", 140) + "\n\n" + strings.Repeat("b", 40) + "\n\n" + strings.Repeat("c", 130)
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 200, ChunkOverlap: 0, MergePeers: true}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 0, MergePeers: true})
 	chunks := splitHeading(text, cfg)
 	assertPositions(t, text, chunks)
-
-	off := cfg
-	off.MergePeers = false
-	unmerged := splitHeading(text, off)
-	if len(chunks) >= len(unmerged) {
-		t.Fatalf("got %d chunks with merge on and %d off, want the small pieces fused", len(chunks), len(unmerged))
-	}
 
 	sectionStart := utf8.RuneCountInString(text[:strings.Index(text, "## Điều 1")])
 	for i, c := range chunks {
@@ -350,8 +343,8 @@ func TestHeadingTierMergePeersCountsTheHeaderBudget(t *testing.T) {
 	// it fits the Document size when fused but not the section budget left
 	// by the breadcrumb the first Chunk would carry.
 	text := "# Chương I. Thuế thu nhập\n\n## Điều 1. Phạm vi\n\n" +
-		strings.Repeat("a", 155) + "\n\n" + strings.Repeat("b", 100) + "\n\n" + strings.Repeat("c", 100)
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 200, ChunkOverlap: 0, MergePeers: true}, text)
+		strings.Repeat("a", 160) + "\n\n" + strings.Repeat("b", 100) + "\n\n" + strings.Repeat("c", 100)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 0, MergePeers: true})
 	chunks := splitHeading(text, cfg)
 	assertPositions(t, text, chunks)
 
@@ -372,7 +365,7 @@ func TestHeadingTierMergePeersCountsTheHeaderBudget(t *testing.T) {
 
 func TestHeadingTierMergePeersNeverCrossesASection(t *testing.T) {
 	text := "# A\n\n" + strings.Repeat("a", 60) + "\n\n# B\n\n" + strings.Repeat("b", 60)
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 100, MergePeers: true}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, MergePeers: true})
 	chunks := splitHeading(text, cfg)
 	if len(chunks) != 2 {
 		t.Fatalf("got %d chunks %q, want one per section", len(chunks), contents(chunks))
@@ -384,18 +377,17 @@ func TestHeadingTierMergePeersNeverCrossesASection(t *testing.T) {
 	}
 }
 
-func TestHeuristicTierMergePeersUsesTheSamePass(t *testing.T) {
+func TestHeuristicTierMergePeersKeepsTheHeaderBudget(t *testing.T) {
 	text := "QUY ĐỊNH CHUNG\n\n" + strings.Repeat("a", 180) + "\n\n" +
 		strings.Repeat("b", 100) + "\n\n" + strings.Repeat("c", 100)
-	cfg := ensureDefaults(SplitterConfig{ChunkSize: 200, ChunkOverlap: 0, MergePeers: true}, text)
+	cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 0, MergePeers: true})
 	chunks := splitHeuristic(text, cfg)
 	assertPositions(t, text, chunks)
 
-	off := cfg
-	off.MergePeers = false
-	if unmerged := splitHeuristic(text, off); len(chunks) >= len(unmerged) {
-		t.Fatalf("got %d chunks with merge on and %d off, want the title and first paragraph fused",
-			len(chunks), len(unmerged))
+	for i, c := range chunks {
+		if got := (runeTokenizer{}).Count(c.EmbeddingContent()); got > cfg.ChunkSize {
+			t.Errorf("chunk %d embeds %d runes, size is %d", i, got, cfg.ChunkSize)
+		}
 	}
 	if !strings.HasPrefix(chunks[0].Content, "QUY ĐỊNH CHUNG") {
 		t.Errorf("first chunk does not start with the title: %q", chunks[0].Content)

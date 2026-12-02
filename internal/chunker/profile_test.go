@@ -66,7 +66,7 @@ func TestProfileDocumentCountsLegalStructure(t *testing.T) {
 	if p.HeadedSections != 0 {
 		t.Errorf("HeadedSections = %d, want 0 for a document without ATX headings", p.HeadedSections)
 	}
-	if lower := max(tinyChunkRunes, DefaultChunkSize/minAverageSectionFraction); p.AverageHeuristicSectionRunes < lower {
+	if lower := max(tinyChunkRunes, int(float64(DefaultChunkSize/minAverageSectionFraction)*ratioFor(LangMixed))); p.AverageHeuristicSectionRunes < lower {
 		t.Errorf("AverageHeuristicSectionRunes = %d, want at least %d", p.AverageHeuristicSectionRunes, lower)
 	}
 	if got := SelectTiers(p, SplitterConfig{ChunkSize: DefaultChunkSize}); !slices.Equal(got, []StrategyTier{TierHeuristic, TierRecursive}) {

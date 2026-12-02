@@ -26,6 +26,7 @@ func TestVersionReturnsTheInfoItWasBuiltWith(t *testing.T) {
 			ParentChild:     true,
 			ParentChunkSize: 2048,
 		},
+		Tokenizer: types.TokenizerInfo{Name: "Qwen/Qwen3-Embedding-8B@rev", SHA256: "abc123"},
 	}
 	h := newRouterWithVersion(keyring{"trelis_alice": alice}, info, false)
 	rec := get(t, h, "/version", "Bearer trelis_alice")

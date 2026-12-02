@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -546,16 +547,21 @@ func (s *ingestService) Complete(ctx context.Context, documentID, uploadID uuid.
 }
 
 // chunkText is the text a Chunk is embedded from: its ContextHeader, such as
-// a heading breadcrumb, above its source text when there is one. The BM25
+// a heading breadcrumb, above its source text when there is one. The source
+// text is trimmed exactly as chunker.Chunk.EmbeddingContent trims it, so the
+// token count the chunker checked is the count this process embeds. The BM25
 // index (migrations/00008_bm25_chunks.sql) and SearchBM25Chunks
-// (internal/db/queries/chunks.sql) index and search this same expression;
-// pg_search only uses the index on an exact match, so all three must change
-// together.
+// (internal/db/queries/chunks.sql) index the stored context_header and
+// content columns instead: untrimmed, ContextHeader || E'\n\n' || Content.
+// That differs from this text only in surrounding whitespace, which the word
+// tokenizer ignores, so the indexed words are the same; the index and the
+// query must still match each other exactly.
 func chunkText(c *types.Chunk) string {
+	body := strings.TrimSpace(c.Content)
 	if c.ContextHeader == "" {
-		return c.Content
+		return body
 	}
-	return c.ContextHeader + "\n\n" + c.Content
+	return c.ContextHeader + "\n\n" + body
 }
 
 // MarkFailed records that one upload of a Document failed, with a reason

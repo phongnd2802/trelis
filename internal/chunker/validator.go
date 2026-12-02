@@ -5,9 +5,9 @@ import (
 	"unicode"
 )
 
-// tinyChunkRunes is the size under which a Chunk, other than the last,
-// counts as tiny.
-const tinyChunkRunes = 50
+// tinyChunkTokens is the size in tokens under which a Chunk, other than the
+// last, counts as tiny.
+const tinyChunkTokens = 12
 
 // ValidationResult is ValidateChunks' verdict on one tier's output.
 type ValidationResult struct {
@@ -19,20 +19,20 @@ type ValidationResult struct {
 // whether the chain should fall through to the next tier. cfg must have its
 // defaults applied. Each Chunk must be the source text at its offsets and
 // must not start or end inside a protected span, unless the span is too
-// large to keep whole (see SplitterConfig.TokenLimit); a table too large for
-// one Chunk may also be cut at a row start, or anywhere inside a row that is
+// large to keep whole (see maxProtectedSize); a table too large for one
+// Chunk may also be cut at a row start, or anywhere inside a row that is
 // itself larger than the room the Chunk has for Content once its
 // ContextHeader is counted. Beyond that the check is deliberately lenient
 // and catches only plainly broken output, with T the target size
-// cfg.ChunkSize:
+// cfg.ChunkSize in tokens:
 //
 //   - no Chunks;
-//   - one Chunk for text over 2T runes that is not one protected span:
+//   - one Chunk for text over 2T tokens that is not one protected span:
 //     the tier did not split;
-//   - more than two Chunks, and over a quarter of them, under 50 runes
+//   - more than two Chunks, and over a quarter of them, under 12 tokens
 //     (the last Chunk is not counted): the tier fragmented the text;
-//   - no Chunk reaching T/4 runes for text over T: same;
-//   - a Chunk over 2T runes that is not a protected span: the tier ignored
+//   - no Chunk reaching T/4 tokens for text over T: same;
+//   - a Chunk over 2T tokens that is not a protected span: the tier ignored
 //     its budget.
 func ValidateChunks(text string, chunks []Chunk, cfg SplitterConfig) ValidationResult {
 	reject := func(format string, args ...any) ValidationResult {
@@ -42,17 +42,23 @@ func ValidateChunks(text string, chunks []Chunk, cfg SplitterConfig) ValidationR
 		return reject("no chunks")
 	}
 	target := cfg.ChunkSize
+	tok := cfg.tokenizer()
 	runes := []rune(text)
+	textTokens := tok.Count(text)
 	protectedBytes := protectedSpans(text)
 	protected := toRuneSpans(text, protectedBytes)
-	if len(chunks) == 1 && len(runes) > 2*target && !withinSpan(protected, runes, chunks[0]) {
-		return reject("one chunk for a document of %d runes", len(runes))
+	if len(chunks) == 1 && textTokens > 2*target && !withinSpan(protected, runes, chunks[0]) {
+		return reject("one chunk for a document of %d tokens", textTokens)
 	}
-	wholeLimit := protectedLimit(cfg, text)
+	wholeLimit := maxProtectedSize
+	protectedTokens := make([]int, len(protectedBytes))
+	for i, s := range protectedBytes {
+		protectedTokens[i] = tok.Count(text[s.start:s.end])
+	}
 	layouts := make([]tableLayout, len(protected))
 	for i, s := range protectedBytes {
-		if isTableSpan(text, s) && protected[i].end-protected[i].start > target {
-			layouts[i] = tableLayoutIn(text, s, protected[i])
+		if isTableSpan(text, s) && protectedTokens[i] > target {
+			layouts[i] = tableLayoutIn(text, s, protected[i], tok)
 		}
 	}
 	breaksProtectedSpan := func(pos, chunkStart, budget int) bool {
@@ -61,9 +67,9 @@ func ValidateChunks(text string, chunks []Chunk, cfg SplitterConfig) ValidationR
 			return false
 		}
 		if !isTableSpan(text, protectedBytes[i]) {
-			return protected[i].end-protected[i].start <= wholeLimit
+			return protectedTokens[i] <= wholeLimit
 		}
-		if protected[i].end-protected[i].start <= target {
+		if protectedTokens[i] <= target {
 			return true
 		}
 		return tableCutBreaksSpan(protected[i], layouts[i], pos, chunkStart, budget)
@@ -76,23 +82,23 @@ func ValidateChunks(text string, chunks []Chunk, cfg SplitterConfig) ValidationR
 		}
 		// A Chunk's Content budget is what its ContextHeader leaves of the
 		// target; a row the splitter cut inside must be longer than that.
-		budget := target - contextCost(c.ContextHeader)
+		budget := target - contextCost(tok, c.ContextHeader)
 		if breaksProtectedSpan(c.Start, c.Start, budget) || breaksProtectedSpan(c.End, c.Start, budget) {
 			return reject("chunk %d at [%d,%d) cuts a protected span", i, c.Start, c.End)
 		}
-		n := c.End - c.Start
+		n := tok.Count(c.EmbeddingContent())
 		if n > 2*target && !withinSpan(protected, runes, c) {
-			return reject("chunk %d has %d runes, over twice the target size %d", i, n, target)
+			return reject("chunk %d has %d tokens, over twice the target size %d", i, n, target)
 		}
 		longest = max(longest, n)
-		if i < len(chunks)-1 && n < tinyChunkRunes {
+		if i < len(chunks)-1 && n < tinyChunkTokens {
 			tiny++
 		}
 	}
 	if tiny > 2 && 4*tiny > len(chunks) {
-		return reject("fragmented: %d of %d chunks are under %d runes", tiny, len(chunks), tinyChunkRunes)
+		return reject("fragmented: %d of %d chunks are under %d tokens", tiny, len(chunks), tinyChunkTokens)
 	}
-	if len(runes) > target && 4*longest < target {
+	if textTokens > target && 4*longest < target {
 		return reject("no chunk reaches a quarter of the target size %d", target)
 	}
 	return ValidationResult{OK: true}

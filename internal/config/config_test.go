@@ -304,7 +304,8 @@ func TestLoadModelRoles(t *testing.T) {
 		Judge: ChatRole{Protocol: "openai-completions", Endpoint: Endpoint{
 			BaseURL: "https://api.openai.com/v1", Model: "gpt-4.1", APIKey: "sk-judge"}},
 		Embedding: EmbeddingRole{BatchSize: 16, Endpoint: Endpoint{
-			BaseURL: "http://litellm:4000/v1", Model: "text-embedding-3-small", APIKey: "sk-embed"}},
+			BaseURL: "http://litellm:4000/v1", Model: "text-embedding-3-small", APIKey: "sk-embed"},
+			Tokenizer: Tokenizer{Name: DefaultTokenizerName, Path: DefaultTokenizerPath, SHA256: DefaultTokenizerSHA256}},
 		Rerank: RerankRole{Endpoint: Endpoint{
 			BaseURL: "https://api.jina.ai/v1", Model: "jina-reranker-v2-base-multilingual", APIKey: "sk-rerank"}},
 	}
@@ -344,7 +345,8 @@ func TestLoadEmbeddingRoleOnItsOwn(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	want := EmbeddingRole{BatchSize: DefaultEmbeddingBatchSize, Endpoint: Endpoint{
-		BaseURL: "http://localhost:4000/v1", Model: "local-embed", APIKey: "sk-local"}}
+		BaseURL: "http://localhost:4000/v1", Model: "local-embed", APIKey: "sk-local"},
+		Tokenizer: Tokenizer{Name: DefaultTokenizerName, Path: DefaultTokenizerPath, SHA256: DefaultTokenizerSHA256}}
 	if cfg.Models.Embedding != want {
 		t.Errorf("Models.Embedding = %+v,\nwant             %+v", cfg.Models.Embedding, want)
 	}

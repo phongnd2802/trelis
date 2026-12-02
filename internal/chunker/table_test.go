@@ -78,9 +78,9 @@ func TestTableHeaderCarriesOver(t *testing.T) {
 			header: true,
 		},
 		{
-			name:      "a token limit budgets the header with the rows",
+			name:      "a small token budget budgets the header with the rows",
 			text:      rowsTable(40),
-			cfg:       SplitterConfig{TokenLimit: 100, Languages: []string{LangEnglish}, Strategy: StrategyRecursive},
+			cfg:       SplitterConfig{ChunkSize: 100, Strategy: StrategyRecursive, Tokenizer: wordTokenizer{}},
 			split:     true,
 			header:    true,
 			rowStarts: true,
@@ -88,7 +88,7 @@ func TestTableHeaderCarriesOver(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ensureDefaults(tt.cfg, tt.text)
+			cfg := NormalizeSplitterConfig(tt.cfg)
 			chunks := Split(tt.text, tt.cfg)
 			assertPositions(t, tt.text, chunks)
 
@@ -105,8 +105,8 @@ func TestTableHeaderCarriesOver(t *testing.T) {
 			header := tableHeaderOf(t, tt.text)
 			continuations := 0
 			for i, c := range chunks {
-				if n := utf8.RuneCountInString(c.EmbeddingContent()); n > cfg.ChunkSize {
-					t.Errorf("chunk %d embeds %d runes, size is %d", i, n, cfg.ChunkSize)
+				if n := cfg.tokenizer().Count(c.EmbeddingContent()); n > cfg.ChunkSize {
+					t.Errorf("chunk %d embeds %d tokens, size is %d", i, n, cfg.ChunkSize)
 				}
 				if tt.rowStarts && !strings.HasPrefix(c.Content, "|") {
 					t.Errorf("chunk %d starts at %q, not at a table row", i, first(c.Content, 20))
@@ -168,7 +168,7 @@ func TestStructuredTiersPrefixTheBreadcrumbToTheTableHeader(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := ensureDefaults(SplitterConfig{ChunkSize: 200, ChunkOverlap: 0}, tt.text)
+			cfg := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 200, ChunkOverlap: 0})
 			chunks := tt.split(tt.text, cfg)
 			assertPositions(t, tt.text, chunks)
 			if v := ValidateChunks(tt.text, chunks, cfg); !v.OK {
@@ -178,8 +178,8 @@ func TestStructuredTiersPrefixTheBreadcrumbToTheTableHeader(t *testing.T) {
 			want := tt.breadcrumb + "\n\n" + header
 			found := 0
 			for i, c := range chunks {
-				if n := utf8.RuneCountInString(c.EmbeddingContent()); n > cfg.ChunkSize {
-					t.Errorf("chunk %d embeds %d runes, size is %d", i, n, cfg.ChunkSize)
+				if n := cfg.tokenizer().Count(c.EmbeddingContent()); n > cfg.ChunkSize {
+					t.Errorf("chunk %d embeds %d tokens, size is %d", i, n, cfg.ChunkSize)
 				}
 				if !strings.HasSuffix(c.ContextHeader, header) {
 					continue

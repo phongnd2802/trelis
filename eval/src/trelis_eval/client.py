@@ -218,6 +218,31 @@ class ServerModel:
 
 
 @dataclass(frozen=True)
+class ServerTokenizer:
+    """The tokenizer GET /version says Chunk sizes are counted with.
+
+    A server built without the real tokenizer reports ``estimate`` and no
+    digest; a server from before the field reports no tokenizer at all.
+    """
+
+    name: str
+    sha256: str | None = None
+
+    @classmethod
+    def from_json(cls, value: Any) -> ServerTokenizer:
+        """Read the tokenizer object, rejecting a malformed one."""
+        if not isinstance(value, dict):
+            raise ValueError("field 'tokenizer' must be a JSON object")
+        name = string_field(value, "name")
+        if not name.strip():
+            raise ValueError("field 'tokenizer.name' must not be empty")
+        sha256 = optional_string_field(value, "sha256")
+        if sha256 is not None and not sha256.strip():
+            raise ValueError("field 'tokenizer.sha256' must not be empty")
+        return cls(name=name, sha256=sha256)
+
+
+@dataclass(frozen=True)
 class ServerVersion:
     """What GET /version reports about the server that ran an Ablation Run.
 
@@ -225,6 +250,8 @@ class ServerVersion:
     store it without the harness losing a field a later Trelis adds.
     ``chunking`` is the effective chunking configuration the server loaded,
     when the server reports one; a server from before the field answers None.
+    ``tokenizer`` is the tokenizer Chunk sizes are counted with, when the
+    server reports one; a server from before the field answers None.
     """
 
     revision: str
@@ -233,6 +260,7 @@ class ServerVersion:
     models: Mapping[str, ServerModel]
     raw: dict[str, Any]
     chunking: Mapping[str, Any] | None = None
+    tokenizer: ServerTokenizer | None = None
 
     @classmethod
     def from_json(cls, value: Any) -> ServerVersion:
@@ -257,6 +285,12 @@ class ServerVersion:
             except ValueError as exc:
                 raise ValueError(f"field 'models'[{role!r}]: {exc}") from exc
         chunking = _parse_chunking(value.get("chunking")) if "chunking" in value else None
+        tokenizer = None
+        if "tokenizer" in value:
+            try:
+                tokenizer = ServerTokenizer.from_json(value["tokenizer"])
+            except ValueError as exc:
+                raise ValueError(f"field 'tokenizer': {exc}") from exc
         return cls(
             revision=string_field(value, "revision"),
             prompt_set=string_field(value, "prompt_set"),
@@ -264,7 +298,23 @@ class ServerVersion:
             models=models,
             raw=dict(value),
             chunking=chunking,
+            tokenizer=tokenizer,
         )
+
+
+def estimate_tokenizer_refusal(server: ServerVersion) -> str | None:
+    """Return why a run must not start, or None when the tokenizer is real.
+
+    A server from before the field reports no tokenizer: it cannot be
+    refused, because its sizes were rune-based and its results are already
+    what they are.
+    """
+    if server.tokenizer is None or server.tokenizer.name != "estimate":
+        return None
+    return (
+        "the server was built without the real tokenizer, so Chunk sizes are "
+        "estimated; build Trelis with -tags hftokenizers after `make tokenizer`"
+    )
 
 
 def _parse_chunking(value: Any) -> Mapping[str, Any] | None:

@@ -16,11 +16,13 @@ from trelis_eval.client import (
     RetrievalAnswer,
     RetrievedChunk,
     ServerModel,
+    ServerTokenizer,
     ServerVersion,
     TraceStep,
     TrelisClient,
     TrelisError,
     Usage,
+    estimate_tokenizer_refusal,
 )
 
 BASE_URL = "http://trelis.test"
@@ -101,6 +103,80 @@ def test_version_reads_the_revision_prompt_versions_and_models():
         "method": "GET",
         "url": f"{BASE_URL}/version",
     }
+
+
+def test_version_reads_the_tokenizer():
+    data = {
+        **VERSION_DATA,
+        "tokenizer": {
+            "name": "Qwen/Qwen3-Embedding-8B@1d8ad4c",
+            "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+        },
+    }
+
+    with make_client(
+        lambda request: httpx.Response(200, json={"success": True, "data": data})
+    ) as client:
+        version = client.version()
+
+    assert version.tokenizer == ServerTokenizer(
+        name="Qwen/Qwen3-Embedding-8B@1d8ad4c",
+        sha256="83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+    )
+    assert version.raw == data
+
+
+def test_version_without_the_tokenizer_field_reports_none():
+    with make_client(
+        lambda request: httpx.Response(200, json={"success": True, "data": VERSION_DATA})
+    ) as client:
+        version = client.version()
+
+    assert version.tokenizer is None
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [
+        [],
+        "estimate",
+        {},
+        {"name": ""},
+        {"name": 1},
+        {"name": "estimate", "sha256": 1},
+        {"name": "estimate", "sha256": " "},
+    ],
+)
+def test_version_rejects_a_malformed_tokenizer(tokenizer):
+    data = {**VERSION_DATA, "tokenizer": tokenizer}
+
+    with (
+        make_client(
+            lambda request: httpx.Response(200, json={"success": True, "data": data})
+        ) as client,
+        pytest.raises(TrelisError, match="malformed version"),
+    ):
+        client.version()
+
+
+def test_estimate_tokenizer_refusal():
+    def version(tokenizer):
+        return ServerVersion(
+            revision="r",
+            prompt_set="s",
+            prompts={},
+            models={},
+            raw={},
+            tokenizer=tokenizer,
+        )
+
+    assert estimate_tokenizer_refusal(version(None)) is None
+    assert estimate_tokenizer_refusal(version(ServerTokenizer(name="real/tokenizer"))) is None
+    refusal = estimate_tokenizer_refusal(version(ServerTokenizer(name="estimate")))
+    assert refusal is not None
+    assert "without the real tokenizer" in refusal
+    assert "-tags hftokenizers" in refusal
+    assert "make tokenizer" in refusal
 
 
 def test_version_reads_the_effective_chunking_config():

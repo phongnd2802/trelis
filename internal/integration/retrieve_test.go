@@ -171,7 +171,7 @@ func (tr *trelis) chunkTexts(t *testing.T, documentID string) []string {
 		if header != "" {
 			content = header + "\n\n" + content
 		}
-		texts = append(texts, content)
+		texts = append(texts, strings.TrimSpace(content))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
@@ -258,6 +258,8 @@ func TestRetrieveParentChildReturnsParentChunksAndTheTraceThatMatchedThem(t *tes
 	tr := startWith(t,
 		"TRELIS_CHUNKING_STRATEGY=auto",
 		"TRELIS_CHUNKING_PARENT_CHILD=true",
+		"TRELIS_CHUNKING_CHUNK_SIZE=256",
+		"TRELIS_CHUNKING_PARENT_CHUNK_SIZE=512",
 	)
 	alice := tr.principalKey(t, "alice")
 	documentID := tr.upload(t, alice, "luat_mau.md", legalSample(t))

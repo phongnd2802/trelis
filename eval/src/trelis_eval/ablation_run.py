@@ -42,11 +42,13 @@ from .client import (
     QueryEvidence,
     RetrievedChunk,
     ServerModel,
+    ServerTokenizer,
     ServerVersion,
     TraceStep,
     TrelisClient,
     TrelisError,
     Usage,
+    estimate_tokenizer_refusal,
 )
 from .golden import GoldenQuestion
 from .graders import Grade, Grader, GradeStatus, GradingInput, validate_grader_names
@@ -148,6 +150,13 @@ class AblationAborted(RuntimeError):
         self.status = status
         self.message = message
         super().__init__(message)
+
+
+class TokenizerRefusal(AblationAborted):
+    """A run refused to start because the server estimates Chunk sizes."""
+
+    def __init__(self, message: str):
+        super().__init__(None, message)
 
 
 class AnswerMode(StrEnum):
@@ -533,6 +542,9 @@ def run_ablation(
 
     started_at = utc_now()
     server = client.version()
+    refusal = estimate_tokenizer_refusal(server)
+    if refusal is not None:
+        raise TokenizerRefusal(refusal)
     results = _score_questions(
         lambda question: _score_retrieval_question(
             client_for(question.principal), question, manifest, config, top_k, clock
@@ -596,6 +608,9 @@ def run_answer_ablation(
 
     started_at = utc_now()
     server = client.version()
+    refusal = estimate_tokenizer_refusal(server)
+    if refusal is not None:
+        raise TokenizerRefusal(refusal)
     results = _score_questions(
         lambda question: _score_answer_question(
             client_for(question.principal), question, manifest, config, top_k, graders, clock
@@ -685,6 +700,10 @@ def _server_change(start: ServerVersion, end: ServerVersion) -> str | None:
         after = end.models.get(role)
         if before != after:
             changes.append(f"models.{role} {_model_name(before)} -> {_model_name(after)}")
+    if start.tokenizer != end.tokenizer:
+        changes.append(
+            f"tokenizer {_tokenizer_name(start.tokenizer)} -> {_tokenizer_name(end.tokenizer)}"
+        )
     if not changes:
         changes.append("the /version response changed")
     return "server changed mid-run: " + "; ".join(changes)
@@ -693,6 +712,11 @@ def _server_change(start: ServerVersion, end: ServerVersion) -> str | None:
 def _shown(value: str | None) -> str:
     """Render an absent prompt version distinctly from an empty one."""
     return "(absent)" if value is None else value
+
+
+def _tokenizer_name(tokenizer: ServerTokenizer | None) -> str:
+    """Name a server tokenizer, keeping "absent" distinct from "estimate"."""
+    return "(absent)" if tokenizer is None else tokenizer.name
 
 
 def _end_server_version(

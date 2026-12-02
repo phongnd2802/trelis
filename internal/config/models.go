@@ -12,8 +12,9 @@ import (
 // Models points each model role at its own provider. Every role embeds
 // Endpoint (base_url, model, api_key) and adds only what is specific to it:
 // a chat role adds its protocol, the embedding role the size of the batches
-// it sends. The rerank role needs nothing beyond its endpoint: the
-// Jina/Cohere schema carries no setting of its own.
+// it sends and the tokenizer its Chunk sizes count in. The rerank role needs
+// nothing beyond its endpoint: the Jina/Cohere schema carries no setting of
+// its own.
 //
 // A role with neither base_url nor model is unconfigured, so the service
 // starts without models until a feature needs one.
@@ -97,6 +98,10 @@ type EmbeddingRole struct {
 	// input limit: a smaller batch costs more requests but loses less work
 	// when one of them fails.
 	BatchSize int `mapstructure:"batch_size"`
+	// Tokenizer is the tokenizer Chunk sizes are counted with. It applies
+	// whether or not the role names a provider, because ingest chunks a
+	// Document even when it cannot embed it.
+	Tokenizer Tokenizer `mapstructure:"tokenizer"`
 }
 
 // rerankKey names the rerank role where its key is spelled out: in the
@@ -127,6 +132,9 @@ func init() {
 	}
 	registerEndpoint(embeddingKey)
 	defaults[embeddingKey+".batch_size"] = DefaultEmbeddingBatchSize
+	defaults[embeddingKey+".tokenizer.name"] = DefaultTokenizerName
+	defaults[embeddingKey+".tokenizer.path"] = DefaultTokenizerPath
+	defaults[embeddingKey+".tokenizer.sha256"] = DefaultTokenizerSHA256
 	registerEndpoint(rerankKey)
 }
 
@@ -218,12 +226,14 @@ func (p Price) validate(key string) []error {
 }
 
 // validate checks the embedding role under key: its endpoint like every other
-// role, plus the batch size. A batch size only matters once a provider is
-// named, so an unconfigured role is left as it is.
+// role, plus the batch size and the tokenizer pin. A batch size only matters
+// once a provider is named, so an unconfigured role is left as it is; the
+// tokenizer matters either way.
 func (r EmbeddingRole) validate(key string) []error {
 	errs := r.Endpoint.validate(key)
 	if r.Configured() && r.BatchSize < 1 {
 		errs = append(errs, fmt.Errorf("%s.batch_size must be at least 1, got %d", key, r.BatchSize))
 	}
+	errs = append(errs, r.Tokenizer.validate(key+".tokenizer")...)
 	return errs
 }

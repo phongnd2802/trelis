@@ -13,7 +13,7 @@ import (
 // adjacent parents share at most the configured overlap.
 func assertParentChild(t *testing.T, text string, cfg SplitterConfig, result ParentChildResult) {
 	t.Helper()
-	effective := ensureDefaults(cfg, text)
+	effective := NormalizeSplitterConfig(cfg)
 	children := Split(text, cfg)
 	runes := []rune(text)
 
@@ -72,8 +72,8 @@ func assertParentChild(t *testing.T, text string, cfg SplitterConfig, result Par
 				t.Errorf("child %d [%d,%d) lies outside parent %d [%d,%d)", j, c.Start, c.End, i, p.Start, p.End)
 			}
 		}
-		if n := p.End - p.Start; effective.ParentChunkSize > 0 && n > effective.ParentChunkSize && last > first {
-			t.Errorf("parent %d spans %d runes with %d children, over %d", i, n, last-first+1, effective.ParentChunkSize)
+		if n := trimmedTokens(effective.tokenizer(), p.Content); effective.ParentChunkSize > 0 && n > effective.ParentChunkSize && last > first {
+			t.Errorf("parent %d embeds %d tokens with %d children, over %d", i, n, last-first+1, effective.ParentChunkSize)
 		}
 	}
 	if last != len(result.Children)-1 {
@@ -100,11 +100,11 @@ func TestSplitParentChild(t *testing.T) {
 	fence := "```go\n" + strings.Repeat("fmt.Println(\"thuế\")\n", 20) + "```"
 	fencedDoc := prose(1, 2) + "\n\n" + fence + "\n\n" + prose(1, 2)
 
-	offCfg := SplitterConfig{ChunkSize: 120, ChunkOverlap: 0, Strategy: StrategyAuto}
-	legalCfg := SplitterConfig{ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, ParentChunkSize: 1500}
-	shortCfg := SplitterConfig{ChunkSize: 300, ChunkOverlap: 0, Strategy: StrategyAuto, ParentChunkSize: 600}
-	fenceCfg := SplitterConfig{ChunkSize: 100, ChunkOverlap: 0, Strategy: StrategyRecursive, ParentChunkSize: 200}
-	overlapCfg := SplitterConfig{ChunkSize: 200, ChunkOverlap: 80, Strategy: StrategyRecursive, ParentChunkSize: 401}
+	offCfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 120, ChunkOverlap: 0, Strategy: StrategyAuto}
+	legalCfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, ParentChunkSize: 1500}
+	shortCfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 300, ChunkOverlap: 0, Strategy: StrategyAuto, ParentChunkSize: 600}
+	fenceCfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, ChunkOverlap: 0, Strategy: StrategyRecursive, ParentChunkSize: 200}
+	overlapCfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 250, ChunkOverlap: 80, Strategy: StrategyRecursive, ParentChunkSize: 501}
 
 	tests := []struct {
 		name  string
@@ -261,15 +261,15 @@ func TestParentChunkSizeIsAtLeastTwiceTheChildSize(t *testing.T) {
 		{120, 500, 500},
 	}
 	for _, tt := range tests {
-		got := NormalizeSplitterConfig(SplitterConfig{ChunkSize: tt.size, ParentChunkSize: tt.parent})
+		got := NormalizeSplitterConfig(SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: tt.size, ParentChunkSize: tt.parent})
 		if got.ParentChunkSize != tt.want {
 			t.Errorf("ChunkSize %d, ParentChunkSize %d normalized to %d, want %d", tt.size, tt.parent, got.ParentChunkSize, tt.want)
 		}
 	}
 
 	text := prose(6, 4)
-	low := SplitParentChild(text, SplitterConfig{ChunkSize: 100, Strategy: StrategyRecursive, ParentChunkSize: 150})
-	raised := SplitParentChild(text, SplitterConfig{ChunkSize: 100, Strategy: StrategyRecursive, ParentChunkSize: 200})
+	low := SplitParentChild(text, SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, Strategy: StrategyRecursive, ParentChunkSize: 150})
+	raised := SplitParentChild(text, SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 100, Strategy: StrategyRecursive, ParentChunkSize: 200})
 	if !slices.Equal(low.Parents, raised.Parents) || !slices.Equal(low.Children, raised.Children) {
 		t.Fatal("a parent size below twice the child size did not split like the raised one")
 	}
@@ -277,7 +277,7 @@ func TestParentChunkSizeIsAtLeastTwiceTheChildSize(t *testing.T) {
 
 func TestSplitParentChildDiagnosticsAreTheChildSplit(t *testing.T) {
 	text := loadLegalSample(t)
-	cfg := SplitterConfig{ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, ParentChunkSize: 1500}
+	cfg := SplitterConfig{Tokenizer: runeTokenizer{}, ChunkSize: 300, ChunkOverlap: 60, Strategy: StrategyAuto, ParentChunkSize: 1500}
 	_, got := SplitParentChildWithDiagnostics(text, cfg)
 	_, want := SplitWithDiagnostics(text, cfg)
 
