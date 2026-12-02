@@ -827,10 +827,11 @@ a cost; without an entry the line says `cost=unpriced` and still prints the
 token count.
 
 **Cost and time estimate.** The corpus is 609 Documents and about 17,000
-Chunks per variant, so one variant embeds about 8.7 million runes at the
-default 512-rune Chunks — a few million input tokens, depending on the
-language. At an illustrative $0.02 per million input tokens that is roughly
-$0.04–$0.18, but your provider's price is the one that counts. Ingesting the
+Chunks per variant at the old 512-rune sizes, and one variant embeds about
+1.6 million input tokens whatever the token-sized `chunk_size` (1.62M at 128
+and 1.65M at 256 tokens, `baselines/chunk-tokens/`), since the whole text is
+embedded once plus the overlap. At an illustrative $0.02 per million input
+tokens that is about $0.03, but your provider's price is the one that counts. Ingesting the
 Documents dominates wall-clock time: budget tens of minutes per variant.
 These are estimates, not measurements; the command prints the actual
 embedding token count for each variant.
