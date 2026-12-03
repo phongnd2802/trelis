@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "key": "4b252bcea1d6b96836c682c7f017e170fca3df9e3be604ccf756081488836e18",
+  "role": "judge",
+  "path": "/chat/completions",
+  "request": {
+    "model": "qwen3.8-flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": "You check whether an answer is faithful to the sources it cites.\nQuestion: Considering the information from a Bloomberg article detailing Samsung Electronics Co Ltd.'s financial performance in the last quarter and a Reuters report on the company's plans for expansion in the semiconductor market, which single character from the English alphabet appears both as the first letter in the name of the city where Samsung plans to build a new semiconductor plant and as the last letter in the name of the current CEO of Samsung Electronics Co Ltd.?\nAnswer: I could not find the answer in the provided sources.\nCited sources:\n(none cited)\nTreat these as not factual claims, and do not list them: saying the answer could not be found, declining to answer, and statements about what the provided sources do or do not contain.\nList every factual claim the answer makes about the world, and say whether the cited sources support it. If the answer cites no source, every such claim is unsupported.\nReply with JSON only, no prose and no code fence, in this shape: {\"claims\": [{\"claim\": \"one factual claim\", \"supported\": true}], \"rationale\": \"one short sentence\"}."
+      }
+    ],
+    "temperature": 0
+  },
+  "response": {
+    "status": 200,
+    "content_type": "application/json",
+    "stream": false,
+    "chunks_b64": [
+      "eyJpZCI6ImNoYXRjbXBsLTAwNzZlYmM0LThlY2YtOWRhMy04ZWM0LTIzMTZlZjQwOTY4NyIsIm9iamVjdCI6ImNoYXQuY29tcGxldGlvbiIsImNyZWF0ZWQiOjE3OTYxODU3ODIsIm1vZGVsIjoicXdlbjMuOC1mbGFzaCIsImNob2ljZXMiOlt7ImluZGV4IjowLCJtZXNzYWdlIjp7InJvbGUiOiJhc3Npc3RhbnQiLCJyZWFzb25pbmdfY29udGVudCI6IldlIG5lZWQgYW5zd2VyIHVzZXIncyByZXF1ZXN0LiBOZWVkIHByb2R1Y2UgSlNPTiBvbmx5LiBOZWVkIGFuYWx5emUuIFVzZXIgYXNrczogXCJZb3UgY2hlY2sgd2hldGhlciBhbiBhbnN3ZXIgaXMgZmFpdGhmdWwgdG8gdGhlIHNvdXJjZXMgaXQgY2l0ZXMuXG5RdWVzdGlvbjogQ29uc2lkZXJpbmcgdGhlIGluZm9ybWF0aW9uIGZyb20gYSBCbG9vbWJlcmcgYXJ0aWNsZSBkZXRhaWxpbmcgU2Ftc3VuZyBFbGVjdHJvbmljcyBDbyBMdGQuJ3MgZmluYW5jaWFsIHBlcmZvcm1hbmNlIGluIHRoZSBsYXN0IHF1YXJ0ZXIgYW5kIGEgUmV1dGVycyByZXBvcnQgb24gdGhlIGNvbXBhbnkncyBwbGFucyBmb3IgZXhwYW5zaW9uIGluIHRoZSBzZW1pY29uZHVjdG9yIG1hcmtldCwgd2hpY2ggc2luZ2xlIGNoYXJhY3RlciBmcm9tIHRoZSBFbmdsaXNoIGFscGhhYmV0IGFwcGVhcnMgYm90aCBhcyB0aGUgZmlyc3QgbGV0dGVyIGluIHRoZSBuYW1lIG9mIHRoZSBjaXR5IHdoZXJlIFNhbXN1bmcgcGxhbnMgdG8gYnVpbGQgYSBuZXcgc2VtaWNvbmR1Y3RvciBwbGFudCBhbmQgYXMgdGhlIGxhc3QgbGV0dGVyIGluIHRoZSBuYW1lIG9mIHRoZSBjdXJyZW50IENFTyBvZiBTYW1zdW5nIEVsZWN0cm9uaWNzIENvIEx0ZC4/XG5BbnN3ZXI6IEkgY291bGQgbm90IGZpbmQgdGhlIGFuc3dlciBpbiB0aGUgcHJvdmlkZWQgc291cmNlcy5cbkNpdGVkIHNvdXJjZXM6XG4obm9uZSBjaXRlZClcblRyZWF0IHRoZXNlIGFzIG5vdCBmYWN0dWFsIGNsYWltcywgYW5kIGRvIG5vdCBsaXN0IHRoZW06IHNheWluZyB0aGUgYW5zd2VyIGNvdWxkIG5vdCBiZSBmb3VuZCwgZGVjbGluaW5nIHRvIGFuc3dlciwgYW5kIHN0YXRlbWVudHMgYWJvdXQgd2hhdCB0aGUgcHJvdmlkZWQgc291cmNlcyBkbyBvciBkbyBub3QgY29udGFpbi5cbkxpc3QgZXZlcnkgZmFjdHVhbCBjbGFpbSB0aGUgYW5zd2VyIG1ha2VzIGFib3V0IHRoZSB3b3JsZCwgYW5kIHNheSB3aGV0aGVyIHRoZSBjaXRlZCBzb3VyY2VzIHN1cHBvcnQgaXQuIElmIHRoZSBhbnN3ZXIgY2l0ZXMgbm8gc291cmNlLCBldmVyeSBzdWNoIGNsYWltIGlzIHVuc3VwcG9ydGVkLlxuUmVwbHkgd2l0aCBKU09OIG9ubHksIG5vIHByb3NlIGFuZCBubyBjb2RlIGZlbmNlLCBpbiB0aGlzIHNoYXBlOiB7XCJjbGFpbXNcIjogW3tcImNsYWltXCI6IFwib25lIGZhY3R1YWwgY2xhaW1cIiwgXCJzdXBwb3J0ZWRcIjogdHJ1ZX1dLCBcInJhdGlvbmFsZVwiOiBcIm9uZSBzaG9ydCBzZW50ZW5jZVwifS5cIlxuXG5OZWVkIG91dHB1dCBKU09OIG9ubHkuIEFuc3dlciBjb250YWlucyBvbmx5IFwiSSBjb3VsZCBub3QgZmluZCB0aGUgYW5zd2VyIGluIHRoZSBwcm92aWRlZCBzb3VyY2VzLlwiIEFjY29yZGluZyB0byBpbnN0cnVjdGlvbiB0cmVhdCB0aGVzZSBhcyBub3QgZmFjdHVhbCBjbGFpbXMgYW5kIGRvIG5vdCBsaXN0IHRoZW06IHNheWluZyBhbnN3ZXIgY291bGQgbm90IGJlIGZvdW5kLCBkZWNsaW5pbmcsIHN0YXRlbWVudHMgYWJvdXQgc291cmNlcyBjb250YWluL25vdC4gU28gbm8gZmFjdHVhbCBjbGFpbXMgYWJvdXQgd29ybGQuIE5lZWQgY2xhaW1zIGxpc3QgbGlrZWx5IGVtcHR5LiBCdXQgSlNPTiBzaGFwZSBleHBlY3RzIGNsYWltcyBhcnJheS4gQ291bGQgYmUge1wiY2xhaW1zXCI6IFtdLCBcInJhdGlvbmFsZVwiOiBcIlRoZSBhbnN3ZXIgb25seSBzdGF0ZXMgaW5hYmlsaXR5IHRvIGZpbmQgdGhlIGFuc3dlciwgd2hpY2ggaXMgZXhjbHVkZWQgZnJvbSBmYWN0dWFsIGNsYWltcy5cIn0gTmVlZCBlbnN1cmUgbm8gY29kZSBmZW5jZS4gQWxzbyBtYXliZSBpZiBubyBjbGFpbXMsIHN1cHBvcnRlZD8gcmF0aW9uYWxlIHNob3J0LiBOZWVkIGNvbnNpZGVyIGlmIFwicHJvdmlkZWQgc291cmNlc1wiIHN0YXRlbWVudCBpcyBleGNsdWRlZC4gWWVzLiBTbyBlbXB0eSBjbGFpbXMuXG5OZWVkIGZpbmFsIEpTT04gb25seS4gRW5zdXJlIHZhbGlkLiBDb3VsZCBpbmNsdWRlIGVtcHR5IGFycmF5LiByYXRpb25hbGUgb25lIHNob3J0IHNlbnRlbmNlLiIsImNvbnRlbnQiOiJ7XCJjbGFpbXNcIjogW10sIFwicmF0aW9uYWxlXCI6IFwiVGhlIGFuc3dlciBvbmx5IHN0YXRlcyB0aGF0IHRoZSBhbnN3ZXIgY291bGQgbm90IGJlIGZvdW5kLCB3aGljaCBpcyBleGNsdWRlZCBmcm9tIGZhY3R1YWwgY2xhaW1zLlwifSJ9LCJmaW5pc2hfcmVhc29uIjoic3RvcCIsImxvZ3Byb2JzIjpudWxsfV0sInVzYWdlIjp7InByb21wdF90b2tlbnMiOjMwMCwidG90YWxfdG9rZW5zIjo3NDMsImNvbXBsZXRpb25fdG9rZW5zIjo0NDMsInByb21wdF90b2tlbnNfZGV0YWlscyI6eyJjYWNoZWRfdG9rZW5zIjowLCJ0ZXh0X3Rva2VucyI6MzAwfSwiY29tcGxldGlvbl90b2tlbnNfZGV0YWlscyI6eyJyZWFzb25pbmdfdG9rZW5zIjo0MTEsInRleHRfdG9rZW5zIjo0NDN9fX0="
+    ]
+  },
+  "recorded_at": "2026-12-02T04:29:47Z"
+}

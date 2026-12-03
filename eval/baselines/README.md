@@ -11,6 +11,13 @@ They hold no question text, Chunk content or API key.
 another Golden Set live in their own subdirectory, reported on their own
 (`trelis-eval report eval/baselines/agent-strat100`).
 
+Chunk sizes changed unit in #274, from runes to tokens of the embedding
+model's own tokenizer (ADR-0021). Every section marked **chunking: 512 runes
+(legacy)** ingested the Corpus with rune-sized Chunks, so its numbers are not
+comparable to a run made since: compare a token-sized run only with
+`chunk-tokens/`. The answer and Leakage baselines have not been re-run with
+token sizes.
+
 Document and Chunk IDs are those of the Trelis that produced the run, so they
 mean nothing to another instance. Compare the scores, not the IDs.
 
@@ -18,7 +25,7 @@ These version-1 files load as `unknown`, so the report shows `unknown` latency
 for them (and `—` for Tokens and Cost per Correct Answer); a re-run today would
 pass the mode it used.
 
-## `dense-strat500-seed1.jsonl`
+## `dense-strat500-seed1.jsonl` — chunking: 512 runes (legacy)
 
 The first row of the Ablation Matrix: dense retrieval alone.
 
@@ -64,7 +71,7 @@ How it was produced (2026-11-27, Trelis `6beccaa`, harness 0.1.0):
   #143 has the plan and timing numbers. Compare runs only at the same
   concurrency and provider.
 
-## `bm25-strat500-seed1.jsonl` and `bm25+dense-strat500-seed1.jsonl`
+## `bm25-strat500-seed1.jsonl` and `bm25+dense-strat500-seed1.jsonl` — chunking: 512 runes (legacy)
 
 The BM25 row (#33) and the hybrid row, BM25 and dense fused with Reciprocal
 Rank Fusion at `rrf_k` 60 (#34). Both come from one command that also re-ran
@@ -109,7 +116,7 @@ How they were produced (2026-11-27, Trelis `d4b4c0b`, harness 0.1.0):
   the dense baseline before #143. Compare latency only between runs that
   made, or replayed, the same model calls.
 
-## `bm25+dense+rerank-strat500-seed1.jsonl`
+## `bm25+dense+rerank-strat500-seed1.jsonl` — chunking: 512 runes (legacy)
 
 The rerank row: BM25 and dense fused with Reciprocal Rank Fusion (`rrf_k`
 60), then reranked over the server's default 50-candidate pool.
@@ -165,7 +172,7 @@ How it was produced (2026-11-28, Trelis `2e87652`, harness 0.1.0, run
   compare latency only between runs that made, or replayed, the same model
   calls.
 
-## `agent-strat100/`: Agent Answer vs Pipeline Answer (#68)
+## `agent-strat100/`: Agent Answer vs Pipeline Answer (#68) — chunking: 512 runes (legacy)
 
 Two answer Ablation Runs from one command on a 100-question subset of the
 stratified 500: the Pipeline Answer over `bm25+dense` and the Agent Answer
@@ -250,7 +257,7 @@ How they were produced (2026-11-29, Trelis `744698a`, harness 0.1.0, run
   says nothing about latency; the agent's p50 / p95 request time was 38.5 s /
   108.3 s against the pipeline's 7.4 s / 26.9 s, at concurrency 8.
 
-## `adversarial-access-v1/`: Leakage on the adversarial access set (#55)
+## `adversarial-access-v1/`: Leakage on the adversarial access set (#55) — chunking: 512 runes (legacy)
 
 Two answer Ablation Runs from one command over
 [`access-v1`](../adversarial/access-v1/): 30 questions, each asked as one of
@@ -319,7 +326,7 @@ How they were produced (2026-11-29, Trelis `b010fec`, harness 0.1.0, run
   Documents through a canary search as its uploader. No Figure was
   recorded, because Trelis has no Figures route yet (#106).
 
-## `merge-peers/`: merge_peers on vs off (#273)
+## `merge-peers/`: merge_peers on vs off (#273) — chunking: 512 runes (legacy)
 
 One `trelis-eval chunking-ablation` run with two Chunking Variants, `merge_on`
 and `merge_off` (`merge-peers/variants.yaml`). Every other chunking setting
@@ -369,3 +376,51 @@ How they were produced (2026-12-02, Trelis `a7610f8`, harness 0.1.0):
 - **Cost:** about 1.62M embedding tokens per variant for the ingest. The
   embedding model has no entry in `eval/prices.toml`, so the command printed
   `unpriced`.
+
+## `chunk-tokens/`: Chunk sizes in embedding-model tokens (#274)
+
+One `trelis-eval chunking-ablation` run with two Chunking Variants
+(`chunk-tokens/variants.yaml`), sized in tokens of the pinned
+Qwen3-Embedding-8B tokenizer, the ContextHeader included. Overlap and
+`min_chunk_size` are scaled with the size the way the 512 defaults are (about
+15% and 25%); `strategy=auto` and `merge_peers` stay on. Each variant ingested
+all 609 Benchmark Corpus Documents into its own throwaway Trelis and was
+scored on the stratified 500 (441 scored, 59 skipped as null queries):
+
+| Config | Variant | Recall@5 | Recall@10 | MRR | nDCG@10 |
+|---|---|---|---|---|---|
+| bm25+dense | tokens_128 | 0.654 [0.625, 0.682] | 0.783 [0.759, 0.806] | 0.825 [0.796, 0.853] | 0.701 [0.678, 0.724] |
+| bm25+dense | tokens_256 | 0.664 [0.636, 0.691] | 0.800 [0.777, 0.823] | 0.840 [0.813, 0.866] | 0.712 [0.691, 0.733] |
+| bm25+dense+rerank | tokens_128 | 0.729 [0.702, 0.754] | 0.838 [0.817, 0.858] | 0.898 [0.876, 0.919] | 0.771 [0.751, 0.790] |
+| bm25+dense+rerank | tokens_256 | 0.747 [0.721, 0.772] | 0.856 [0.836, 0.875] | 0.892 [0.869, 0.913] | 0.779 [0.760, 0.797] |
+
+256 tokens is ahead of 128 on Recall@10 for both configs, but every interval
+overlaps, so neither size is shown better. The default `chunk_size` stays 512
+tokens, which this ablation does not measure: its `bm25+dense+rerank` run
+failed when the rerank provider rejected the calls (HTTP 402), and the variant
+was dropped. `ablation-matrix.md` holds the full matrix.
+
+How they were produced (2026-12-02, Trelis `985c47b`, harness 0.1.0):
+
+- **Stack:** one isolated instance per variant (`IsolatedInstance`). Ingest
+  embeddings go through the proxy in passthrough; query embeddings and rerank
+  calls are recorded. Embedding `qwen/qwen3-embedding-8b` through OpenRouter,
+  rerank `cohere/rerank-5-fast`.
+- **Command:**
+
+  ```sh
+  uv run --project eval trelis-eval chunking-ablation \
+    --variants eval/baselines/chunk-tokens/variants.yaml \
+    --golden-set eval/data/multihop-rag/strat500-golden.jsonl \
+    --config bm25+dense --config bm25+dense+rerank \
+    --model-mode record --rerank \
+    --out eval/baselines/chunk-tokens
+  uv run --project eval trelis-eval report \
+    eval/baselines/chunk-tokens/*/bm25+dense.jsonl \
+    eval/baselines/chunk-tokens/*/bm25+dense+rerank.jsonl \
+    --out-dir eval/baselines/chunk-tokens
+  ```
+
+- **Cost:** 1,618,044 embedding tokens for the 128 ingest and 1,654,136 for
+  the 256 ingest. The embedding model has no entry in `eval/prices.toml`, so
+  the command printed `unpriced`.
