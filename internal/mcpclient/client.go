@@ -78,27 +78,34 @@ func transport(ctx context.Context, server config.MCPServer) (mcp.Transport, err
 // SDK the handler the service built, so the SDK can ask for consent and send
 // the bearer token. Without OAuth, a 401 or 403 becomes ErrUnauthorized so a
 // test connection or a save can report the classified cause.
+//
+// The transport opens no standalone SSE stream. The HTTP client's timeout
+// would cut that long-lived GET every timeout, and after five reconnects the
+// SDK closes the whole session, so an idle server's tools failed about a
+// minute after connecting (#291). Trelis needs no server-initiated messages:
+// it offers no sampling or elicitation, and each answer snapshots the tool
+// set rather than following list changes.
 func httpTransport(server config.MCPServer) (mcp.Transport, error) {
 	client := &http.Client{Timeout: server.TimeoutOrDefault()}
+	streamable := &mcp.StreamableClientTransport{
+		Endpoint: server.URL, HTTPClient: client, DisableStandaloneSSE: true,
+	}
 	switch server.Auth {
 	case "", types.MCPAuthNone:
 		client.Transport = unauthorizedTransport{next: http.DefaultTransport}
-		return &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: client}, nil
 	case types.MCPAuthHeader:
 		client.Transport = unauthorizedTransport{next: headerTransport{
 			name: server.HeaderName, value: server.HeaderValue, next: http.DefaultTransport,
 		}}
-		return &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: client}, nil
 	case types.MCPAuthOAuth:
 		if server.OAuth == nil {
 			return nil, fmt.Errorf("mcp client: server %q: oauth is selected but no handler is configured", server.Name)
 		}
-		return &mcp.StreamableClientTransport{
-			Endpoint: server.URL, HTTPClient: client, OAuthHandler: server.OAuth,
-		}, nil
+		streamable.OAuthHandler = server.OAuth
 	default:
 		return nil, fmt.Errorf("mcp client: server %q: unsupported auth kind %q", server.Name, server.Auth)
 	}
+	return streamable, nil
 }
 
 // headerTransport sets one static header on every request to an MCP server. It
