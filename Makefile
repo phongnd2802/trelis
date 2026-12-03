@@ -1,4 +1,4 @@
-.PHONY: help tools sqlc swagger anydoc-lib tokenizer build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev docling-manual stack-up dev-up dev-down langfuse-up langfuse-down clean
+.PHONY: help tools sqlc swagger anydoc-lib tokenizer build build-lite dev test test-linked test-integration test-integration-linked vet vet-lite vet-linked lint lint-linked eval-lint eval-test eval-smoke web-lint web-test web-dev docling-manual stack-up dev-up dev-down langfuse-up langfuse-down mcp-mocks mcp-mocks-up clean
 
 BIN_DIR := bin
 BINARY  := $(BIN_DIR)/trelis
@@ -36,6 +36,8 @@ help:
 	@echo "  web-lint     install, eslint and tsc in web/ (needs pnpm)"
 	@echo "  web-test     vitest run in web/ (needs pnpm)"
 	@echo "  web-dev      Vite dev server on http://localhost:5173 (needs \`make dev\`)"
+	@echo "  mcp-mocks    build the mock MCP servers in mcp_servers/ into bin/"
+	@echo "  mcp-mocks-up run the HTTP mock MCP servers (notify :8091, web :8092, calendar :8093) until Ctrl-C"
 	@echo "  test-integration  HTTP API tests against Postgres, Neo4j, silo (S3) and Temporal in testcontainers (needs Docker)"
 	@echo "  test-integration-linked  the same with anydoc and the tokenizer linked"
 	@echo "  vet          go vet both build variants (vet-lite / vet-linked for one)"
@@ -174,6 +176,18 @@ dev-up:
 # trelis container left by `make stack-up` instead of orphaning it.
 dev-down:
 	docker compose down
+
+# The mock MCP servers (mcp_servers/README.md) for trying External Tools by
+# hand. hr speaks stdio, so Trelis starts bin/mcp-mock-hr itself.
+MCP_MOCKS := hr notify web calendar
+
+mcp-mocks:
+	@for m in $(MCP_MOCKS); do go build -o bin/mcp-mock-$$m ./mcp_servers/$$m || exit 1; done
+
+mcp-mocks-up: mcp-mocks
+	@trap 'kill 0' INT TERM; \
+	bin/mcp-mock-notify & bin/mcp-mock-web & bin/mcp-mock-calendar & \
+	wait
 
 # Its own compose project, so dev-down leaves it running. The script writes
 # .local/langfuse.env and .local/tracing.env on first run (ADR-0014).
